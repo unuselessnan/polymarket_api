@@ -1,0 +1,106 @@
+from datetime import UTC, datetime
+
+import pytest
+
+from polymarket_dashboard.history import fetch_price_histories
+from polymarket_dashboard.models import MarketSeries, PricePoint
+
+
+def series(token_id: str) -> MarketSeries:
+    return MarketSeries(
+        market_id=f"market-{token_id}",
+        event_id="654635",
+        event_title="Brazil vs. Norway - Exact Score",
+        market_type="soccer_exact_score",
+        label=token_id,
+        outcome_index=0,
+        outcome_label="Yes",
+        token_id=token_id,
+    )
+
+
+class FakeClobClient:
+    def __init__(self):
+        self.calls = []
+
+    def get_batch_price_history(self, token_ids, *, start_ts, end_ts, fidelity):
+        self.calls.append(tuple(token_ids))
+        return {
+            token_id: [{"t": 1782900000, "p": 0.42}]
+            for token_id in token_ids
+        }
+
+
+@pytest.mark.parametrize(
+    ("token_count", "expected_batch_sizes"),
+    [(20, [20]), (21, [20, 1]), (137, [20, 20, 20, 20, 20, 20, 17])],
+)
+def test_fetch_price_histories_chunks_twenty_tokens_and_maps_price_points(
+    token_count, expected_batch_sizes
+):
+    client = FakeClobClient()
+    selected = [series(f"token-{index}") for index in range(token_count)]
+
+    result = fetch_price_histories(
+        selected,
+        start_ts=1782900000,
+        end_ts=1783290600,
+        fidelity=1,
+        client=client,
+    )
+
+    assert [len(call) for call in client.calls] == expected_batch_sizes
+    assert result.histories["token-0"] == (
+        PricePoint(
+            timestamp_utc=datetime.fromtimestamp(1782900000, tz=UTC),
+            probability=0.42,
+        ),
+    )
+    assert result.failures == {}
+    assert result.failed_batches == 0
+
+
+def test_fetch_price_histories_keeps_empty_official_history_without_fabrication():
+    class EmptyHistoryClient(FakeClobClient):
+        def get_batch_price_history(self, token_ids, *, start_ts, end_ts, fidelity):
+            self.calls.append(tuple(token_ids))
+            return {}
+
+    result = fetch_price_histories(
+        [series("empty-token")],
+        start_ts=1782900000,
+        end_ts=1783290600,
+        fidelity=1,
+        client=EmptyHistoryClient(),
+    )
+
+    assert result.histories == {"empty-token": ()}
+    assert result.failures == {}
+
+
+def test_fetch_price_histories_keeps_successful_batches_when_one_batch_fails():
+    class FailingSecondBatchClient(FakeClobClient):
+        def get_batch_price_history(self, token_ids, *, start_ts, end_ts, fidelity):
+            if token_ids[0] == "token-20":
+                raise RuntimeError("CLOB unavailable")
+            return super().get_batch_price_history(
+                token_ids,
+                start_ts=start_ts,
+                end_ts=end_ts,
+                fidelity=fidelity,
+            )
+
+    client = FailingSecondBatchClient()
+    selected = [series(f"token-{index}") for index in range(21)]
+
+    result = fetch_price_histories(
+        selected,
+        start_ts=1782900000,
+        end_ts=1783290600,
+        fidelity=1,
+        client=client,
+    )
+
+    assert len(result.histories) == 20
+    assert result.failures == {"token-20": "CLOB unavailable"}
+    assert result.failed_batches == 1

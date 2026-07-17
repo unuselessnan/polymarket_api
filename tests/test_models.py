@@ -1,0 +1,54 @@
+from polymarket_dashboard.models import MarketInfo
+
+
+def market_payload(**overrides):
+    payload = {
+        "id": "2754705",
+        "question": "Exact Score: Brazil 0 - 0 Norway?",
+        "groupItemTitle": "Brazil 0 - 0 Norway",
+        "sportsMarketType": "soccer_exact_score",
+        "outcomes": '["Yes", "No"]',
+        "clobTokenIds": '["yes-token", "no-token"]',
+        "volumeNum": 609943.41,
+        "closed": True,
+        "enableOrderBook": True,
+        "startDate": "2026-07-01T10:03:40Z",
+        "closedTime": "2026-07-05T22:15:43Z",
+        "outcomePrices": '["0", "1"]',
+    }
+    payload.update(overrides)
+    return payload
+
+
+def test_market_info_maps_primary_and_reverse_outcomes_to_matching_tokens():
+    market = MarketInfo.from_api(market_payload())
+
+    primary = market.to_series(0, event_id="654635", event_title="Exact Score")
+    reverse = market.to_series(1, event_id="654635", event_title="Exact Score")
+
+    assert primary.token_id == "yes-token"
+    assert primary.outcome_label == "Yes"
+    assert primary.label == "Brazil 0 - 0 Norway"
+    assert reverse.token_id == "no-token"
+    assert reverse.outcome_label == "No"
+
+
+def test_market_info_marks_mismatched_outcomes_and_tokens_unavailable():
+    market = MarketInfo.from_api(market_payload(clobTokenIds='["yes-token"]'))
+
+    assert market.unavailable_reason == "outcomes 与 clobTokenIds 数量不一致"
+    assert market.available_outcome_indexes == ()
+
+
+def test_market_info_marks_missing_clob_tokens_unavailable():
+    market = MarketInfo.from_api(market_payload(clobTokenIds=None))
+
+    assert market.unavailable_reason == "缺少 CLOB token"
+    assert market.available_outcome_indexes == ()
+
+
+def test_market_info_marks_disabled_order_book_unavailable():
+    market = MarketInfo.from_api(market_payload(enableOrderBook=False))
+
+    assert market.unavailable_reason == "订单簿未启用"
+    assert market.available_outcome_indexes == ()
