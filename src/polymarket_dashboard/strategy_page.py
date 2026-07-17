@@ -124,6 +124,14 @@ def _sync_caption(report: SyncReport) -> str:
     )
 
 
+def _needs_auto_retry(report: SyncReport, *, open_matches: int) -> bool:
+    return bool(
+        open_matches
+        or report.failed_tokens
+        or report.failed_trade_events
+    )
+
+
 def _cumulative_figure(report: BacktestReport) -> go.Figure:
     cumulative = 0.0
     x: list[datetime] = []
@@ -387,11 +395,12 @@ def render_strategy_page(
                     sync_report = service.sync(config, now=now)
                 st.session_state["strategy_sync_report"] = sync_report
                 sync_start, sync_end = _time_bounds(config)
-                if repository.count_open_matches(
+                open_matches = repository.count_open_matches(
                     config.competition_ids,
                     start_time=sync_start,
                     end_time=sync_end,
-                ):
+                )
+                if _needs_auto_retry(sync_report, open_matches=open_matches):
                     st.session_state["strategy_auto_scope"] = sync_scope_key(config)
                     st.session_state["strategy_last_auto_sync"] = now
                 else:
@@ -417,14 +426,6 @@ def render_strategy_page(
         if st.session_state.get("strategy_auto_scope") != sync_scope_key(config):
             return
         refresh_start, refresh_end = _time_bounds(config)
-        if not repository.count_open_matches(
-            config.competition_ids,
-            start_time=refresh_start,
-            end_time=refresh_end,
-        ):
-            st.session_state.pop("strategy_auto_scope", None)
-            st.session_state.pop("strategy_last_auto_sync", None)
-            return
         last_sync = st.session_state.get("strategy_last_auto_sync")
         refresh_now = now_provider()
         if isinstance(last_sync, datetime) and refresh_now - last_sync < timedelta(seconds=55):
@@ -434,6 +435,15 @@ def render_strategy_page(
             st.session_state["strategy_sync_report"] = report
             st.session_state["strategy_last_auto_sync"] = refresh_now
             st.caption(f"自动更新：{_sync_caption(report)}")
+            open_matches = repository.count_open_matches(
+                config.competition_ids,
+                start_time=refresh_start,
+                end_time=refresh_end,
+            )
+            if not _needs_auto_retry(report, open_matches=open_matches):
+                st.session_state.pop("strategy_auto_scope", None)
+                st.session_state.pop("strategy_last_auto_sync", None)
+                st.rerun()
         except Exception as error:  # noqa: BLE001 - retain prior cache on refresh failures
             st.warning(f"自动更新失败，继续使用已有缓存：{error}")
 

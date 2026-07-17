@@ -1,8 +1,32 @@
 from streamlit.testing.v1 import AppTest
 
+from polymarket_dashboard.strategy_page import _needs_auto_retry
+from polymarket_dashboard.strategy_sync import SyncReport
+
 
 def _by_label(elements, label):
     return next(item for item in elements if item.label == label)
+
+
+def _sync_report(*, price_failures=0, trade_failures=0):
+    return SyncReport(
+        discovered_matches=1,
+        cached_matches=0,
+        updated_matches=1,
+        downloaded_price_points=0,
+        new_price_points=0,
+        frozen_matches=0,
+        failed_tokens=price_failures,
+        failed_batches=int(price_failures > 0),
+        failed_trade_events=trade_failures,
+    )
+
+
+def test_auto_retry_stays_active_for_ended_sync_failures():
+    assert _needs_auto_retry(_sync_report(price_failures=1), open_matches=0)
+    assert _needs_auto_retry(_sync_report(trade_failures=1), open_matches=0)
+    assert _needs_auto_retry(_sync_report(), open_matches=1)
+    assert not _needs_auto_retry(_sync_report(), open_matches=0)
 
 
 def test_strategy_page_exposes_seventeen_scores_linked_budgets_and_long_results():

@@ -7,6 +7,7 @@ def market_payload(**overrides):
         "question": "Exact Score: Brazil 0 - 0 Norway?",
         "groupItemTitle": "Brazil 0 - 0 Norway",
         "sportsMarketType": "soccer_exact_score",
+        "conditionId": "0xcondition",
         "outcomes": '["Yes", "No"]',
         "clobTokenIds": '["yes-token", "no-token"]',
         "volumeNum": 609943.41,
@@ -29,6 +30,8 @@ def test_market_info_maps_primary_and_reverse_outcomes_to_matching_tokens():
     assert primary.token_id == "yes-token"
     assert primary.outcome_label == "Yes"
     assert primary.label == "Brazil 0 - 0 Norway"
+    assert primary.condition_id == "0xcondition"
+    assert market.condition_id == "0xcondition"
     assert reverse.token_id == "no-token"
     assert reverse.outcome_label == "No"
 

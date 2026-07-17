@@ -6,13 +6,13 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
-from .models import TradePoint
+from .models import MarketSeries, TradePoint
 
 
-class EventTradeClient(Protocol):
-    def get_event_trades(
+class MarketTradeClient(Protocol):
+    def get_market_trades(
         self,
-        event_id: str,
+        condition_id: str,
         *,
         start_ts: int,
         end_ts: int,
@@ -22,49 +22,49 @@ class EventTradeClient(Protocol):
 @dataclass(frozen=True, slots=True)
 class TradeFetchResult:
     trades: dict[str, tuple[TradePoint, ...]]
-    failure: str | None = None
+    failures: dict[str, str]
 
 
 def fetch_trade_histories(
-    event_id: str,
-    token_ids: tuple[str, ...],
+    series: tuple[MarketSeries, ...],
     *,
     start_ts: int,
     end_ts: int,
-    client: EventTradeClient,
+    client: MarketTradeClient,
 ) -> TradeFetchResult:
-    """Return actual taker executions, preserving an event failure for retry."""
-    try:
-        rows = client.get_event_trades(
-            event_id,
-            start_ts=start_ts,
-            end_ts=end_ts,
-        )
-    except Exception as error:  # noqa: BLE001 - one event must not discard other syncs
-        return TradeFetchResult(
-            trades={},
-            failure=str(error) or error.__class__.__name__,
-        )
-
-    selected = set(token_ids)
-    trades: dict[str, list[TradePoint]] = {token_id: [] for token_id in token_ids}
-    for row in rows:
-        token_id = str(row.get("asset") or "")
-        side = str(row.get("side") or "").upper()
-        if token_id not in selected or side not in ("BUY", "SELL"):
+    """Return selected Yes SELL executions without coupling score failures."""
+    trades: dict[str, tuple[TradePoint, ...]] = {}
+    failures: dict[str, str] = {}
+    for item in series:
+        if not item.condition_id:
+            failures[item.token_id] = "缺少 conditionId"
             continue
-        trades[token_id].append(
+        try:
+            rows = client.get_market_trades(
+                item.condition_id,
+                start_ts=start_ts,
+                end_ts=end_ts,
+            )
+        except Exception as error:  # noqa: BLE001 - preserve other score successes
+            failures[item.token_id] = str(error) or error.__class__.__name__
+            continue
+
+        points = [
             TradePoint(
                 timestamp_utc=datetime.fromtimestamp(int(row["timestamp"]), tz=UTC),
                 price=float(row["price"]),
-                side=side,
+                side="SELL",
                 size=float(row.get("size") or 0),
                 transaction_hash=str(row.get("transactionHash") or ""),
             )
+            for row in rows
+            if str(row.get("asset") or "") == item.token_id
+            and str(row.get("side") or "").upper() == "SELL"
+        ]
+        trades[item.token_id] = tuple(
+            sorted(points, key=lambda point: point.timestamp_utc)
         )
     return TradeFetchResult(
-        trades={
-            token_id: tuple(sorted(points, key=lambda point: point.timestamp_utc))
-            for token_id, points in trades.items()
-        }
+        trades=trades,
+        failures=failures,
     )

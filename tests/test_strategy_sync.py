@@ -53,8 +53,10 @@ def empty_history(_series, _start_ts, _end_ts, _closed):
     return HistoryFetchResult(histories={}, failures={})
 
 
-def empty_trades(_event_id, token_ids, _start_ts, _end_ts, _closed):
-    return TradeFetchResult(trades={token_id: () for token_id in token_ids})
+def empty_trades(series, _start_ts, _end_ts, _closed):
+    return TradeFetchResult(
+        trades={item.token_id: () for item in series}, failures={}
+    )
 
 
 def test_competition_catalog_is_dynamic_and_reused_for_twenty_four_hours(tmp_path):
@@ -106,6 +108,7 @@ def event_payloads(*, ended=True, closed=True):
                 "question": f"Will the score be {label}?",
                 "groupItemTitle": label,
                 "sportsMarketType": "soccer_exact_score",
+                "conditionId": f"condition-{score}",
                 "outcomes": '["Yes", "No"]',
                 "clobTokenIds": f'["token-{score}", "no-{score}"]',
                 "outcomePrices": f'["{settlement}", "{1 - settlement}"]',
@@ -153,8 +156,9 @@ class RecordingTradeLoader:
     def __init__(self):
         self.calls = []
 
-    def __call__(self, event_id, token_ids, start_ts, end_ts, closed):
-        self.calls.append((event_id, token_ids, start_ts, end_ts, closed))
+    def __call__(self, series, start_ts, end_ts, closed):
+        token_ids = tuple(item.token_id for item in series)
+        self.calls.append((token_ids, start_ts, end_ts, closed))
         return TradeFetchResult(
             trades={
                 token_id: (
@@ -167,7 +171,8 @@ class RecordingTradeLoader:
                     ),
                 )
                 for token_id in token_ids
-            }
+            },
+            failures={},
         )
 
 
@@ -247,7 +252,7 @@ def test_expanding_score_selection_downloads_only_new_tokens_and_parses_other(tm
 
     assert report.updated_matches == 1
     assert [item.label for item in history.calls[1][0]] == ["other"]
-    assert trades.calls[1][1] == ("token-other",)
+    assert trades.calls[1][0] == ("token-other",)
     assert repository.is_history_complete("token-other")
     assert repository.is_trades_complete("token-other")
 
@@ -289,7 +294,7 @@ def test_sync_all_seventeen_tokens_freezes_match_and_second_run_is_cached(tmp_pa
     second = service.sync(selected, now=NOW + timedelta(minutes=1))
 
     assert len(history.calls[0][0]) == 17
-    assert len(trades.calls[0][1]) == 17
+    assert len(trades.calls[0][0]) == 17
     assert first.frozen_matches == 1
     assert second.cached_matches == 1
     assert len(history.calls) == 1
@@ -313,7 +318,7 @@ def test_sync_updates_open_matches_from_one_minute_before_last_cached_point(tmp_
     assert history.calls[1][1] == int(
         (KICKOFF - timedelta(minutes=31)).timestamp()
     )
-    assert trades.calls[1][2] == int((NOW - timedelta(minutes=1)).timestamp())
+    assert trades.calls[1][1] == int((NOW - timedelta(minutes=1)).timestamp())
     assert repository.load_backtest_matches(("10188",)) == []
 
 
@@ -321,9 +326,12 @@ class EmptyRecordingTradeLoader:
     def __init__(self):
         self.calls = []
 
-    def __call__(self, event_id, token_ids, start_ts, end_ts, closed):
-        self.calls.append((event_id, token_ids, start_ts, end_ts, closed))
-        return TradeFetchResult(trades={token_id: () for token_id in token_ids})
+    def __call__(self, series, start_ts, end_ts, closed):
+        token_ids = tuple(item.token_id for item in series)
+        self.calls.append((token_ids, start_ts, end_ts, closed))
+        return TradeFetchResult(
+            trades={token_id: () for token_id in token_ids}, failures={}
+        )
 
 
 def test_open_empty_trade_history_advances_persistent_scan_watermark(tmp_path):
@@ -338,8 +346,8 @@ def test_open_empty_trade_history_advances_persistent_scan_watermark(tmp_path):
     service.sync(selected, now=NOW)
     service.sync(selected, now=NOW + timedelta(minutes=1))
 
-    assert trades.calls[0][2] == int((KICKOFF - timedelta(minutes=60)).timestamp())
-    assert trades.calls[1][2] == int((NOW - timedelta(minutes=1)).timestamp())
+    assert trades.calls[0][1] == int((KICKOFF - timedelta(minutes=60)).timestamp())
+    assert trades.calls[1][1] == int((NOW - timedelta(minutes=1)).timestamp())
     assert repository.trade_scanned_through("token-1-0") == NOW + timedelta(
         minutes=1
     )
@@ -385,11 +393,17 @@ class PartialFailureTradeLoader:
     def __init__(self):
         self.calls = []
 
-    def __call__(self, event_id, token_ids, start_ts, end_ts, closed):
+    def __call__(self, series, start_ts, end_ts, closed):
+        token_ids = tuple(item.token_id for item in series)
         self.calls.append(token_ids)
         if len(self.calls) == 1:
-            return TradeFetchResult(trades={}, failure="temporary")
-        return TradeFetchResult(trades={token_id: () for token_id in token_ids})
+            return TradeFetchResult(
+                trades={},
+                failures={token_id: "temporary" for token_id in token_ids},
+            )
+        return TradeFetchResult(
+            trades={token_id: () for token_id in token_ids}, failures={}
+        )
 
 
 def test_sync_retries_failed_trade_event_without_redownloading_prices(tmp_path):
@@ -408,6 +422,33 @@ def test_sync_retries_failed_trade_event_without_redownloading_prices(tmp_path):
     assert trades.calls == [("token-1-0", "token-0-1")] * 2
     assert repository.is_trades_complete("token-1-0")
     assert repository.is_trades_complete("token-0-1")
+
+
+class PartialLegFailureTradeLoader:
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, series, start_ts, end_ts, closed):
+        self.calls.append(tuple(item.token_id for item in series))
+        return TradeFetchResult(
+            trades={"token-1-0": ()},
+            failures={"token-0-1": "temporary"},
+        )
+
+
+def test_sync_keeps_successful_trade_leg_complete_when_other_leg_fails(tmp_path):
+    trades = PartialLegFailureTradeLoader()
+    repository, _gamma, _history, _trades, service = make_service(
+        tmp_path, trades=trades
+    )
+    selected = BacktestConfig(competition_ids=("10188",), date_mode="season")
+
+    report = service.sync(selected, now=NOW)
+
+    assert report.failed_trade_events == 1
+    assert trades.calls == [("token-1-0", "token-0-1")]
+    assert repository.is_trades_complete("token-1-0")
+    assert not repository.is_trades_complete("token-0-1")
 
 
 def test_sync_correlates_exact_score_child_without_game_id_by_title_and_kickoff(

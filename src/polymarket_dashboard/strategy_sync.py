@@ -28,10 +28,7 @@ HistoryLoader = Callable[
     [list[MarketSeries], int, int, bool],
     HistoryFetchResult,
 ]
-TradeLoader = Callable[
-    [str, tuple[str, ...], int, int, bool],
-    TradeFetchResult,
-]
+TradeLoader = Callable[[tuple[MarketSeries, ...], int, int, bool], TradeFetchResult]
 
 
 class StrategyGammaClient(Protocol):
@@ -294,16 +291,18 @@ class StrategyDataService:
 
             series = [
                 MarketSeries(
-                    market_id=market.market_id,
+                    market_id=market.id,
                     event_id=exact.id,
                     event_title=exact.title,
                     market_type="soccer_exact_score",
                     label=score,
                     outcome_index=0,
                     outcome_label="Yes",
-                    token_id=market.token_id,
+                    token_id=market.token_ids[0],
+                    condition_id=market.condition_id,
                 )
-                for score, market in zip(config.selected_scores, cached_markets, strict=True)
+                for score in config.selected_scores
+                for market in (typed_markets[score],)
             ]
             needed_history_series = [
                 item
@@ -368,28 +367,27 @@ class StrategyDataService:
                         else window_start
                     )
                 trade_result = self.trade_loader(
-                    exact.id,
-                    tuple(item.token_id for item in needed_trade_series),
+                    tuple(needed_trade_series),
                     int(min(trade_starts).timestamp()),
                     int(history_end.timestamp()),
                     ended,
                 )
-                if trade_result.failure is not None:
-                    failed_trade_events += 1
-                else:
-                    downloaded_trade_points += sum(
-                        len(points) for points in trade_result.trades.values()
+                failed_trade_events += int(bool(trade_result.failures))
+                downloaded_trade_points += sum(
+                    len(points) for points in trade_result.trades.values()
+                )
+                for item in needed_trade_series:
+                    if item.token_id in trade_result.failures:
+                        continue
+                    new_trade_points += self.repository.upsert_trade_points(
+                        item.token_id,
+                        trade_result.trades.get(item.token_id, ()),
                     )
-                    for item in needed_trade_series:
-                        new_trade_points += self.repository.upsert_trade_points(
-                            item.token_id,
-                            trade_result.trades.get(item.token_id, ()),
-                        )
-                        self.repository.mark_trades_scanned(
-                            item.token_id,
-                            history_end,
-                            complete=ended,
-                        )
+                    self.repository.mark_trades_scanned(
+                        item.token_id,
+                        history_end,
+                        complete=ended,
+                    )
             if ended and self.repository.freeze_match_if_complete(root.id):
                 frozen_matches += 1
 

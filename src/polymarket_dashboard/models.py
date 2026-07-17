@@ -40,6 +40,7 @@ class MarketSeries:
     outcome_index: int
     outcome_label: str
     token_id: str
+    condition_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +63,7 @@ class TradePoint:
 @dataclass(frozen=True, slots=True)
 class MarketInfo:
     id: str
+    condition_id: str
     question: str
     label: str
     market_type: str
@@ -90,6 +92,7 @@ class MarketInfo:
 
         return cls(
             id=str(payload["id"]),
+            condition_id=str(payload.get("conditionId") or ""),
             question=str(payload.get("question") or ""),
             label=str(payload.get("groupItemTitle") or payload.get("question") or payload["id"]),
             market_type=str(payload.get("sportsMarketType") or "unknown"),
@@ -124,6 +127,7 @@ class MarketInfo:
             outcome_index=outcome_index,
             outcome_label=outcome_label,
             token_id=self.token_ids[outcome_index],
+            condition_id=self.condition_id,
         )
 
 

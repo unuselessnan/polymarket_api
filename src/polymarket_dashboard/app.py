@@ -430,16 +430,14 @@ def _history_loader(
 
 
 def _trade_loader(
-    event_id: str,
-    token_ids: tuple[str, ...],
+    series: tuple[MarketSeries, ...],
     start_ts: int,
     end_ts: int,
     _closed: bool,
 ) -> TradeFetchResult:
     # SQLite owns persistence; avoiding st.cache_data also avoids stale custom-class pickles.
     return fetch_trade_histories(
-        event_id,
-        token_ids,
+        series,
         start_ts=start_ts,
         end_ts=end_ts,
         client=_data_api_client(),

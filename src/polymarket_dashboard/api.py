@@ -251,6 +251,32 @@ class DataApiClient:
         start_ts: int,
         end_ts: int,
     ) -> list[dict[str, Any]]:
+        return self._get_trades(
+            {"eventId": event_id},
+            start_ts=start_ts,
+            end_ts=end_ts,
+        )
+
+    def get_market_trades(
+        self,
+        condition_id: str,
+        *,
+        start_ts: int,
+        end_ts: int,
+    ) -> list[dict[str, Any]]:
+        return self._get_trades(
+            {"market": condition_id, "side": "SELL"},
+            start_ts=start_ts,
+            end_ts=end_ts,
+        )
+
+    def _get_trades(
+        self,
+        filters: dict[str, Any],
+        *,
+        start_ts: int,
+        end_ts: int,
+    ) -> list[dict[str, Any]]:
         def window(window_start: int, window_end: int) -> list[dict[str, Any]]:
             rows: list[dict[str, Any]] = []
             for offset in (0, 10000):
@@ -258,7 +284,7 @@ class DataApiClient:
                     self._get(
                         "/trades",
                         params={
-                            "eventId": event_id,
+                            **filters,
                             "start": window_start,
                             "end": window_end,
                             "limit": 10000,

@@ -261,6 +261,34 @@ def test_data_api_client_fetches_public_taker_trades_for_event_window():
     assert rows[0]["side"] == "SELL"
 
 
+def test_data_api_client_fetches_only_sell_trades_for_selected_condition():
+    captured = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.update(request.url.params)
+        return httpx.Response(200, json=[])
+
+    client = DataApiClient(
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        sleep=lambda _seconds: None,
+    )
+
+    rows = client.get_market_trades(
+        "0xcondition", start_ts=1783278000, end_ts=1783285200
+    )
+
+    assert rows == []
+    assert captured == {
+        "market": "0xcondition",
+        "side": "SELL",
+        "start": "1783278000",
+        "end": "1783285200",
+        "limit": "10000",
+        "offset": "0",
+        "takerOnly": "true",
+    }
+
+
 @pytest.mark.parametrize("row_count", [10000, 20000, 20001])
 def test_data_api_client_time_slices_trade_windows_past_offset_cap(row_count):
     base_timestamp = 1783278000
