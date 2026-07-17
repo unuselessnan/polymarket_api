@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Protocol
 
 import pandas as pd
@@ -26,6 +27,7 @@ from .strategy_sync import StrategyDataService, SyncReport, sync_scope_key
 
 SCORE_ENABLED_KEY = "strategy_score_enabled::"
 TAKE_PROFIT_KEY = "strategy_take_profit::"
+CENT = Decimal("0.01")
 
 
 class StrategyRepository(Protocol):
@@ -50,6 +52,13 @@ class StrategyRepository(Protocol):
 
 def _score_label(score: str) -> str:
     return "其他比分" if score == "other" else score
+
+
+def _money_for_display(value: float | None) -> float | None:
+    if value is None:
+        return None
+    rounded = float(Decimal(str(value)).quantize(CENT, rounding=ROUND_HALF_UP))
+    return 0.0 if rounded == 0 else rounded
 
 
 def _selected_scores_from_state() -> tuple[str, ...]:
@@ -120,7 +129,7 @@ def _cumulative_figure(report: BacktestReport) -> go.Figure:
     for result in report.matches:
         cumulative += result.pnl
         x.append(result.kickoff.astimezone(SHANGHAI))
-        y.append(cumulative)
+        y.append(_money_for_display(cumulative) or 0.0)
     figure = go.Figure(
         go.Scatter(x=x, y=y, mode="lines+markers", line={"color": "#0f766e"})
     )
@@ -144,8 +153,8 @@ def _competition_frame(report: BacktestReport) -> pd.DataFrame:
                 "止盈腿数": item.take_profit_hits,
                 "总腿数": item.take_profit_legs,
                 "整体止盈率": item.take_profit_rate * 100,
-                "总盈亏": item.total_pnl,
-                "每场平均盈亏": item.average_pnl,
+                "总盈亏": _money_for_display(item.total_pnl),
+                "每场平均盈亏": _money_for_display(item.average_pnl),
                 "平均 ROI": item.average_roi * 100,
             }
             for item in report.competition_summaries
@@ -162,8 +171,8 @@ def _score_frame(report: BacktestReport) -> pd.DataFrame:
                 "有效腿数": item.matches,
                 "止盈次数": item.take_profit_hits,
                 "止盈触发率": item.take_profit_rate * 100,
-                "分腿总盈亏": item.total_pnl,
-                "分腿平均盈亏": item.average_pnl,
+                "分腿总盈亏": _money_for_display(item.total_pnl),
+                "分腿平均盈亏": _money_for_display(item.average_pnl),
             }
             for item in report.score_summaries
         ]
@@ -187,9 +196,9 @@ def _match_frame(report: BacktestReport) -> pd.DataFrame:
                     if result.strategy_mode == "equal_stake"
                     else "等预期投入"
                 ),
-                "等预期结算金额": result.equal_payout_amount,
-                "整场投入": result.invested,
-                "整场盈亏": result.pnl,
+                "等预期结算金额": _money_for_display(result.equal_payout_amount),
+                "整场投入": _money_for_display(result.invested),
+                "整场盈亏": _money_for_display(result.pnl),
                 "ROI": result.roi * 100,
             }
             for result in report.matches
@@ -205,14 +214,14 @@ def _leg_frame(report: BacktestReport) -> pd.DataFrame:
                 "赛事": result.competition_title,
                 "比赛": result.title,
                 "比分": _score_label(leg.score),
-                "实际投入": leg.stake,
+                "实际投入": _money_for_display(leg.stake),
                 "买入时间": _format_time(leg.entry_time),
                 "买入价": leg.entry_price,
                 "目标价": leg.target_price,
                 "退出方式": "止盈" if leg.exit_type == "take_profit" else "结算",
                 "退出时间": _format_time(leg.exit_time),
                 "退出价": leg.exit_price,
-                "分腿盈亏": leg.pnl,
+                "分腿盈亏": _money_for_display(leg.pnl),
             }
             for result in report.matches
             for leg in result.legs
@@ -236,13 +245,16 @@ def _exclusion_frame(report: BacktestReport) -> pd.DataFrame:
 
 def _render_summary(report: BacktestReport) -> None:
     summary = report.summary
+    total_invested = _money_for_display(summary.total_invested) or 0.0
+    total_pnl = _money_for_display(summary.total_pnl) or 0.0
+    average_pnl = _money_for_display(summary.average_pnl) or 0.0
     first_row = st.columns(4)
     first_row[0].metric("有效比赛", f"{summary.valid_matches:,}")
     first_row[1].metric("排除比赛", f"{summary.excluded_matches:,}")
-    first_row[2].metric("总投入", f"${summary.total_invested:,.2f}")
-    first_row[3].metric("总盈亏", f"${summary.total_pnl:,.2f}")
+    first_row[2].metric("总投入", f"${total_invested:,.2f}")
+    first_row[3].metric("总盈亏", f"${total_pnl:,.2f}")
     second_row = st.columns(3)
-    second_row[0].metric("每场平均盈亏", f"${summary.average_pnl:,.2f}")
+    second_row[0].metric("每场平均盈亏", f"${average_pnl:,.2f}")
     second_row[1].metric("平均 ROI", f"{summary.average_roi:.1%}")
     second_row[2].metric("盈利场次比例", f"{summary.win_rate:.1%}")
 
