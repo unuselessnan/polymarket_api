@@ -83,6 +83,7 @@ render_strategy_page(FakeService(), FakeRepository(), now_provider=lambda: now)
     assert len(app.checkbox) == 17
     assert {item.label for item in app.checkbox if item.value} == {"1-0", "0-1"}
     assert _by_label(app.checkbox, "其他比分")
+    assert any("每场只执行最早一个止盈" in item.value for item in app.caption)
     assert _by_label(app.number_input, "平均每比分投入（$）").value == 10.0
     assert _by_label(app.number_input, "本场总投入（$）").value == 20.0
     assert len([item for item in app.number_input if "止盈" in item.label]) == 17

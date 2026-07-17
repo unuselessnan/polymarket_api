@@ -99,7 +99,7 @@ def test_incomplete_selected_history_excludes_match_even_when_prices_exist():
     assert "1-0" in report.exclusions[0].reason
 
 
-def test_equal_stake_allocates_total_evenly_and_sells_legs_independently():
+def test_only_earliest_take_profit_exits_and_later_signal_settles():
     selected = match(
         market("1-0", (point(-59, 0.10), point(-30, 0.31))),
         market("0-1", (point(-60, 0.20), point(-10, 0.60))),
@@ -112,9 +112,10 @@ def test_equal_stake_allocates_total_evenly_and_sells_legs_independently():
     assert result.equal_payout_amount is None
     assert [leg.stake for leg in result.legs] == pytest.approx([10, 10])
     assert [leg.entry_price for leg in result.legs] == pytest.approx([0.10, 0.20])
-    assert [leg.exit_price for leg in result.legs] == pytest.approx([0.30, 0.60])
+    assert [leg.exit_type for leg in result.legs] == ["take_profit", "settlement"]
+    assert [leg.exit_price for leg in result.legs] == pytest.approx([0.30, 0.0])
     assert result.invested == pytest.approx(20)
-    assert result.pnl == pytest.approx(40)
+    assert result.pnl == pytest.approx(10)
 
 
 def test_equal_payout_uses_first_common_decision_time_and_equalizes_shares():
@@ -246,7 +247,7 @@ def test_target_above_one_is_held_to_official_settlement():
     ]
 
 
-def test_one_hundred_percent_target_exits_immediately_at_entry():
+def test_simultaneous_take_profit_uses_selected_score_order_as_tiebreaker():
     selected = match(
         market("1-0", (point(-60, 0.10),), settlement=0.0),
         market("0-1", (point(-60, 0.20),), settlement=0.0),
@@ -257,9 +258,10 @@ def test_one_hundred_percent_target_exits_immediately_at_entry():
         config(take_profit_percentages=targets(**{"1-0": 100, "0-1": 100})),
     )
 
-    assert all(leg.exit_type == "take_profit" for leg in report.matches[0].legs)
-    assert all(leg.exit_time == leg.entry_time for leg in report.matches[0].legs)
-    assert report.matches[0].pnl == pytest.approx(0)
+    result = report.matches[0]
+    assert [leg.exit_type for leg in result.legs] == ["take_profit", "settlement"]
+    assert result.legs[0].exit_time == result.legs[0].entry_time
+    assert result.pnl == pytest.approx(-10)
 
 
 def test_entry_price_must_be_strictly_before_kickoff():

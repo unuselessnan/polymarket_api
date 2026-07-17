@@ -254,6 +254,34 @@ def _stakes(
     )
 
 
+def _take_profit_hit_time(
+    market: MarketBacktestData,
+    match: MatchBacktestData,
+    config: BacktestConfig,
+    *,
+    entry_time: datetime,
+    entry_price: float,
+) -> datetime | None:
+    prices = tuple(sorted(market.prices, key=lambda point: point.timestamp_utc))
+    target = entry_price * (_target_percent(config, market.score) / 100)
+    finished = match.finished_time or match.kickoff
+
+    if target <= entry_price + 1e-12:
+        return entry_time
+    if target > 1:
+        return None
+    hit = next(
+        (
+            point
+            for point in prices
+            if entry_time <= point.timestamp_utc <= finished
+            and point.probability + 1e-12 >= target
+        ),
+        None,
+    )
+    return hit.timestamp_utc if hit is not None else None
+
+
 def _backtest_leg(
     market: MarketBacktestData,
     match: MatchBacktestData,
@@ -262,31 +290,15 @@ def _backtest_leg(
     entry_time: datetime,
     entry_price: float,
     stake: float,
+    take_profit_time: datetime | None,
 ) -> LegResult:
-    prices = tuple(sorted(market.prices, key=lambda point: point.timestamp_utc))
     shares = stake / entry_price
     target = entry_price * (_target_percent(config, market.score) / 100)
     finished = match.finished_time or match.kickoff
 
-    if target <= entry_price + 1e-12:
-        hit_time = entry_time
-    elif target <= 1:
-        hit = next(
-            (
-                point
-                for point in prices
-                if entry_time <= point.timestamp_utc <= finished
-                and point.probability + 1e-12 >= target
-            ),
-            None,
-        )
-        hit_time = hit.timestamp_utc if hit is not None else None
-    else:
-        hit_time = None
-
-    if hit_time is not None:
+    if take_profit_time is not None:
         exit_type: ExitType = "take_profit"
-        exit_time = hit_time
+        exit_time = take_profit_time
         exit_price = target
     else:
         if market.settlement_value not in (0.0, 1.0):
@@ -326,6 +338,25 @@ def _backtest_match(
 
     entries = _portfolio_entries(markets, match, config)
     stakes, equal_payout = _stakes(entries, config)
+    take_profit_times = {
+        score: _take_profit_hit_time(
+            markets[score],
+            match,
+            config,
+            entry_time=entries[score][0],
+            entry_price=entries[score][1],
+        )
+        for score in config.selected_scores
+    }
+    take_profit_winner = min(
+        (
+            score
+            for score in config.selected_scores
+            if take_profit_times[score] is not None
+        ),
+        key=lambda score: take_profit_times[score],
+        default=None,
+    )
     legs = tuple(
         _backtest_leg(
             markets[score],
@@ -334,6 +365,9 @@ def _backtest_match(
             entry_time=entries[score][0],
             entry_price=entries[score][1],
             stake=stakes[score],
+            take_profit_time=(
+                take_profit_times[score] if score == take_profit_winner else None
+            ),
         )
         for score in config.selected_scores
     )

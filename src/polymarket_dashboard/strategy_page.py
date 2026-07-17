@@ -309,7 +309,10 @@ def render_strategy_page(
             start_date, end_date = chosen
 
     st.markdown("#### 比分盘口与独立止盈")
-    st.caption("勾选参与策略的比分；未选比分保留止盈参数但不参与同步或回测。")
+    st.caption(
+        "勾选参与策略的比分；每场只执行最早一个止盈，其他比分持有至官方结算。"
+        "未选比分保留止盈参数但不参与同步或回测。"
+    )
     for score in EXACT_SCORE_KEYS:
         label = _score_label(score)
         enabled_column, target_column = st.columns([1, 3])
