@@ -10,7 +10,7 @@ from polymarket_dashboard.cache import (
     CacheRepository,
     SyncState,
 )
-from polymarket_dashboard.models import PricePoint
+from polymarket_dashboard.models import PricePoint, TradePoint
 
 KICKOFF = datetime(2026, 7, 5, 20, tzinfo=UTC)
 
@@ -71,7 +71,19 @@ def test_cache_persists_normalized_backtest_data_and_deduplicates_prices(tmp_pat
     repository.upsert_price_points(
         "token-0-1", [PricePoint(KICKOFF - timedelta(minutes=60), 0.20)]
     )
+    trades = [
+        TradePoint(
+            KICKOFF - timedelta(minutes=30),
+            0.30,
+            "SELL",
+            100.0,
+            "0xtrade",
+        )
+    ]
+    assert repository.upsert_trade_points("token-1-0", trades) == 1
+    assert repository.upsert_trade_points("token-1-0", trades) == 0
     repository.mark_history_complete("token-1-0")
+    repository.mark_trades_scanned("token-1-0", KICKOFF, complete=True)
 
     reopened = CacheRepository(path)
     assert reopened.list_competitions() == [competition()]
@@ -82,12 +94,17 @@ def test_cache_persists_normalized_backtest_data_and_deduplicates_prices(tmp_pat
     one_zero = next(item for item in loaded[0].markets if item.score == "1-0")
     zero_one = next(item for item in loaded[0].markets if item.score == "0-1")
     assert one_zero.prices == tuple(prices)
+    assert one_zero.trades == tuple(trades)
     assert one_zero.history_complete
+    assert one_zero.trades_complete
     assert not zero_one.history_complete
+    assert not zero_one.trades_complete
     assert reopened.last_price_timestamp("token-1-0") == prices[-1].timestamp_utc
+    assert reopened.last_trade_timestamp("token-1-0") == trades[-1].timestamp_utc
+    assert reopened.trade_scanned_through("token-1-0") == KICKOFF
 
     with sqlite3.connect(path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 4
         assert connection.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
 
 
@@ -104,10 +121,12 @@ def test_cache_freezes_only_after_all_seventeen_markets_are_complete(tmp_path):
 
     for score in EXACT_SCORE_KEYS[:-1]:
         repository.mark_history_complete(f"token-{score}")
+        repository.mark_trades_complete(f"token-{score}")
     assert not repository.freeze_match_if_complete("636329")
     assert not repository.is_match_frozen("636329")
 
     repository.mark_history_complete("token-other")
+    repository.mark_trades_complete("token-other")
     assert repository.freeze_match_if_complete("636329")
     assert repository.is_match_frozen("636329")
 
@@ -119,8 +138,11 @@ def test_cache_exposes_per_token_history_completion(tmp_path):
     repository.upsert_markets([cached_market("other", 0.0)])
 
     assert not repository.is_history_complete("token-other")
+    assert not repository.is_trades_complete("token-other")
     repository.mark_history_complete("token-other")
+    repository.mark_trades_complete("token-other")
     assert repository.is_history_complete("token-other")
+    assert repository.is_trades_complete("token-other")
 
 
 def test_cache_migrates_v1_markets_and_prices_without_data_loss(tmp_path):
@@ -179,11 +201,12 @@ def test_cache_migrates_v1_markets_and_prices_without_data_loss(tmp_path):
     repository.upsert_markets([cached_market("other", 0.0)])
 
     with sqlite3.connect(path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 4
         assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         assert connection.execute("SELECT COUNT(*) FROM markets").fetchone()[0] == 2
         assert connection.execute("SELECT COUNT(*) FROM price_points").fetchone()[0] == 1
     assert repository.is_history_complete("token-1-0")
+    assert not repository.is_trades_complete("token-1-0")
     assert not repository.is_match_frozen("636329")
 
 
@@ -211,6 +234,7 @@ def test_cache_reports_counts_and_persists_sync_state(tmp_path):
     assert stats.matches == 1
     assert stats.frozen_matches == 0
     assert stats.price_points == 1
+    assert stats.trade_points == 0
     assert repository.get_sync_state("11433|season") == state
 
     repository.upsert_match(

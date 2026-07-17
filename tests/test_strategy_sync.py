@@ -4,8 +4,9 @@ from datetime import UTC, date, datetime, timedelta
 from polymarket_dashboard.backtest import EXACT_SCORE_KEYS, BacktestConfig
 from polymarket_dashboard.cache import CacheRepository
 from polymarket_dashboard.history import HistoryFetchResult
-from polymarket_dashboard.models import PricePoint
+from polymarket_dashboard.models import PricePoint, TradePoint
 from polymarket_dashboard.strategy_sync import StrategyDataService, sync_scope_key
+from polymarket_dashboard.trades import TradeFetchResult
 
 NOW = datetime(2026, 7, 17, 8, tzinfo=UTC)
 KICKOFF = datetime(2026, 7, 5, 20, tzinfo=UTC)
@@ -52,10 +53,14 @@ def empty_history(_series, _start_ts, _end_ts, _closed):
     return HistoryFetchResult(histories={}, failures={})
 
 
+def empty_trades(_event_id, token_ids, _start_ts, _end_ts, _closed):
+    return TradeFetchResult(trades={token_id: () for token_id in token_ids})
+
+
 def test_competition_catalog_is_dynamic_and_reused_for_twenty_four_hours(tmp_path):
     repository = CacheRepository(tmp_path / "cache.sqlite3")
     gamma = FakeGammaClient()
-    service = StrategyDataService(repository, gamma, empty_history)
+    service = StrategyDataService(repository, gamma, empty_history, empty_trades)
 
     first = service.load_competitions(now=NOW)
     second = service.load_competitions(now=NOW + timedelta(hours=1))
@@ -144,14 +149,37 @@ class RecordingHistoryLoader:
         )
 
 
-def make_service(tmp_path, *, events=None, history=None):
+class RecordingTradeLoader:
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, event_id, token_ids, start_ts, end_ts, closed):
+        self.calls.append((event_id, token_ids, start_ts, end_ts, closed))
+        return TradeFetchResult(
+            trades={
+                token_id: (
+                    TradePoint(
+                        KICKOFF - timedelta(minutes=30),
+                        0.3,
+                        "SELL",
+                        100.0,
+                        f"trade-{token_id}",
+                    ),
+                )
+                for token_id in token_ids
+            }
+        )
+
+
+def make_service(tmp_path, *, events=None, history=None, trades=None):
     repository = CacheRepository(tmp_path / "cache.sqlite3")
     gamma = FakeGammaClient()
     gamma.events = events if events is not None else event_payloads()
     loader = history or RecordingHistoryLoader()
-    service = StrategyDataService(repository, gamma, loader)
+    trade_loader = trades or RecordingTradeLoader()
+    service = StrategyDataService(repository, gamma, loader, trade_loader)
     service.load_competitions(now=NOW)
-    return repository, gamma, loader, service
+    return repository, gamma, loader, trade_loader, service
 
 
 def test_sync_scope_key_includes_selected_scores():
@@ -169,7 +197,7 @@ def test_sync_scope_key_includes_selected_scores():
 
 
 def test_sync_reuses_completed_selected_tokens_without_global_freeze(tmp_path):
-    repository, gamma, history, service = make_service(tmp_path)
+    repository, gamma, history, trades, service = make_service(tmp_path)
     selected = BacktestConfig(
         competition_ids=("10188",),
         date_mode="custom",
@@ -183,13 +211,17 @@ def test_sync_reuses_completed_selected_tokens_without_global_freeze(tmp_path):
     assert first.discovered_matches == 1
     assert first.updated_matches == 1
     assert first.new_price_points == 4
+    assert first.new_trade_points == 2
     assert first.frozen_matches == 0
     assert second.cached_matches == 1
     assert second.updated_matches == 0
     assert len(history.calls) == 1
+    assert len(trades.calls) == 1
     assert not repository.is_match_frozen("636329")
     assert repository.is_history_complete("token-1-0")
     assert repository.is_history_complete("token-0-1")
+    assert repository.is_trades_complete("token-1-0")
+    assert repository.is_trades_complete("token-0-1")
     assert {item.score for item in repository.load_backtest_matches(("10188",))[0].markets} == {
         "1-0",
         "0-1",
@@ -201,7 +233,7 @@ def test_sync_reuses_completed_selected_tokens_without_global_freeze(tmp_path):
 
 
 def test_expanding_score_selection_downloads_only_new_tokens_and_parses_other(tmp_path):
-    repository, _gamma, history, service = make_service(tmp_path)
+    repository, _gamma, history, trades, service = make_service(tmp_path)
     initial = BacktestConfig(competition_ids=("10188",), date_mode="season")
     expanded = BacktestConfig(
         competition_ids=("10188",),
@@ -215,7 +247,9 @@ def test_expanding_score_selection_downloads_only_new_tokens_and_parses_other(tm
 
     assert report.updated_matches == 1
     assert [item.label for item in history.calls[1][0]] == ["other"]
+    assert trades.calls[1][1] == ("token-other",)
     assert repository.is_history_complete("token-other")
+    assert repository.is_trades_complete("token-other")
 
 
 def test_sync_persists_match_when_a_selected_market_is_missing(tmp_path):
@@ -225,7 +259,7 @@ def test_sync_persists_match_when_a_selected_market_is_missing(tmp_path):
         for item in events[1]["markets"]
         if "Any Other Score" not in item["groupItemTitle"]
     ]
-    repository, _gamma, history, service = make_service(tmp_path, events=events)
+    repository, _gamma, history, _trades, service = make_service(tmp_path, events=events)
     selected = BacktestConfig(
         competition_ids=("10188",),
         date_mode="season",
@@ -243,7 +277,7 @@ def test_sync_persists_match_when_a_selected_market_is_missing(tmp_path):
 
 
 def test_sync_all_seventeen_tokens_freezes_match_and_second_run_is_cached(tmp_path):
-    repository, _gamma, history, service = make_service(tmp_path)
+    repository, _gamma, history, trades, service = make_service(tmp_path)
     selected = BacktestConfig(
         competition_ids=("10188",),
         date_mode="season",
@@ -255,6 +289,7 @@ def test_sync_all_seventeen_tokens_freezes_match_and_second_run_is_cached(tmp_pa
     second = service.sync(selected, now=NOW + timedelta(minutes=1))
 
     assert len(history.calls[0][0]) == 17
+    assert len(trades.calls[0][1]) == 17
     assert first.frozen_matches == 1
     assert second.cached_matches == 1
     assert len(history.calls) == 1
@@ -262,7 +297,7 @@ def test_sync_all_seventeen_tokens_freezes_match_and_second_run_is_cached(tmp_pa
 
 
 def test_sync_updates_open_matches_from_one_minute_before_last_cached_point(tmp_path):
-    repository, _gamma, history, service = make_service(
+    repository, _gamma, history, trades, service = make_service(
         tmp_path, events=event_payloads(ended=False, closed=False)
     )
     selected = BacktestConfig(competition_ids=("10188",), date_mode="season")
@@ -273,11 +308,41 @@ def test_sync_updates_open_matches_from_one_minute_before_last_cached_point(tmp_
     assert first.frozen_matches == 0
     assert second.cached_matches == 0
     assert len(history.calls) == 2
+    assert len(trades.calls) == 2
     assert history.calls[0][3] is False
     assert history.calls[1][1] == int(
         (KICKOFF - timedelta(minutes=31)).timestamp()
     )
+    assert trades.calls[1][2] == int((NOW - timedelta(minutes=1)).timestamp())
     assert repository.load_backtest_matches(("10188",)) == []
+
+
+class EmptyRecordingTradeLoader:
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, event_id, token_ids, start_ts, end_ts, closed):
+        self.calls.append((event_id, token_ids, start_ts, end_ts, closed))
+        return TradeFetchResult(trades={token_id: () for token_id in token_ids})
+
+
+def test_open_empty_trade_history_advances_persistent_scan_watermark(tmp_path):
+    trades = EmptyRecordingTradeLoader()
+    repository, _gamma, _history, _trades, service = make_service(
+        tmp_path,
+        events=event_payloads(ended=False, closed=False),
+        trades=trades,
+    )
+    selected = BacktestConfig(competition_ids=("10188",), date_mode="season")
+
+    service.sync(selected, now=NOW)
+    service.sync(selected, now=NOW + timedelta(minutes=1))
+
+    assert trades.calls[0][2] == int((KICKOFF - timedelta(minutes=60)).timestamp())
+    assert trades.calls[1][2] == int((NOW - timedelta(minutes=1)).timestamp())
+    assert repository.trade_scanned_through("token-1-0") == NOW + timedelta(
+        minutes=1
+    )
 
 
 class PartialFailureHistoryLoader:
@@ -300,7 +365,9 @@ class PartialFailureHistoryLoader:
 
 def test_sync_retries_only_failed_tokens(tmp_path):
     history = PartialFailureHistoryLoader()
-    repository, _gamma, _loader, service = make_service(tmp_path, history=history)
+    repository, _gamma, _loader, _trades, service = make_service(
+        tmp_path, history=history
+    )
     selected = BacktestConfig(competition_ids=("10188",), date_mode="season")
 
     first = service.sync(selected, now=NOW)
@@ -314,12 +381,43 @@ def test_sync_retries_only_failed_tokens(tmp_path):
     assert repository.is_history_complete("token-0-1")
 
 
+class PartialFailureTradeLoader:
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, event_id, token_ids, start_ts, end_ts, closed):
+        self.calls.append(token_ids)
+        if len(self.calls) == 1:
+            return TradeFetchResult(trades={}, failure="temporary")
+        return TradeFetchResult(trades={token_id: () for token_id in token_ids})
+
+
+def test_sync_retries_failed_trade_event_without_redownloading_prices(tmp_path):
+    trades = PartialFailureTradeLoader()
+    repository, _gamma, history, _trades, service = make_service(
+        tmp_path, trades=trades
+    )
+    selected = BacktestConfig(competition_ids=("10188",), date_mode="season")
+
+    first = service.sync(selected, now=NOW)
+    second = service.sync(selected, now=NOW + timedelta(minutes=1))
+
+    assert first.failed_trade_events == 1
+    assert second.failed_trade_events == 0
+    assert len(history.calls) == 1
+    assert trades.calls == [("token-1-0", "token-0-1")] * 2
+    assert repository.is_trades_complete("token-1-0")
+    assert repository.is_trades_complete("token-0-1")
+
+
 def test_sync_correlates_exact_score_child_without_game_id_by_title_and_kickoff(
     tmp_path,
 ):
     events = event_payloads()
     events[1]["gameId"] = None
-    repository, _gamma, _history, service = make_service(tmp_path, events=events)
+    repository, _gamma, _history, _trades, service = make_service(
+        tmp_path, events=events
+    )
     selected = BacktestConfig(competition_ids=("10188",), date_mode="season")
 
     report = service.sync(selected, now=NOW)
@@ -372,7 +470,12 @@ def test_sync_assigns_matches_to_each_selected_competition(tmp_path):
         item["id"] = f"ucl-market-{score}"
         item["clobTokenIds"] = f'["ucl-token-{score}", "ucl-no-{score}"]'
     gamma.events = premier_league + champions_league
-    service = StrategyDataService(repository, gamma, RecordingHistoryLoader())
+    service = StrategyDataService(
+        repository,
+        gamma,
+        RecordingHistoryLoader(),
+        RecordingTradeLoader(),
+    )
     service.load_competitions(now=NOW)
     selected = BacktestConfig(
         competition_ids=("10188", "10204"), date_mode="season"

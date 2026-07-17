@@ -116,9 +116,11 @@ def _time_bounds(config: BacktestConfig) -> tuple[datetime | None, datetime | No
 def _sync_caption(report: SyncReport) -> str:
     return (
         f"发现 {report.discovered_matches} 场 · 缓存命中 {report.cached_matches} 场 · "
-        f"更新 {report.updated_matches} 场 · 下载 {report.downloaded_price_points:,} 个价格点 · "
-        f"API 新增量 {report.new_price_points:,} 个 · 冻结 {report.frozen_matches} 场 · "
-        f"失败批次 {report.failed_batches} 个（{report.failed_tokens} 个 token）"
+        f"更新 {report.updated_matches} 场 · 下载 {report.downloaded_price_points:,} 个价格点 / "
+        f"{report.downloaded_trade_points:,} 条成交 · API 新增量 "
+        f"{report.new_price_points:,} / {report.new_trade_points:,} · "
+        f"冻结 {report.frozen_matches} 场 · 失败批次 {report.failed_batches} 个"
+        f"（{report.failed_tokens} 个 token，{report.failed_trade_events} 场成交历史）"
     )
 
 
@@ -268,7 +270,9 @@ def render_strategy_page(
     """Render controls, cache state, and locally recomputed portfolio results."""
     st.subheader("多赛事精确比分策略回测")
     st.caption(
-        "从 17 个精确比分盘口中自由选择；结果为不含手续费、点差和滑点的理论毛收益。"
+        "从 17 个精确比分盘口中自由选择；各腿独立止盈。高于 100% 的目标必须有"
+        "实际 Yes 卖出成交验证，100% 在买入点即时退出。买入仍使用 CLOB 参考价，"
+        "结果不含手续费、点差和滑点。"
     )
     _initialize_strategy_state()
     now = now_provider()
@@ -310,7 +314,8 @@ def render_strategy_page(
 
     st.markdown("#### 比分盘口与独立止盈")
     st.caption(
-        "勾选参与策略的比分；每场只执行最早一个止盈，其他比分持有至官方结算。"
+        "勾选参与策略的比分；多个比分可各自止盈，高于 100% 时 CLOB 中间价"
+        "跳点不会被当成成交。未选比分保留止盈参数但不参与同步或回测。"
         "未选比分保留止盈参数但不参与同步或回测。"
     )
     for score in EXACT_SCORE_KEYS:
@@ -401,7 +406,8 @@ def render_strategy_page(
     stats = repository.cache_stats()
     st.caption(
         f"本地缓存：{stats.competitions:,} 个赛事 · {stats.matches:,} 场比赛 · "
-        f"{stats.frozen_matches:,} 场已冻结 · {stats.price_points:,} 个价格点"
+        f"{stats.frozen_matches:,} 场已冻结 · {stats.price_points:,} 个价格点 · "
+        f"{stats.trade_points:,} 条成交"
     )
 
     @st.fragment(run_every="60s")

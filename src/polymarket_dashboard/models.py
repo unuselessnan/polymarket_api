@@ -49,6 +49,17 @@ class PricePoint:
 
 
 @dataclass(frozen=True, slots=True)
+class TradePoint:
+    """A public Data API execution for one outcome token."""
+
+    timestamp_utc: datetime
+    price: float
+    side: str
+    size: float
+    transaction_hash: str
+
+
+@dataclass(frozen=True, slots=True)
 class MarketInfo:
     id: str
     question: str

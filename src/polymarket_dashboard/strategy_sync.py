@@ -20,12 +20,17 @@ from .cache import (
 from .dashboard import EXACT_SCORE_PATTERN
 from .history import HistoryFetchResult
 from .models import EventGroup, MarketInfo, MarketSeries
+from .trades import TradeFetchResult
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 HistoryLoader = Callable[
     [list[MarketSeries], int, int, bool],
     HistoryFetchResult,
+]
+TradeLoader = Callable[
+    [str, tuple[str, ...], int, int, bool],
+    TradeFetchResult,
 ]
 
 
@@ -64,6 +69,9 @@ class SyncReport:
     frozen_matches: int
     failed_tokens: int
     failed_batches: int
+    downloaded_trade_points: int = 0
+    new_trade_points: int = 0
+    failed_trade_events: int = 0
 
 
 def _date_bounds(config: BacktestConfig) -> tuple[datetime | None, datetime | None]:
@@ -120,10 +128,12 @@ class StrategyDataService:
         repository: CacheRepository,
         gamma_client: StrategyGammaClient,
         history_loader: HistoryLoader,
+        trade_loader: TradeLoader,
     ) -> None:
         self.repository = repository
         self.gamma_client = gamma_client
         self.history_loader = history_loader
+        self.trade_loader = trade_loader
 
     def load_competitions(
         self, *, now: datetime, force: bool = False
@@ -200,6 +210,9 @@ class StrategyDataService:
         frozen_matches = 0
         failed_tokens = 0
         failed_batches = 0
+        downloaded_trade_points = 0
+        new_trade_points = 0
+        failed_trade_events = 0
 
         used_exact_ids: set[str] = set()
         for root in roots:
@@ -292,50 +305,91 @@ class StrategyDataService:
                 )
                 for score, market in zip(config.selected_scores, cached_markets, strict=True)
             ]
-            needed_series = [
+            needed_history_series = [
                 item
                 for item in series
                 if not ended
                 or not self.repository.is_history_complete(item.token_id)
             ]
-            if not needed_series:
+            needed_trade_series = [
+                item
+                for item in series
+                if not ended
+                or not self.repository.is_trades_complete(item.token_id)
+            ]
+            if not needed_history_series and not needed_trade_series:
                 cached_matches += 1
                 if ended and self.repository.freeze_match_if_complete(root.id):
                     frozen_matches += 1
                 continue
 
             window_start = root.start_time - timedelta(minutes=60)
-            needed_starts = []
-            for item in needed_series:
-                last_timestamp = self.repository.last_price_timestamp(item.token_id)
-                needed_starts.append(
-                    max(window_start, last_timestamp - timedelta(minutes=1))
-                    if last_timestamp
-                    else window_start
-                )
             history_end = root.finished_time if ended else now
-            if history_end is None or history_end <= min(needed_starts):
+            if history_end is None or history_end <= window_start:
                 continue
-            result = self.history_loader(
-                needed_series,
-                int(min(needed_starts).timestamp()),
-                int(history_end.timestamp()),
-                ended,
-            )
             updated_matches += 1
-            downloaded_price_points += sum(
-                len(points) for points in result.histories.values()
-            )
-            failed_tokens += len(result.failures)
-            failed_batches += result.failed_batches
-            for item in needed_series:
-                if item.token_id in result.failures:
-                    continue
-                new_price_points += self.repository.upsert_price_points(
-                    item.token_id, result.histories.get(item.token_id, ())
+
+            if needed_history_series:
+                history_starts = []
+                for item in needed_history_series:
+                    last_timestamp = self.repository.last_price_timestamp(item.token_id)
+                    history_starts.append(
+                        max(window_start, last_timestamp - timedelta(minutes=1))
+                        if last_timestamp
+                        else window_start
+                    )
+                result = self.history_loader(
+                    needed_history_series,
+                    int(min(history_starts).timestamp()),
+                    int(history_end.timestamp()),
+                    ended,
                 )
-                if ended:
-                    self.repository.mark_history_complete(item.token_id)
+                downloaded_price_points += sum(
+                    len(points) for points in result.histories.values()
+                )
+                failed_tokens += len(result.failures)
+                failed_batches += result.failed_batches
+                for item in needed_history_series:
+                    if item.token_id in result.failures:
+                        continue
+                    new_price_points += self.repository.upsert_price_points(
+                        item.token_id, result.histories.get(item.token_id, ())
+                    )
+                    if ended:
+                        self.repository.mark_history_complete(item.token_id)
+
+            if needed_trade_series:
+                trade_starts = []
+                for item in needed_trade_series:
+                    last_timestamp = self.repository.trade_scanned_through(item.token_id)
+                    trade_starts.append(
+                        max(window_start, last_timestamp - timedelta(minutes=1))
+                        if last_timestamp
+                        else window_start
+                    )
+                trade_result = self.trade_loader(
+                    exact.id,
+                    tuple(item.token_id for item in needed_trade_series),
+                    int(min(trade_starts).timestamp()),
+                    int(history_end.timestamp()),
+                    ended,
+                )
+                if trade_result.failure is not None:
+                    failed_trade_events += 1
+                else:
+                    downloaded_trade_points += sum(
+                        len(points) for points in trade_result.trades.values()
+                    )
+                    for item in needed_trade_series:
+                        new_trade_points += self.repository.upsert_trade_points(
+                            item.token_id,
+                            trade_result.trades.get(item.token_id, ()),
+                        )
+                        self.repository.mark_trades_scanned(
+                            item.token_id,
+                            history_end,
+                            complete=ended,
+                        )
             if ended and self.repository.freeze_match_if_complete(root.id):
                 frozen_matches += 1
 
@@ -348,16 +402,22 @@ class StrategyDataService:
             frozen_matches=frozen_matches,
             failed_tokens=failed_tokens,
             failed_batches=failed_batches,
+            downloaded_trade_points=downloaded_trade_points,
+            new_trade_points=new_trade_points,
+            failed_trade_events=failed_trade_events,
         )
         self.repository.upsert_sync_state(
             SyncState(
                 scope_key=sync_scope_key(config),
                 updated_at=now,
-                completed=failed_tokens == 0,
+                completed=failed_tokens == 0 and failed_trade_events == 0,
                 error=(
                     None
-                    if failed_tokens == 0
-                    else f"{failed_tokens} 个 token 同步失败"
+                    if failed_tokens == 0 and failed_trade_events == 0
+                    else (
+                        f"{failed_tokens} 个 token、"
+                        f"{failed_trade_events} 场成交历史同步失败"
+                    )
                 ),
             )
         )

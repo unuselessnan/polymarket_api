@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Literal
 
-from .models import PricePoint
+from .models import PricePoint, TradePoint
 
 EXACT_SCORE_KEYS = tuple(
     [f"{home}-{away}" for home in range(4) for away in range(4)] + ["other"]
@@ -78,6 +78,8 @@ class MarketBacktestData:
     settlement_value: float | None
     prices: tuple[PricePoint, ...]
     history_complete: bool = True
+    trades: tuple[TradePoint, ...] = ()
+    trades_complete: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -262,7 +264,6 @@ def _take_profit_hit_time(
     entry_time: datetime,
     entry_price: float,
 ) -> datetime | None:
-    prices = tuple(sorted(market.prices, key=lambda point: point.timestamp_utc))
     target = entry_price * (_target_percent(config, market.score) / 100)
     finished = match.finished_time or match.kickoff
 
@@ -272,10 +273,11 @@ def _take_profit_hit_time(
         return None
     hit = next(
         (
-            point
-            for point in prices
-            if entry_time <= point.timestamp_utc <= finished
-            and point.probability + 1e-12 >= target
+            trade
+            for trade in sorted(market.trades, key=lambda item: item.timestamp_utc)
+            if trade.side == "SELL"
+            and entry_time <= trade.timestamp_utc <= finished
+            and trade.price + 1e-12 >= target
         ),
         None,
     )
@@ -335,6 +337,14 @@ def _backtest_match(
     ]
     if incomplete:
         raise ValueError(f"历史数据尚未完整：{', '.join(incomplete)}")
+    incomplete_trades = [
+        score
+        for score in config.selected_scores
+        if _target_percent(config, score) > 100
+        and not markets[score].trades_complete
+    ]
+    if incomplete_trades:
+        raise ValueError(f"成交历史尚未完整：{', '.join(incomplete_trades)}")
 
     entries = _portfolio_entries(markets, match, config)
     stakes, equal_payout = _stakes(entries, config)
@@ -348,15 +358,6 @@ def _backtest_match(
         )
         for score in config.selected_scores
     }
-    take_profit_winner = min(
-        (
-            score
-            for score in config.selected_scores
-            if take_profit_times[score] is not None
-        ),
-        key=lambda score: take_profit_times[score],
-        default=None,
-    )
     legs = tuple(
         _backtest_leg(
             markets[score],
@@ -365,9 +366,7 @@ def _backtest_match(
             entry_time=entries[score][0],
             entry_price=entries[score][1],
             stake=stakes[score],
-            take_profit_time=(
-                take_profit_times[score] if score == take_profit_winner else None
-            ),
+            take_profit_time=take_profit_times[score],
         )
         for score in config.selected_scores
     )

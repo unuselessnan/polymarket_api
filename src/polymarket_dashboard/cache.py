@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from .backtest import EXACT_SCORE_KEYS, MarketBacktestData, MatchBacktestData
-from .models import PricePoint
+from .models import PricePoint, TradePoint
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -70,6 +70,7 @@ class CacheStats:
     matches: int
     frozen_matches: int
     price_points: int
+    trade_points: int = 0
 
 
 class CacheRepository:
@@ -95,14 +96,22 @@ class CacheRepository:
         with self._connection() as connection:
             connection.execute("PRAGMA journal_mode = WAL")
             version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version > 2:
+            if version > 4:
                 raise RuntimeError(f"不支持的缓存数据库版本：{version}")
             if version == 1:
                 self._migrate_v1_to_v2(connection)
-                return
+                version = 2
             if version == 2:
+                self._migrate_v2_to_v3(connection)
+                version = 3
+            if version == 3:
+                self._migrate_v3_to_v4(connection)
+                return
+            if version == 4:
                 return
             self._create_v2_schema(connection)
+            self._migrate_v2_to_v3(connection)
+            self._migrate_v3_to_v4(connection)
 
     @staticmethod
     def _create_market_tables(connection: sqlite3.Connection) -> None:
@@ -209,6 +218,36 @@ class CacheRepository:
             raise
         finally:
             connection.execute("PRAGMA foreign_keys = ON")
+
+    @staticmethod
+    def _migrate_v2_to_v3(connection: sqlite3.Connection) -> None:
+        connection.execute(
+            "ALTER TABLE markets ADD COLUMN trades_complete INTEGER NOT NULL DEFAULT 0"
+        )
+        connection.execute(
+            """
+            CREATE TABLE trade_points (
+                token_id TEXT NOT NULL REFERENCES markets(token_id) ON DELETE CASCADE,
+                timestamp INTEGER NOT NULL,
+                price REAL NOT NULL,
+                side TEXT NOT NULL CHECK (side IN ('BUY', 'SELL')),
+                size REAL NOT NULL,
+                transaction_hash TEXT NOT NULL,
+                PRIMARY KEY (
+                    token_id, timestamp, price, side, size, transaction_hash
+                )
+            )
+            """
+        )
+        connection.execute("UPDATE matches SET frozen = 0")
+        connection.execute("PRAGMA user_version = 3")
+
+    @staticmethod
+    def _migrate_v3_to_v4(connection: sqlite3.Connection) -> None:
+        connection.execute(
+            "ALTER TABLE markets ADD COLUMN trades_scanned_through INTEGER"
+        )
+        connection.execute("PRAGMA user_version = 4")
 
     def upsert_competitions(self, competitions: list[CachedCompetition]) -> None:
         with self._connection() as connection:
@@ -346,6 +385,76 @@ class CacheRepository:
             ).fetchone()
         return datetime.fromtimestamp(row[0], tz=UTC) if row and row[0] is not None else None
 
+    def upsert_trade_points(
+        self, token_id: str, points: list[TradePoint] | tuple[TradePoint, ...]
+    ) -> int:
+        if not points:
+            return 0
+        values = {
+            (
+                int(point.timestamp_utc.timestamp()),
+                point.price,
+                point.side,
+                point.size,
+                point.transaction_hash,
+            )
+            for point in points
+        }
+        with self._connection() as connection:
+            before = connection.total_changes
+            connection.executemany(
+                """
+                INSERT OR IGNORE INTO trade_points (
+                    token_id, timestamp, price, side, size, transaction_hash
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                [(token_id, *value) for value in values],
+            )
+            inserted = connection.total_changes - before
+        return inserted
+
+    def last_trade_timestamp(self, token_id: str) -> datetime | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT MAX(timestamp) FROM trade_points WHERE token_id = ?", (token_id,)
+            ).fetchone()
+        return datetime.fromtimestamp(row[0], tz=UTC) if row and row[0] is not None else None
+
+    def mark_trades_scanned(
+        self,
+        token_id: str,
+        through: datetime,
+        *,
+        complete: bool = False,
+    ) -> None:
+        timestamp = int(through.timestamp())
+        with self._connection() as connection:
+            connection.execute(
+                """
+                UPDATE markets SET
+                    trades_scanned_through = CASE
+                        WHEN trades_scanned_through IS NULL
+                             OR trades_scanned_through < ? THEN ?
+                        ELSE trades_scanned_through
+                    END,
+                    trades_complete = CASE
+                        WHEN ? THEN 1 ELSE trades_complete
+                    END
+                WHERE token_id = ?
+                """,
+                (timestamp, timestamp, int(complete), token_id),
+            )
+
+    def trade_scanned_through(self, token_id: str) -> datetime | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT trades_scanned_through FROM markets WHERE token_id = ?",
+                (token_id,),
+            ).fetchone()
+        if row is None or row["trades_scanned_through"] is None:
+            return None
+        return datetime.fromtimestamp(row["trades_scanned_through"], tz=UTC)
+
     def mark_history_complete(self, token_id: str) -> None:
         with self._connection() as connection:
             connection.execute(
@@ -361,6 +470,21 @@ class CacheRepository:
             ).fetchone()
         return bool(row and row["history_complete"])
 
+    def mark_trades_complete(self, token_id: str) -> None:
+        with self._connection() as connection:
+            connection.execute(
+                "UPDATE markets SET trades_complete = 1 WHERE token_id = ?",
+                (token_id,),
+            )
+
+    def is_trades_complete(self, token_id: str) -> bool:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT trades_complete FROM markets WHERE token_id = ?",
+                (token_id,),
+            ).fetchone()
+        return bool(row and row["trades_complete"])
+
     def freeze_match_if_complete(self, match_id: str) -> bool:
         with self._connection() as connection:
             row = connection.execute(
@@ -371,6 +495,7 @@ class CacheRepository:
                     SUM(
                         mk.closed = 1
                         AND mk.history_complete = 1
+                        AND mk.trades_complete = 1
                         AND mk.settlement_value IN (0.0, 1.0)
                     ) AS complete_count
                 FROM matches m
@@ -444,11 +569,15 @@ class CacheRepository:
             price_points = connection.execute(
                 "SELECT COUNT(*) FROM price_points"
             ).fetchone()[0]
+            trade_points = connection.execute(
+                "SELECT COUNT(*) FROM trade_points"
+            ).fetchone()[0]
         return CacheStats(
             competitions=competitions,
             matches=matches,
             frozen_matches=frozen_matches,
             price_points=price_points,
+            trade_points=trade_points,
         )
 
     def count_open_matches(
@@ -521,6 +650,15 @@ class CacheRepository:
                         """,
                         (market_row["token_id"],),
                     ).fetchall()
+                    trade_rows = connection.execute(
+                        """
+                        SELECT timestamp, price, side, size, transaction_hash
+                        FROM trade_points
+                        WHERE token_id = ?
+                        ORDER BY timestamp, price, side
+                        """,
+                        (market_row["token_id"],),
+                    ).fetchall()
                     markets.append(
                         MarketBacktestData(
                             market_id=market_row["market_id"],
@@ -537,6 +675,19 @@ class CacheRepository:
                                 for price_row in price_rows
                             ),
                             history_complete=bool(market_row["history_complete"]),
+                            trades=tuple(
+                                TradePoint(
+                                    timestamp_utc=datetime.fromtimestamp(
+                                        trade_row["timestamp"], tz=UTC
+                                    ),
+                                    price=trade_row["price"],
+                                    side=trade_row["side"],
+                                    size=trade_row["size"],
+                                    transaction_hash=trade_row["transaction_hash"],
+                                )
+                                for trade_row in trade_rows
+                            ),
+                            trades_complete=bool(market_row["trades_complete"]),
                         )
                     )
                 result.append(

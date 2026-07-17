@@ -13,7 +13,7 @@ import streamlit as st
 
 from polymarket_dashboard.backtest import MarketBacktestData, MatchBacktestData
 from polymarket_dashboard.cache import CacheStats, CachedCompetition
-from polymarket_dashboard.models import PricePoint
+from polymarket_dashboard.models import PricePoint, TradePoint
 from polymarket_dashboard.strategy_page import render_strategy_page
 from polymarket_dashboard.strategy_sync import SyncReport
 
@@ -42,6 +42,8 @@ class FakeRepository:
                     settlement_value=1.0,
                     prices=(PricePoint(kickoff - timedelta(minutes=60), 0.1),
                             PricePoint(kickoff - timedelta(minutes=30), 0.3)),
+                    trades=(TradePoint(kickoff - timedelta(minutes=30), 0.3,
+                                       "SELL", 100.0, "0xtrade"),),
                 ),
                 MarketBacktestData(
                     market_id="market-0-1", score="0-1", token_id="token-0-1",
@@ -83,7 +85,10 @@ render_strategy_page(FakeService(), FakeRepository(), now_provider=lambda: now)
     assert len(app.checkbox) == 17
     assert {item.label for item in app.checkbox if item.value} == {"1-0", "0-1"}
     assert _by_label(app.checkbox, "其他比分")
-    assert any("每场只执行最早一个止盈" in item.value for item in app.caption)
+    assert any(
+        "高于 100%" in item.value and "100%" in item.value and "点差" in item.value
+        for item in app.caption
+    )
     assert _by_label(app.number_input, "平均每比分投入（$）").value == 10.0
     assert _by_label(app.number_input, "本场总投入（$）").value == 20.0
     assert len([item for item in app.number_input if "止盈" in item.label]) == 17

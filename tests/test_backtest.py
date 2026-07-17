@@ -12,7 +12,7 @@ from polymarket_dashboard.backtest import (
     MatchBacktestData,
     run_backtest,
 )
-from polymarket_dashboard.models import PricePoint
+from polymarket_dashboard.models import PricePoint, TradePoint
 
 KICKOFF = datetime(2026, 7, 5, 20, tzinfo=UTC)
 
@@ -24,12 +24,29 @@ def point(minutes_from_kickoff: int, price: float) -> PricePoint:
     )
 
 
+def trade(
+    minutes_from_kickoff: int,
+    price: float,
+    *,
+    side: str = "SELL",
+) -> TradePoint:
+    return TradePoint(
+        timestamp_utc=KICKOFF + timedelta(minutes=minutes_from_kickoff),
+        price=price,
+        side=side,
+        size=100.0,
+        transaction_hash=f"trade-{minutes_from_kickoff}-{price}-{side}",
+    )
+
+
 def market(
     score: str,
     prices: tuple[PricePoint, ...],
     *,
     settlement: float | None = 0.0,
     history_complete: bool = True,
+    trades: tuple[TradePoint, ...] = (),
+    trades_complete: bool = True,
 ) -> MarketBacktestData:
     return MarketBacktestData(
         market_id=f"market-{score}",
@@ -38,6 +55,8 @@ def market(
         settlement_value=settlement,
         prices=prices,
         history_complete=history_complete,
+        trades=trades,
+        trades_complete=trades_complete,
     )
 
 
@@ -99,10 +118,18 @@ def test_incomplete_selected_history_excludes_match_even_when_prices_exist():
     assert "1-0" in report.exclusions[0].reason
 
 
-def test_only_earliest_take_profit_exits_and_later_signal_settles():
+def test_equal_stake_sells_each_leg_on_its_own_verified_sell_trade():
     selected = match(
-        market("1-0", (point(-59, 0.10), point(-30, 0.31))),
-        market("0-1", (point(-60, 0.20), point(-10, 0.60))),
+        market(
+            "1-0",
+            (point(-59, 0.10), point(-30, 0.31)),
+            trades=(trade(-30, 0.31),),
+        ),
+        market(
+            "0-1",
+            (point(-60, 0.20), point(-10, 0.60)),
+            trades=(trade(-10, 0.60),),
+        ),
     )
 
     report = run_backtest([selected], config(strategy_mode="equal_stake"))
@@ -112,10 +139,24 @@ def test_only_earliest_take_profit_exits_and_later_signal_settles():
     assert result.equal_payout_amount is None
     assert [leg.stake for leg in result.legs] == pytest.approx([10, 10])
     assert [leg.entry_price for leg in result.legs] == pytest.approx([0.10, 0.20])
-    assert [leg.exit_type for leg in result.legs] == ["take_profit", "settlement"]
-    assert [leg.exit_price for leg in result.legs] == pytest.approx([0.30, 0.0])
+    assert [leg.exit_type for leg in result.legs] == ["take_profit", "take_profit"]
+    assert [leg.exit_price for leg in result.legs] == pytest.approx([0.30, 0.60])
     assert result.invested == pytest.approx(20)
-    assert result.pnl == pytest.approx(10)
+    assert result.pnl == pytest.approx(40)
+
+
+def test_midpoint_spikes_without_sell_trades_do_not_trigger_take_profit():
+    selected = match(
+        market("1-0", (point(-60, 0.085), point(-2, 0.495))),
+        market("0-1", (point(-60, 0.085), point(0, 0.46))),
+    )
+
+    report = run_backtest([selected], config(strategy_mode="equal_stake"))
+
+    result = report.matches[0]
+    assert [leg.exit_type for leg in result.legs] == ["settlement", "settlement"]
+    assert result.invested == pytest.approx(20)
+    assert result.pnl == pytest.approx(-20)
 
 
 def test_equal_payout_uses_first_common_decision_time_and_equalizes_shares():
@@ -189,7 +230,11 @@ def test_other_score_is_a_regular_selectable_settlement_leg():
 
 def test_competition_and_score_summaries_are_generic():
     selected = match(
-        market("1-0", (point(-60, 0.10), point(-30, 0.30))),
+        market(
+            "1-0",
+            (point(-60, 0.10), point(-30, 0.30)),
+            trades=(trade(-30, 0.30),),
+        ),
         market("0-1", (point(-60, 0.20),), settlement=0.0),
     )
 
@@ -247,10 +292,20 @@ def test_target_above_one_is_held_to_official_settlement():
     ]
 
 
-def test_simultaneous_take_profit_uses_selected_score_order_as_tiebreaker():
+def test_one_hundred_percent_target_exits_every_leg_immediately():
     selected = match(
-        market("1-0", (point(-60, 0.10),), settlement=0.0),
-        market("0-1", (point(-60, 0.20),), settlement=0.0),
+        market(
+            "1-0",
+            (point(-60, 0.10),),
+            settlement=0.0,
+            trades_complete=False,
+        ),
+        market(
+            "0-1",
+            (point(-60, 0.20),),
+            settlement=0.0,
+            trades_complete=False,
+        ),
     )
 
     report = run_backtest(
@@ -259,9 +314,12 @@ def test_simultaneous_take_profit_uses_selected_score_order_as_tiebreaker():
     )
 
     result = report.matches[0]
-    assert [leg.exit_type for leg in result.legs] == ["take_profit", "settlement"]
-    assert result.legs[0].exit_time == result.legs[0].entry_time
-    assert result.pnl == pytest.approx(-10)
+    assert [leg.exit_type for leg in result.legs] == ["take_profit", "take_profit"]
+    assert [leg.exit_time for leg in result.legs] == [
+        result.legs[0].entry_time,
+        result.legs[1].entry_time,
+    ]
+    assert result.pnl == pytest.approx(0)
 
 
 def test_entry_price_must_be_strictly_before_kickoff():

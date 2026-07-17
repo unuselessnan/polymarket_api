@@ -2,8 +2,9 @@ import json
 from datetime import UTC, datetime
 
 import httpx
+import pytest
 
-from polymarket_dashboard.api import ClobClient, GammaClient
+from polymarket_dashboard.api import ClobClient, DataApiClient, GammaClient
 
 
 def test_gamma_client_lists_open_and_closed_game_events_without_duplicates():
@@ -219,3 +220,75 @@ def test_gamma_client_loads_only_requested_series_details_in_input_order():
 
     assert [item["id"] for item in series] == ["11433", "10188"]
     assert sorted(paths) == ["/series/10188", "/series/11433"]
+
+
+def test_data_api_client_fetches_public_taker_trades_for_event_window():
+    captured = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.update(request.url.params)
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "asset": "yes-1-0",
+                    "timestamp": 1783281300,
+                    "price": 0.31,
+                    "side": "SELL",
+                    "size": 100,
+                    "transactionHash": "0xtrade",
+                }
+            ],
+        )
+
+    client = DataApiClient(
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        sleep=lambda _seconds: None,
+    )
+
+    rows = client.get_event_trades(
+        "636345", start_ts=1783278000, end_ts=1783285200
+    )
+
+    assert captured == {
+        "eventId": "636345",
+        "start": "1783278000",
+        "end": "1783285200",
+        "limit": "10000",
+        "offset": "0",
+        "takerOnly": "true",
+    }
+    assert rows[0]["side"] == "SELL"
+
+
+@pytest.mark.parametrize("row_count", [10000, 20000, 20001])
+def test_data_api_client_time_slices_trade_windows_past_offset_cap(row_count):
+    base_timestamp = 1783278000
+    rows = [
+        {"asset": "token", "timestamp": base_timestamp + index}
+        for index in range(row_count)
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        start = int(request.url.params["start"])
+        end = int(request.url.params["end"])
+        offset = int(request.url.params["offset"])
+        limit = int(request.url.params["limit"])
+        window = [row for row in rows if start <= row["timestamp"] <= end]
+        return httpx.Response(200, json=window[offset : offset + limit])
+
+    client = DataApiClient(
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        sleep=lambda _seconds: None,
+    )
+
+    result = client.get_event_trades(
+        "636345",
+        start_ts=base_timestamp,
+        end_ts=base_timestamp + row_count - 1,
+    )
+
+    assert len(result) == row_count
+    assert {row["timestamp"] for row in result} == {
+        base_timestamp + index for index in range(row_count)
+    }

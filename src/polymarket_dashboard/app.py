@@ -10,7 +10,7 @@ import httpx
 import pandas as pd
 import streamlit as st
 
-from polymarket_dashboard.api import ClobClient, GammaClient
+from polymarket_dashboard.api import ClobClient, DataApiClient, GammaClient
 from polymarket_dashboard.cache import CacheRepository
 from polymarket_dashboard.chart import SHANGHAI, build_probability_figure
 from polymarket_dashboard.dashboard import (
@@ -32,6 +32,7 @@ from polymarket_dashboard.resolver import (
 )
 from polymarket_dashboard.strategy_page import render_strategy_page
 from polymarket_dashboard.strategy_sync import StrategyDataService
+from polymarket_dashboard.trades import TradeFetchResult, fetch_trade_histories
 from polymarket_dashboard.ui_state import SelectionAction, update_selection
 
 HistoryLoader = Callable[[list[MarketSeries], int, int, bool], HistoryFetchResult]
@@ -374,6 +375,11 @@ def _clob_client() -> ClobClient:
 
 
 @st.cache_resource
+def _data_api_client() -> DataApiClient:
+    return DataApiClient()
+
+
+@st.cache_resource
 def _strategy_repository() -> CacheRepository:
     return CacheRepository(CACHE_PATH)
 
@@ -384,6 +390,7 @@ def _strategy_service() -> StrategyDataService:
         _strategy_repository(),
         _gamma_client(),
         _history_loader,
+        _trade_loader,
     )
 
 
@@ -420,6 +427,23 @@ def _history_loader(
     if closed:
         return _closed_histories(frozen, start_ts, end_ts)
     return _live_histories(frozen, start_ts, end_ts)
+
+
+def _trade_loader(
+    event_id: str,
+    token_ids: tuple[str, ...],
+    start_ts: int,
+    end_ts: int,
+    _closed: bool,
+) -> TradeFetchResult:
+    # SQLite owns persistence; avoiding st.cache_data also avoids stale custom-class pickles.
+    return fetch_trade_histories(
+        event_id,
+        token_ids,
+        start_ts=start_ts,
+        end_ts=end_ts,
+        client=_data_api_client(),
+    )
 
 
 def _load_dashboard(

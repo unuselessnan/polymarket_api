@@ -205,3 +205,76 @@ class ClobClient:
             },
         )
         return dict(payload.get("history") or {})
+
+
+class DataApiClient:
+    """Public executed-trade client used to validate backtest exits."""
+
+    base_url = "https://data-api.polymarket.com"
+
+    def __init__(
+        self,
+        *,
+        http_client: httpx.Client | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.http_client = http_client or httpx.Client(
+            timeout=httpx.Timeout(60, connect=5),
+            headers={"User-Agent": "polymarket-football-dashboard/0.1"},
+        )
+        self.sleep = sleep
+
+    def _get(self, path: str, *, params: dict[str, Any]) -> Any:
+        delays = (0.5, 1.0, 2.0)
+        for attempt in range(4):
+            try:
+                response = self.http_client.get(f"{self.base_url}{path}", params=params)
+                response.raise_for_status()
+                return response.json()
+            except httpx.HTTPStatusError as error:
+                retryable = error.response.status_code == 429 or error.response.status_code >= 500
+                if not retryable or attempt == 3:
+                    raise
+                retry_after = error.response.headers.get("Retry-After")
+                delay = float(retry_after) if retry_after else delays[attempt]
+                self.sleep(delay)
+            except httpx.RequestError:
+                if attempt == 3:
+                    raise
+                self.sleep(delays[attempt])
+        raise RuntimeError("unreachable")
+
+    def get_event_trades(
+        self,
+        event_id: str,
+        *,
+        start_ts: int,
+        end_ts: int,
+    ) -> list[dict[str, Any]]:
+        def window(window_start: int, window_end: int) -> list[dict[str, Any]]:
+            rows: list[dict[str, Any]] = []
+            for offset in (0, 10000):
+                page = list(
+                    self._get(
+                        "/trades",
+                        params={
+                            "eventId": event_id,
+                            "start": window_start,
+                            "end": window_end,
+                            "limit": 10000,
+                            "offset": offset,
+                            "takerOnly": "true",
+                        },
+                    )
+                    or []
+                )
+                rows.extend(page)
+                if len(page) < 10000:
+                    return rows
+
+            if window_start >= window_end:
+                raise RuntimeError("单秒成交记录超过 Data API 分页上限")
+            midpoint = (window_start + window_end) // 2
+            return window(window_start, midpoint) + window(midpoint + 1, window_end)
+
+        return window(start_ts, end_ts)
