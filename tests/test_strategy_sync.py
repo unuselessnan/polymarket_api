@@ -389,6 +389,96 @@ def test_sync_retries_only_failed_tokens(tmp_path):
     assert repository.is_history_complete("token-0-1")
 
 
+class RaiseOnceHistoryLoader:
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, series, start_ts, end_ts, closed):
+        self.calls.append((tuple(item.token_id for item in series), start_ts, end_ts, closed))
+        if len(self.calls) == 1:
+            raise RuntimeError("Cannot serialize HistoryFetchResult")
+        return HistoryFetchResult(
+            histories={
+                item.token_id: (
+                    PricePoint(KICKOFF - timedelta(minutes=60), 0.1),
+                    PricePoint(KICKOFF - timedelta(minutes=30), 0.3),
+                )
+                for item in series
+            },
+            failures={},
+        )
+
+
+def test_unexpected_history_loader_error_does_not_block_later_matches(tmp_path):
+    first = event_payloads()
+    second = deepcopy(event_payloads())
+    second_kickoff = KICKOFF + timedelta(days=1)
+    second[0].update(
+        {
+            "id": "second-root",
+            "gameId": "second-game",
+            "title": "Second Home vs. Second Away",
+            "startTime": second_kickoff.isoformat(),
+            "finishedTimestamp": (second_kickoff + timedelta(hours=2)).isoformat(),
+        }
+    )
+    second[1].update(
+        {
+            "id": "second-exact",
+            "gameId": "second-game",
+            "title": "Second Home vs. Second Away - Exact Score",
+            "startTime": second_kickoff.isoformat(),
+            "finishedTimestamp": (second_kickoff + timedelta(hours=2)).isoformat(),
+        }
+    )
+    for market in second[1]["markets"]:
+        score = "other" if "Any Other" in market["groupItemTitle"] else market["groupItemTitle"]
+        market["id"] = f"second-market-{score}"
+        market["conditionId"] = f"second-condition-{score}"
+        market["clobTokenIds"] = f'["second-token-{score}", "second-no-{score}"]'
+
+    history = RaiseOnceHistoryLoader()
+    repository, _gamma, _loader, _trades, service = make_service(
+        tmp_path, events=first + second, history=history
+    )
+    selected = BacktestConfig(competition_ids=("10188",), date_mode="season")
+
+    first_report = service.sync(selected, now=NOW)
+
+    assert first_report.discovered_matches == 2
+    assert first_report.failed_tokens == 2
+    assert first_report.failed_batches == 1
+    assert repository.is_history_complete("second-token-1-0")
+    assert repository.is_history_complete("second-token-0-1")
+    assert not repository.is_history_complete("token-1-0")
+
+    second_report = service.sync(selected, now=NOW + timedelta(minutes=1))
+
+    assert second_report.failed_tokens == 0
+    assert repository.is_history_complete("token-1-0")
+    assert repository.is_history_complete("token-0-1")
+
+
+def test_ended_match_without_finished_timestamp_uses_bounded_close_fallback(tmp_path):
+    events = event_payloads()
+    events[0]["finishedTimestamp"] = None
+    events[1]["finishedTimestamp"] = None
+    for market in events[1]["markets"]:
+        market["closedTime"] = (KICKOFF + timedelta(hours=6)).isoformat()
+
+    repository, _gamma, history, _trades, service = make_service(
+        tmp_path, events=events
+    )
+    selected = BacktestConfig(competition_ids=("10188",), date_mode="season")
+
+    report = service.sync(selected, now=NOW)
+
+    expected_finished = KICKOFF + timedelta(hours=3)
+    assert report.updated_matches == 1
+    assert history.calls[0][2] == int(expected_finished.timestamp())
+    assert repository.load_backtest_matches(("10188",))[0].finished_time == expected_finished
+
+
 class PartialFailureTradeLoader:
     def __init__(self):
         self.calls = []

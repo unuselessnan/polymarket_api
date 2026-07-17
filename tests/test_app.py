@@ -1,11 +1,13 @@
+import pickle
 from datetime import UTC, datetime
 from pathlib import Path
 
 from streamlit.testing.v1 import AppTest
 
+import polymarket_dashboard.app as app_module
 from polymarket_dashboard.app import _format_time, _market_rows
 from polymarket_dashboard.history import HistoryFetchResult
-from polymarket_dashboard.models import EventGroup
+from polymarket_dashboard.models import EventGroup, PricePoint
 
 APP_PATH = Path(__file__).parents[1] / "src" / "polymarket_dashboard" / "app.py"
 
@@ -53,6 +55,69 @@ def test_market_rows_only_include_the_selected_market_type():
     )
 
     assert [row["Market ID"] for row in rows] == ["moneyline"]
+
+
+def test_strategy_history_loader_bypasses_streamlit_data_cache(monkeypatch):
+    expected = HistoryFetchResult(histories={}, failures={})
+    calls = []
+
+    def fake_fetch(series, *, start_ts, end_ts, fidelity, client):
+        calls.append((series, start_ts, end_ts, fidelity, client))
+        return expected
+
+    clob = object()
+    monkeypatch.setattr(app_module, "fetch_price_histories", fake_fetch)
+    monkeypatch.setattr(app_module, "_clob_client", lambda: clob)
+    monkeypatch.setattr(
+        app_module,
+        "_live_histories",
+        lambda *_args: (_ for _ in ()).throw(AssertionError("cache used")),
+    )
+    monkeypatch.setattr(
+        app_module,
+        "_closed_histories",
+        lambda *_args: (_ for _ in ()).throw(AssertionError("cache used")),
+    )
+
+    result = app_module._strategy_history_loader([], 1, 2, False)
+
+    assert result is expected
+    assert calls == [([], 1, 2, 1, clob)]
+
+
+def test_strategy_service_uses_uncached_history_loader(monkeypatch):
+    repository = object()
+    gamma = object()
+    monkeypatch.setattr(app_module, "_strategy_repository", lambda: repository)
+    monkeypatch.setattr(app_module, "_gamma_client", lambda: gamma)
+
+    service = app_module._strategy_service.__wrapped__()
+
+    assert service.repository is repository
+    assert service.gamma_client is gamma
+    assert service.history_loader is app_module._strategy_history_loader
+
+
+def test_streamlit_history_cache_payload_contains_only_builtin_values():
+    source = HistoryFetchResult(
+        histories={
+            "token": (
+                PricePoint(datetime(2026, 7, 18, 1, 2, tzinfo=UTC), 0.25),
+            )
+        },
+        failures={"failed": "temporary"},
+        failed_batches=1,
+    )
+
+    payload = app_module._history_cache_payload(source)
+
+    assert payload == (
+        (("token", ((1784336520, 0.25),)),),
+        (("failed", "temporary"),),
+        1,
+    )
+    assert pickle.loads(pickle.dumps(payload)) == payload
+    assert app_module._history_result_from_payload(payload) == source
 
 
 def test_app_initial_state_and_blank_reference_error():

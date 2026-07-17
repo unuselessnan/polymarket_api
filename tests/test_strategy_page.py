@@ -29,6 +29,50 @@ def test_auto_retry_stays_active_for_ended_sync_failures():
     assert not _needs_auto_retry(_sync_report(), open_matches=0)
 
 
+def test_strategy_page_arms_auto_retry_when_sync_raises():
+    script = r'''
+from datetime import UTC, datetime
+
+from polymarket_dashboard.cache import CacheStats, CachedCompetition
+from polymarket_dashboard.strategy_page import render_strategy_page
+
+now = datetime(2026, 7, 18, 1, tzinfo=UTC)
+
+class FakeRepository:
+    def cache_stats(self):
+        return CacheStats(competitions=1, matches=0, frozen_matches=0, price_points=0)
+
+    def load_backtest_matches(self, competition_ids, *, start_time=None, end_time=None):
+        return []
+
+    def count_open_matches(self, competition_ids, *, start_time=None, end_time=None):
+        return 0
+
+class FailingService:
+    def load_competitions(self, *, now, force=False):
+        return [CachedCompetition(
+            series_id="10439", sport_code="chi", title="Chinese Super League",
+            slug="chinese-super-league", season_start=None, active=True, updated_at=now,
+        )]
+
+    def sync(self, config, *, now):
+        raise RuntimeError("temporary API failure")
+
+render_strategy_page(FailingService(), FakeRepository(), now_provider=lambda: now)
+'''
+    app = AppTest.from_string(script, default_timeout=10).run()
+    app.multiselect[0].set_value([app.multiselect[0].options[0]])
+    app.run()
+
+    app.button[0].click()
+    app.run()
+
+    assert not app.exception
+    assert app.error
+    assert "strategy_auto_scope" in app.session_state
+    assert app.session_state["strategy_last_auto_sync"] is not None
+
+
 def test_strategy_page_exposes_seventeen_scores_linked_budgets_and_long_results():
     script = r'''
 from datetime import UTC, datetime, timedelta

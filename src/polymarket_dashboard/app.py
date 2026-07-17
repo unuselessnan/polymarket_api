@@ -22,7 +22,7 @@ from polymarket_dashboard.dashboard import (
 )
 from polymarket_dashboard.history import HistoryFetchResult, fetch_price_histories
 from polymarket_dashboard.interactive_chart import render_interactive_chart
-from polymarket_dashboard.models import EventGroup, MarketSeries, ResolvedMatch
+from polymarket_dashboard.models import EventGroup, MarketSeries, PricePoint, ResolvedMatch
 from polymarket_dashboard.resolver import (
     AmbiguousReference,
     InvalidReference,
@@ -37,6 +37,11 @@ from polymarket_dashboard.ui_state import SelectionAction, update_selection
 
 HistoryLoader = Callable[[list[MarketSeries], int, int, bool], HistoryFetchResult]
 CACHE_PATH = Path(__file__).resolve().parents[2] / "data" / "polymarket_cache.sqlite3"
+HistoryCachePayload = tuple[
+    tuple[tuple[str, tuple[tuple[int, float], ...]], ...],
+    tuple[tuple[str, str], ...],
+    int,
+]
 
 
 PAGE_STYLES = """
@@ -389,34 +394,71 @@ def _strategy_service() -> StrategyDataService:
     return StrategyDataService(
         _strategy_repository(),
         _gamma_client(),
-        _history_loader,
+        _strategy_history_loader,
         _trade_loader,
+    )
+
+
+def _history_cache_payload(result: HistoryFetchResult) -> HistoryCachePayload:
+    """Keep custom domain objects outside Streamlit's pickle cache boundary."""
+    histories = tuple(
+        (
+            token_id,
+            tuple(
+                (int(point.timestamp_utc.timestamp()), point.probability)
+                for point in points
+            ),
+        )
+        for token_id, points in result.histories.items()
+    )
+    return histories, tuple(result.failures.items()), result.failed_batches
+
+
+def _history_result_from_payload(payload: HistoryCachePayload) -> HistoryFetchResult:
+    histories, failures, failed_batches = payload
+    return HistoryFetchResult(
+        histories={
+            token_id: tuple(
+                PricePoint(
+                    timestamp_utc=datetime.fromtimestamp(timestamp, tz=UTC),
+                    probability=probability,
+                )
+                for timestamp, probability in points
+            )
+            for token_id, points in histories
+        },
+        failures=dict(failures),
+        failed_batches=failed_batches,
     )
 
 
 @st.cache_data(show_spinner=False)
 def _closed_histories(
     series: tuple[MarketSeries, ...], start_ts: int, end_ts: int
-) -> HistoryFetchResult:
-    return fetch_price_histories(
-        list(series),
-        start_ts=start_ts,
-        end_ts=end_ts,
-        fidelity=1,
-        client=_clob_client(),
+) -> HistoryCachePayload:
+    return _history_cache_payload(
+        fetch_price_histories(
+            list(series),
+            start_ts=start_ts,
+            end_ts=end_ts,
+            fidelity=1,
+            client=_clob_client(),
+        )
     )
 
 
 @st.cache_data(ttl=55, show_spinner=False)
 def _live_histories(
     series: tuple[MarketSeries, ...], start_ts: int, end_ts: int
-) -> HistoryFetchResult:
-    return fetch_price_histories(
-        list(series),
-        start_ts=start_ts,
-        end_ts=end_ts,
-        fidelity=1,
-        client=_clob_client(),
+) -> HistoryCachePayload:
+    return _history_cache_payload(
+        fetch_price_histories(
+            list(series),
+            start_ts=start_ts,
+            end_ts=end_ts,
+            fidelity=1,
+            client=_clob_client(),
+        )
     )
 
 
@@ -425,8 +467,24 @@ def _history_loader(
 ) -> HistoryFetchResult:
     frozen = tuple(series)
     if closed:
-        return _closed_histories(frozen, start_ts, end_ts)
-    return _live_histories(frozen, start_ts, end_ts)
+        return _history_result_from_payload(
+            _closed_histories(frozen, start_ts, end_ts)
+        )
+    return _history_result_from_payload(_live_histories(frozen, start_ts, end_ts))
+
+
+def _strategy_history_loader(
+    series: list[MarketSeries], start_ts: int, end_ts: int, _closed: bool
+) -> HistoryFetchResult:
+    # SQLite is the strategy cache. A second Streamlit pickle cache adds stale failures
+    # and can break across hot reloads when custom classes have been redefined.
+    return fetch_price_histories(
+        series,
+        start_ts=start_ts,
+        end_ts=end_ts,
+        fidelity=1,
+        client=_clob_client(),
+    )
 
 
 def _trade_loader(

@@ -23,6 +23,7 @@ from .models import EventGroup, MarketInfo, MarketSeries
 from .trades import TradeFetchResult
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
+MAX_FALLBACK_MATCH_DURATION = timedelta(hours=3)
 
 HistoryLoader = Callable[
     [list[MarketSeries], int, int, bool],
@@ -113,6 +114,29 @@ def _settlement_value(market: MarketInfo) -> float | None:
 
 def _base_match_title(title: str) -> str:
     return re.sub(r"\s*-\s*Exact Score\s*$", "", title, flags=re.IGNORECASE).casefold()
+
+
+def _effective_finished_time(
+    root: EventGroup,
+    exact: EventGroup,
+    *,
+    ended: bool,
+    now: datetime,
+) -> datetime | None:
+    if not ended or root.start_time is None:
+        return root.finished_time
+    explicit = root.finished_time or exact.finished_time
+    if explicit is not None:
+        return explicit
+
+    maximum = root.start_time + MAX_FALLBACK_MATCH_DURATION
+    market_closes = [
+        market.closed_time
+        for market in exact.markets
+        if market.closed_time is not None and market.closed_time > root.start_time
+    ]
+    inferred = min(max(market_closes), maximum) if market_closes else maximum
+    return min(inferred, now)
 
 
 class StrategyDataService:
@@ -248,6 +272,12 @@ class StrategyDataService:
 
             discovered_matches += 1
             ended = bool(root.ended or (root.closed and root.finished_time is not None))
+            finished_time = _effective_finished_time(
+                root,
+                exact,
+                ended=ended,
+                now=now,
+            )
             cached_match = CachedMatch(
                 match_id=root.id,
                 game_id=game_id,
@@ -255,7 +285,7 @@ class StrategyDataService:
                 exact_score_event_id=exact.id,
                 title=root.title,
                 kickoff=root.start_time,
-                finished_time=root.finished_time,
+                finished_time=finished_time,
                 final_score=root.score,
                 ended=ended,
                 updated_at=now,
@@ -323,7 +353,7 @@ class StrategyDataService:
                 continue
 
             window_start = root.start_time - timedelta(minutes=60)
-            history_end = root.finished_time if ended else now
+            history_end = finished_time if ended else now
             if history_end is None or history_end <= window_start:
                 continue
             updated_matches += 1
@@ -337,12 +367,22 @@ class StrategyDataService:
                         if last_timestamp
                         else window_start
                     )
-                result = self.history_loader(
-                    needed_history_series,
-                    int(min(history_starts).timestamp()),
-                    int(history_end.timestamp()),
-                    ended,
-                )
+                try:
+                    result = self.history_loader(
+                        needed_history_series,
+                        int(min(history_starts).timestamp()),
+                        int(history_end.timestamp()),
+                        ended,
+                    )
+                except Exception as error:  # noqa: BLE001 - isolate one match and retry it
+                    message = str(error) or error.__class__.__name__
+                    result = HistoryFetchResult(
+                        histories={},
+                        failures={
+                            item.token_id: message for item in needed_history_series
+                        },
+                        failed_batches=1,
+                    )
                 downloaded_price_points += sum(
                     len(points) for points in result.histories.values()
                 )

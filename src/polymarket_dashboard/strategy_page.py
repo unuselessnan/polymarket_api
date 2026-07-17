@@ -407,6 +407,8 @@ def render_strategy_page(
                     st.session_state.pop("strategy_auto_scope", None)
                     st.session_state.pop("strategy_last_auto_sync", None)
             except Exception as error:  # noqa: BLE001 - keep cached analysis available
+                st.session_state["strategy_auto_scope"] = sync_scope_key(config)
+                st.session_state["strategy_last_auto_sync"] = now
                 st.error(f"同步失败：{error}")
 
     sync_report = st.session_state.get("strategy_sync_report")
