@@ -2,6 +2,7 @@ import sqlite3
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
+from polymarket_dashboard.backtest import EXACT_SCORE_KEYS
 from polymarket_dashboard.cache import (
     CachedCompetition,
     CachedMarket,
@@ -70,36 +71,120 @@ def test_cache_persists_normalized_backtest_data_and_deduplicates_prices(tmp_pat
     repository.upsert_price_points(
         "token-0-1", [PricePoint(KICKOFF - timedelta(minutes=60), 0.20)]
     )
+    repository.mark_history_complete("token-1-0")
 
     reopened = CacheRepository(path)
     assert reopened.list_competitions() == [competition()]
     loaded = reopened.load_backtest_matches(("11433",))
     assert len(loaded) == 1
     assert loaded[0].match_id == "636329"
-    assert [market.score for market in loaded[0].markets] == ["1-0", "0-1"]
-    assert loaded[0].markets[0].prices == tuple(prices)
+    assert {market.score for market in loaded[0].markets} == {"1-0", "0-1"}
+    one_zero = next(item for item in loaded[0].markets if item.score == "1-0")
+    zero_one = next(item for item in loaded[0].markets if item.score == "0-1")
+    assert one_zero.prices == tuple(prices)
+    assert one_zero.history_complete
+    assert not zero_one.history_complete
     assert reopened.last_price_timestamp("token-1-0") == prices[-1].timestamp_utc
 
     with sqlite3.connect(path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 2
         assert connection.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
 
 
-def test_cache_freezes_only_ended_matches_with_two_settled_complete_markets(tmp_path):
+def test_cache_freezes_only_after_all_seventeen_markets_are_complete(tmp_path):
     repository = CacheRepository(tmp_path / "cache.sqlite3")
     repository.upsert_competitions([competition()])
     repository.upsert_match(cached_match())
     repository.upsert_markets(
-        [cached_market("1-0", 1.0), cached_market("0-1", 0.0)]
+        [
+            cached_market(score, 1.0 if score == "1-0" else 0.0)
+            for score in EXACT_SCORE_KEYS
+        ]
     )
 
-    repository.mark_history_complete("token-1-0")
+    for score in EXACT_SCORE_KEYS[:-1]:
+        repository.mark_history_complete(f"token-{score}")
     assert not repository.freeze_match_if_complete("636329")
     assert not repository.is_match_frozen("636329")
 
-    repository.mark_history_complete("token-0-1")
+    repository.mark_history_complete("token-other")
     assert repository.freeze_match_if_complete("636329")
     assert repository.is_match_frozen("636329")
+
+
+def test_cache_exposes_per_token_history_completion(tmp_path):
+    repository = CacheRepository(tmp_path / "cache.sqlite3")
+    repository.upsert_competitions([competition()])
+    repository.upsert_match(cached_match())
+    repository.upsert_markets([cached_market("other", 0.0)])
+
+    assert not repository.is_history_complete("token-other")
+    repository.mark_history_complete("token-other")
+    assert repository.is_history_complete("token-other")
+
+
+def test_cache_migrates_v1_markets_and_prices_without_data_loss(tmp_path):
+    path = tmp_path / "cache.sqlite3"
+    with sqlite3.connect(path) as connection:
+        connection.executescript(
+            """
+            CREATE TABLE competitions (
+                series_id TEXT PRIMARY KEY, sport_code TEXT NOT NULL,
+                title TEXT NOT NULL, slug TEXT NOT NULL, season_start TEXT,
+                active INTEGER NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE matches (
+                match_id TEXT PRIMARY KEY, game_id TEXT NOT NULL,
+                competition_id TEXT NOT NULL REFERENCES competitions(series_id),
+                exact_score_event_id TEXT NOT NULL, title TEXT NOT NULL,
+                kickoff TEXT NOT NULL, finished_time TEXT, final_score TEXT,
+                ended INTEGER NOT NULL, frozen INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL, UNIQUE (competition_id, game_id)
+            );
+            CREATE TABLE markets (
+                market_id TEXT PRIMARY KEY,
+                match_id TEXT NOT NULL REFERENCES matches(match_id) ON DELETE CASCADE,
+                score TEXT NOT NULL CHECK (score IN ('1-0', '0-1')),
+                token_id TEXT NOT NULL UNIQUE, settlement_value REAL,
+                closed INTEGER NOT NULL, history_complete INTEGER NOT NULL DEFAULT 0,
+                UNIQUE (match_id, score)
+            );
+            CREATE TABLE price_points (
+                token_id TEXT NOT NULL REFERENCES markets(token_id) ON DELETE CASCADE,
+                timestamp INTEGER NOT NULL, price REAL NOT NULL,
+                PRIMARY KEY (token_id, timestamp)
+            );
+            CREATE TABLE sync_state (
+                scope_key TEXT PRIMARY KEY, updated_at TEXT NOT NULL,
+                completed INTEGER NOT NULL, error TEXT
+            );
+            INSERT INTO competitions VALUES (
+                '11433', 'fifwc', 'FIFA World Cup', 'soccer-fifwc', NULL, 1,
+                '2026-07-17T00:00:00+00:00'
+            );
+            INSERT INTO matches VALUES (
+                '636329', '90086987', '11433', '636345', 'USA vs Bosnia',
+                '2026-07-05T20:00:00+00:00', '2026-07-05T22:00:00+00:00',
+                '1-0', 1, 1, '2026-07-17T00:00:00+00:00'
+            );
+            INSERT INTO markets VALUES (
+                'market-1-0', '636329', '1-0', 'token-1-0', 1.0, 1, 1
+            );
+            INSERT INTO price_points VALUES ('token-1-0', 1783280400, 0.1);
+            PRAGMA user_version = 1;
+            """
+        )
+
+    repository = CacheRepository(path)
+    repository.upsert_markets([cached_market("other", 0.0)])
+
+    with sqlite3.connect(path) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert connection.execute("SELECT COUNT(*) FROM markets").fetchone()[0] == 2
+        assert connection.execute("SELECT COUNT(*) FROM price_points").fetchone()[0] == 1
+    assert repository.is_history_complete("token-1-0")
+    assert not repository.is_match_frozen("636329")
 
 
 def test_cache_reports_counts_and_persists_sync_state(tmp_path):

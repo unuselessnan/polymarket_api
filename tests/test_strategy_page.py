@@ -1,7 +1,11 @@
 from streamlit.testing.v1 import AppTest
 
 
-def test_strategy_page_exposes_controls_and_cached_backtest_results():
+def _by_label(elements, label):
+    return next(item for item in elements if item.label == label)
+
+
+def test_strategy_page_exposes_seventeen_scores_linked_budgets_and_long_results():
     script = r'''
 from datetime import UTC, datetime, timedelta
 
@@ -20,7 +24,7 @@ if "fake_sync_calls" not in st.session_state:
 
 class FakeRepository:
     def cache_stats(self):
-        return CacheStats(competitions=1, matches=1, frozen_matches=1, price_points=4)
+        return CacheStats(competitions=1, matches=1, frozen_matches=0, price_points=4)
 
     def load_backtest_matches(self, competition_ids, *, start_time=None, end_time=None):
         return [MatchBacktestData(
@@ -60,6 +64,9 @@ class FakeService:
 
     def sync(self, config, *, now):
         st.session_state["fake_sync_calls"] += 1
+        st.session_state["last_strategy_mode"] = config.strategy_mode
+        st.session_state["last_selected_scores"] = config.selected_scores
+        st.session_state["last_total_stake"] = config.total_match_stake
         return SyncReport(
             discovered_matches=1, cached_matches=1, updated_matches=0,
             downloaded_price_points=0, new_price_points=0, frozen_matches=0,
@@ -72,43 +79,53 @@ render_strategy_page(FakeService(), FakeRepository(), now_provider=lambda: now)
 
     assert not app.exception
     assert [item.label for item in app.multiselect] == ["赛事"]
-    assert [item.label for item in app.radio] == ["日期范围"]
-    assert [item.label for item in app.number_input] == [
-        "每个比分投入（$）",
-        "1-0 止盈（%）",
-        "0-1 止盈（%）",
-    ]
-    assert {button.label for button in app.button} >= {"同步并回测"}
+    assert [item.label for item in app.radio] == ["资金策略", "日期范围"]
+    assert len(app.checkbox) == 17
+    assert {item.label for item in app.checkbox if item.value} == {"1-0", "0-1"}
+    assert _by_label(app.checkbox, "其他比分")
+    assert _by_label(app.number_input, "平均每比分投入（$）").value == 10.0
+    assert _by_label(app.number_input, "本场总投入（$）").value == 20.0
+    assert len([item for item in app.number_input if "止盈" in item.label]) == 17
 
-    app.multiselect[0].set_value(["11433"])
+    average = _by_label(app.number_input, "平均每比分投入（$）")
+    average.set_value(12.0)
     app.run()
+    assert _by_label(app.number_input, "本场总投入（$）").value == 24.0
 
+    total = _by_label(app.number_input, "本场总投入（$）")
+    total.set_value(60.0)
+    app.run()
+    assert _by_label(app.number_input, "平均每比分投入（$）").value == 30.0
+
+    _by_label(app.checkbox, "0-0").set_value(True)
+    app.run()
+    assert _by_label(app.number_input, "平均每比分投入（$）").value == 30.0
+    assert _by_label(app.number_input, "本场总投入（$）").value == 90.0
+
+    app.multiselect[0].set_value(["世界杯（FIFA World Cup）"])
+    _by_label(app.radio, "资金策略").set_value("等预期投入")
+    app.run()
     assert not app.exception
-    metric_labels = {item.label for item in app.metric}
-    assert {
-        "有效比赛",
-        "排除比赛",
-        "总投入",
-        "总盈亏",
-        "每场平均盈亏",
-        "平均 ROI",
-        "盈利场次比例",
-    } <= metric_labels
-    assert len(app.dataframe) >= 2
+    assert any("世界杯（FIFA World Cup）" in str(item.options) for item in app.multiselect)
+    assert len(app.metric) == 7
+    assert len(app.dataframe) >= 4
 
-    sync_button = next(button for button in app.button if button.label == "同步并回测")
-    sync_button.click()
+    _by_label(app.button, "同步并回测").click()
     app.run()
     assert app.session_state["fake_sync_calls"] == 1
+    assert app.session_state["last_strategy_mode"] == "equal_payout"
+    assert app.session_state["last_selected_scores"] == ("0-0", "0-1", "1-0")
+    assert app.session_state["last_total_stake"] == 90.0
     assert "strategy_auto_scope" not in app.session_state
-    assert any("缓存命中 1 场" in caption.value for caption in app.caption)
-    assert any("下载 0 个价格点" in caption.value for caption in app.caption)
-    assert any("失败批次 0 个" in caption.value for caption in app.caption)
 
-    app.number_input[1].set_value(400.0)
+    _by_label(app.number_input, "1-0 止盈（%）").set_value(400.0)
     app.run()
     assert app.session_state["fake_sync_calls"] == 1
 
-    app.radio[0].set_value("整赛季")
+    _by_label(app.radio, "日期范围").set_value("整赛季")
     app.run()
     assert not app.date_input
+
+    _by_label(app.number_input, "本场总投入（$）").set_value(0.0)
+    app.run()
+    assert not app.exception

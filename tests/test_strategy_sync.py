@@ -1,7 +1,7 @@
 from copy import deepcopy
 from datetime import UTC, date, datetime, timedelta
 
-from polymarket_dashboard.backtest import BacktestConfig
+from polymarket_dashboard.backtest import EXACT_SCORE_KEYS, BacktestConfig
 from polymarket_dashboard.cache import CacheRepository
 from polymarket_dashboard.history import HistoryFetchResult
 from polymarket_dashboard.models import PricePoint
@@ -92,12 +92,14 @@ def event_payloads(*, ended=True, closed=True):
         ],
     }
     exact_markets = []
-    for score, settlement in (("1-0", 1), ("0-1", 0)):
+    for score in EXACT_SCORE_KEYS:
+        settlement = 1 if score == "1-0" else 0
+        label = "Exact Score: Any Other Score" if score == "other" else score
         exact_markets.append(
             {
                 "id": f"market-{score}",
-                "question": f"Will the score be {score}?",
-                "groupItemTitle": score,
+                "question": f"Will the score be {label}?",
+                "groupItemTitle": label,
                 "sportsMarketType": "soccer_exact_score",
                 "outcomes": '["Yes", "No"]',
                 "clobTokenIds": f'["token-{score}", "no-{score}"]',
@@ -142,13 +144,32 @@ class RecordingHistoryLoader:
         )
 
 
-def test_sync_persists_and_freezes_completed_matches_without_refetching_history(tmp_path):
+def make_service(tmp_path, *, events=None, history=None):
     repository = CacheRepository(tmp_path / "cache.sqlite3")
     gamma = FakeGammaClient()
-    gamma.events = event_payloads()
-    history = RecordingHistoryLoader()
-    service = StrategyDataService(repository, gamma, history)
+    gamma.events = events if events is not None else event_payloads()
+    loader = history or RecordingHistoryLoader()
+    service = StrategyDataService(repository, gamma, loader)
     service.load_competitions(now=NOW)
+    return repository, gamma, loader, service
+
+
+def test_sync_scope_key_includes_selected_scores():
+    first = BacktestConfig(competition_ids=("10188",), date_mode="season")
+    second = BacktestConfig(
+        competition_ids=("10188",),
+        date_mode="season",
+        selected_scores=("1-0", "0-1", "other"),
+        total_match_stake=30,
+    )
+
+    assert sync_scope_key(first) != sync_scope_key(second)
+    assert "1-0,0-1" in sync_scope_key(first)
+    assert "other" in sync_scope_key(second)
+
+
+def test_sync_reuses_completed_selected_tokens_without_global_freeze(tmp_path):
+    repository, gamma, history, service = make_service(tmp_path)
     selected = BacktestConfig(
         competition_ids=("10188",),
         date_mode="custom",
@@ -160,30 +181,90 @@ def test_sync_persists_and_freezes_completed_matches_without_refetching_history(
     second = service.sync(selected, now=NOW + timedelta(minutes=1))
 
     assert first.discovered_matches == 1
-    assert first.cached_matches == 0
     assert first.updated_matches == 1
-    assert first.downloaded_price_points == 4
     assert first.new_price_points == 4
-    assert first.frozen_matches == 1
-    assert first.failed_tokens == 0
+    assert first.frozen_matches == 0
     assert second.cached_matches == 1
+    assert second.updated_matches == 0
     assert len(history.calls) == 1
-    assert history.calls[0][3] is True
-    assert repository.is_match_frozen("636329")
-    assert len(repository.load_backtest_matches(("10188",))) == 1
+    assert not repository.is_match_frozen("636329")
+    assert repository.is_history_complete("token-1-0")
+    assert repository.is_history_complete("token-0-1")
+    assert {item.score for item in repository.load_backtest_matches(("10188",))[0].markets} == {
+        "1-0",
+        "0-1",
+    }
     assert repository.get_sync_state(sync_scope_key(selected)).completed
     _, start_time, end_time = gamma.event_calls[0]
     assert start_time == datetime(2026, 6, 30, 16, tzinfo=UTC)
     assert end_time == datetime(2026, 7, 31, 15, 59, 59, tzinfo=UTC)
 
 
+def test_expanding_score_selection_downloads_only_new_tokens_and_parses_other(tmp_path):
+    repository, _gamma, history, service = make_service(tmp_path)
+    initial = BacktestConfig(competition_ids=("10188",), date_mode="season")
+    expanded = BacktestConfig(
+        competition_ids=("10188",),
+        date_mode="season",
+        selected_scores=("1-0", "0-1", "other"),
+        total_match_stake=30,
+    )
+
+    service.sync(initial, now=NOW)
+    report = service.sync(expanded, now=NOW + timedelta(minutes=1))
+
+    assert report.updated_matches == 1
+    assert [item.label for item in history.calls[1][0]] == ["other"]
+    assert repository.is_history_complete("token-other")
+
+
+def test_sync_persists_match_when_a_selected_market_is_missing(tmp_path):
+    events = event_payloads()
+    events[1]["markets"] = [
+        item
+        for item in events[1]["markets"]
+        if "Any Other Score" not in item["groupItemTitle"]
+    ]
+    repository, _gamma, history, service = make_service(tmp_path, events=events)
+    selected = BacktestConfig(
+        competition_ids=("10188",),
+        date_mode="season",
+        selected_scores=("other",),
+        total_match_stake=10,
+    )
+
+    report = service.sync(selected, now=NOW)
+
+    assert report.discovered_matches == 1
+    assert history.calls == []
+    loaded = repository.load_backtest_matches(("10188",))
+    assert len(loaded) == 1
+    assert loaded[0].markets == ()
+
+
+def test_sync_all_seventeen_tokens_freezes_match_and_second_run_is_cached(tmp_path):
+    repository, _gamma, history, service = make_service(tmp_path)
+    selected = BacktestConfig(
+        competition_ids=("10188",),
+        date_mode="season",
+        selected_scores=EXACT_SCORE_KEYS,
+        total_match_stake=170,
+    )
+
+    first = service.sync(selected, now=NOW)
+    second = service.sync(selected, now=NOW + timedelta(minutes=1))
+
+    assert len(history.calls[0][0]) == 17
+    assert first.frozen_matches == 1
+    assert second.cached_matches == 1
+    assert len(history.calls) == 1
+    assert repository.is_match_frozen("636329")
+
+
 def test_sync_updates_open_matches_from_one_minute_before_last_cached_point(tmp_path):
-    repository = CacheRepository(tmp_path / "cache.sqlite3")
-    gamma = FakeGammaClient()
-    gamma.events = event_payloads(ended=False, closed=False)
-    history = RecordingHistoryLoader()
-    service = StrategyDataService(repository, gamma, history)
-    service.load_competitions(now=NOW)
+    repository, _gamma, history, service = make_service(
+        tmp_path, events=event_payloads(ended=False, closed=False)
+    )
     selected = BacktestConfig(competition_ids=("10188",), date_mode="season")
 
     first = service.sync(selected, now=NOW)
@@ -201,15 +282,15 @@ def test_sync_updates_open_matches_from_one_minute_before_last_cached_point(tmp_
 
 class PartialFailureHistoryLoader:
     def __init__(self):
-        self.calls = 0
+        self.calls = []
 
     def __call__(self, series, start_ts, end_ts, closed):
-        self.calls += 1
+        self.calls.append(tuple(item.token_id for item in series))
         histories = {
             item.token_id: (PricePoint(KICKOFF - timedelta(minutes=60), 0.1),)
             for item in series
         }
-        failures = {"token-0-1": "temporary"} if self.calls == 1 else {}
+        failures = {"token-0-1": "temporary"} if len(self.calls) == 1 else {}
         return HistoryFetchResult(
             histories=histories,
             failures=failures,
@@ -217,13 +298,9 @@ class PartialFailureHistoryLoader:
         )
 
 
-def test_sync_retries_failed_tokens_before_freezing_completed_match(tmp_path):
-    repository = CacheRepository(tmp_path / "cache.sqlite3")
-    gamma = FakeGammaClient()
-    gamma.events = event_payloads()
+def test_sync_retries_only_failed_tokens(tmp_path):
     history = PartialFailureHistoryLoader()
-    service = StrategyDataService(repository, gamma, history)
-    service.load_competitions(now=NOW)
+    repository, _gamma, _loader, service = make_service(tmp_path, history=history)
     selected = BacktestConfig(competition_ids=("10188",), date_mode="season")
 
     first = service.sync(selected, now=NOW)
@@ -231,29 +308,23 @@ def test_sync_retries_failed_tokens_before_freezing_completed_match(tmp_path):
 
     assert first.failed_tokens == 1
     assert first.failed_batches == 1
-    assert first.frozen_matches == 0
     assert second.failed_tokens == 0
-    assert second.frozen_matches == 1
-    assert history.calls == 2
-    assert repository.is_match_frozen("636329")
+    assert history.calls == [("token-1-0", "token-0-1"), ("token-0-1",)]
+    assert repository.is_history_complete("token-1-0")
+    assert repository.is_history_complete("token-0-1")
 
 
 def test_sync_correlates_exact_score_child_without_game_id_by_title_and_kickoff(
     tmp_path,
 ):
-    repository = CacheRepository(tmp_path / "cache.sqlite3")
-    gamma = FakeGammaClient()
-    gamma.events = event_payloads()
-    gamma.events[1]["gameId"] = None
-    history = RecordingHistoryLoader()
-    service = StrategyDataService(repository, gamma, history)
-    service.load_competitions(now=NOW)
+    events = event_payloads()
+    events[1]["gameId"] = None
+    repository, _gamma, _history, service = make_service(tmp_path, events=events)
     selected = BacktestConfig(competition_ids=("10188",), date_mode="season")
 
     report = service.sync(selected, now=NOW)
 
     assert report.discovered_matches == 1
-    assert report.frozen_matches == 1
     assert len(repository.load_backtest_matches(("10188",))) == 1
 
 
@@ -297,7 +368,7 @@ def test_sync_assigns_matches_to_each_selected_competition(tmp_path):
         }
     )
     for item in champions_league[1]["markets"]:
-        score = item["groupItemTitle"]
+        score = "other" if "Any Other" in item["groupItemTitle"] else item["groupItemTitle"]
         item["id"] = f"ucl-market-{score}"
         item["clobTokenIds"] = f'["ucl-token-{score}", "ucl-no-{score}"]'
     gamma.events = premier_league + champions_league

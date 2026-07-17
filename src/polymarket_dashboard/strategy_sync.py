@@ -9,7 +9,7 @@ from datetime import UTC, datetime, time, timedelta
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
-from .backtest import SCORES, BacktestConfig
+from .backtest import BacktestConfig
 from .cache import (
     CachedCompetition,
     CachedMarket,
@@ -83,13 +83,16 @@ def _date_bounds(config: BacktestConfig) -> tuple[datetime | None, datetime | No
 
 def sync_scope_key(config: BacktestConfig) -> str:
     competitions = ",".join(sorted(config.competition_ids))
+    scores = ",".join(config.selected_scores)
     start = config.start_date.isoformat() if config.start_date else ""
     end = config.end_date.isoformat() if config.end_date else ""
-    return f"{competitions}|{config.date_mode}|{start}|{end}"
+    return f"{competitions}|{config.date_mode}|{start}|{end}|{scores}"
 
 
 def _score_market(markets: tuple[MarketInfo, ...], score: str) -> MarketInfo | None:
     for market in markets:
+        if score == "other" and "any other score" in market.label.casefold():
+            return market
         match = EXACT_SCORE_PATTERN.search(market.label)
         if match and f"{int(match.group(1))}-{int(match.group(2))}" == score:
             return market
@@ -232,18 +235,6 @@ class StrategyDataService:
                 competition = competitions.get(config.competition_ids[0])
             if competition is None:
                 continue
-            selected_markets = {
-                score: _score_market(exact.markets, score) for score in SCORES
-            }
-            if any(market is None for market in selected_markets.values()):
-                continue
-            typed_markets = {
-                score: market
-                for score, market in selected_markets.items()
-                if market is not None
-            }
-            if any(not market.available_outcome_indexes for market in typed_markets.values()):
-                continue
 
             discovered_matches += 1
             ended = bool(root.ended or (root.closed and root.finished_time is not None))
@@ -260,6 +251,16 @@ class StrategyDataService:
                 updated_at=now,
             )
             self.repository.upsert_match(cached_match)
+
+            selected_markets = {
+                score: _score_market(exact.markets, score)
+                for score in config.selected_scores
+            }
+            typed_markets = {
+                score: market
+                for score, market in selected_markets.items()
+                if market is not None and market.available_outcome_indexes
+            }
             cached_markets = [
                 CachedMarket(
                     market_id=market.id,
@@ -272,6 +273,8 @@ class StrategyDataService:
                 for score, market in typed_markets.items()
             ]
             self.repository.upsert_markets(cached_markets)
+            if len(cached_markets) != len(config.selected_scores):
+                continue
             if self.repository.is_match_frozen(root.id):
                 cached_matches += 1
                 continue
@@ -287,11 +290,23 @@ class StrategyDataService:
                     outcome_label="Yes",
                     token_id=market.token_id,
                 )
-                for score, market in zip(SCORES, cached_markets, strict=True)
+                for score, market in zip(config.selected_scores, cached_markets, strict=True)
             ]
+            needed_series = [
+                item
+                for item in series
+                if not ended
+                or not self.repository.is_history_complete(item.token_id)
+            ]
+            if not needed_series:
+                cached_matches += 1
+                if ended and self.repository.freeze_match_if_complete(root.id):
+                    frozen_matches += 1
+                continue
+
             window_start = root.start_time - timedelta(minutes=60)
             needed_starts = []
-            for item in series:
+            for item in needed_series:
                 last_timestamp = self.repository.last_price_timestamp(item.token_id)
                 needed_starts.append(
                     max(window_start, last_timestamp - timedelta(minutes=1))
@@ -302,7 +317,7 @@ class StrategyDataService:
             if history_end is None or history_end <= min(needed_starts):
                 continue
             result = self.history_loader(
-                series,
+                needed_series,
                 int(min(needed_starts).timestamp()),
                 int(history_end.timestamp()),
                 ended,
@@ -313,7 +328,7 @@ class StrategyDataService:
             )
             failed_tokens += len(result.failures)
             failed_batches += result.failed_batches
-            for item in series:
+            for item in needed_series:
                 if item.token_id in result.failures:
                     continue
                 new_price_points += self.repository.upsert_price_points(

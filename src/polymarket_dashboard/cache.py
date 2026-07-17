@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from .backtest import MarketBacktestData, MatchBacktestData
+from .backtest import EXACT_SCORE_KEYS, MarketBacktestData, MatchBacktestData
 from .models import PricePoint
 
 
@@ -94,56 +94,121 @@ class CacheRepository:
     def _initialize(self) -> None:
         with self._connection() as connection:
             connection.execute("PRAGMA journal_mode = WAL")
-            connection.executescript(
+            version = connection.execute("PRAGMA user_version").fetchone()[0]
+            if version > 2:
+                raise RuntimeError(f"不支持的缓存数据库版本：{version}")
+            if version == 1:
+                self._migrate_v1_to_v2(connection)
+                return
+            if version == 2:
+                return
+            self._create_v2_schema(connection)
+
+    @staticmethod
+    def _create_market_tables(connection: sqlite3.Connection) -> None:
+        allowed_scores = ", ".join(f"'{score}'" for score in EXACT_SCORE_KEYS)
+        connection.execute(
+            f"""
+            CREATE TABLE markets (
+                market_id TEXT PRIMARY KEY,
+                match_id TEXT NOT NULL REFERENCES matches(match_id) ON DELETE CASCADE,
+                score TEXT NOT NULL CHECK (score IN ({allowed_scores})),
+                token_id TEXT NOT NULL UNIQUE,
+                settlement_value REAL,
+                closed INTEGER NOT NULL,
+                history_complete INTEGER NOT NULL DEFAULT 0,
+                UNIQUE (match_id, score)
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE price_points (
+                token_id TEXT NOT NULL REFERENCES markets(token_id) ON DELETE CASCADE,
+                timestamp INTEGER NOT NULL,
+                price REAL NOT NULL,
+                PRIMARY KEY (token_id, timestamp)
+            )
+            """
+        )
+
+    def _create_v2_schema(self, connection: sqlite3.Connection) -> None:
+        connection.executescript(
+            """
+            CREATE TABLE competitions (
+                series_id TEXT PRIMARY KEY,
+                sport_code TEXT NOT NULL,
+                title TEXT NOT NULL,
+                slug TEXT NOT NULL,
+                season_start TEXT,
+                active INTEGER NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE matches (
+                match_id TEXT PRIMARY KEY,
+                game_id TEXT NOT NULL,
+                competition_id TEXT NOT NULL REFERENCES competitions(series_id),
+                exact_score_event_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                kickoff TEXT NOT NULL,
+                finished_time TEXT,
+                final_score TEXT,
+                ended INTEGER NOT NULL,
+                frozen INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL,
+                UNIQUE (competition_id, game_id)
+            );
+            """
+        )
+        self._create_market_tables(connection)
+        connection.executescript(
+            """
+            CREATE TABLE sync_state (
+                scope_key TEXT PRIMARY KEY,
+                updated_at TEXT NOT NULL,
+                completed INTEGER NOT NULL,
+                error TEXT
+            );
+            PRAGMA user_version = 2;
+            """
+        )
+
+    def _migrate_v1_to_v2(self, connection: sqlite3.Connection) -> None:
+        connection.commit()
+        connection.execute("PRAGMA foreign_keys = OFF")
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("ALTER TABLE price_points RENAME TO price_points_v1")
+            connection.execute("ALTER TABLE markets RENAME TO markets_v1")
+            self._create_market_tables(connection)
+            connection.execute(
                 """
-                CREATE TABLE IF NOT EXISTS competitions (
-                    series_id TEXT PRIMARY KEY,
-                    sport_code TEXT NOT NULL,
-                    title TEXT NOT NULL,
-                    slug TEXT NOT NULL,
-                    season_start TEXT,
-                    active INTEGER NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS matches (
-                    match_id TEXT PRIMARY KEY,
-                    game_id TEXT NOT NULL,
-                    competition_id TEXT NOT NULL REFERENCES competitions(series_id),
-                    exact_score_event_id TEXT NOT NULL,
-                    title TEXT NOT NULL,
-                    kickoff TEXT NOT NULL,
-                    finished_time TEXT,
-                    final_score TEXT,
-                    ended INTEGER NOT NULL,
-                    frozen INTEGER NOT NULL DEFAULT 0,
-                    updated_at TEXT NOT NULL,
-                    UNIQUE (competition_id, game_id)
-                );
-                CREATE TABLE IF NOT EXISTS markets (
-                    market_id TEXT PRIMARY KEY,
-                    match_id TEXT NOT NULL REFERENCES matches(match_id) ON DELETE CASCADE,
-                    score TEXT NOT NULL CHECK (score IN ('1-0', '0-1')),
-                    token_id TEXT NOT NULL UNIQUE,
-                    settlement_value REAL,
-                    closed INTEGER NOT NULL,
-                    history_complete INTEGER NOT NULL DEFAULT 0,
-                    UNIQUE (match_id, score)
-                );
-                CREATE TABLE IF NOT EXISTS price_points (
-                    token_id TEXT NOT NULL REFERENCES markets(token_id) ON DELETE CASCADE,
-                    timestamp INTEGER NOT NULL,
-                    price REAL NOT NULL,
-                    PRIMARY KEY (token_id, timestamp)
-                );
-                CREATE TABLE IF NOT EXISTS sync_state (
-                    scope_key TEXT PRIMARY KEY,
-                    updated_at TEXT NOT NULL,
-                    completed INTEGER NOT NULL,
-                    error TEXT
-                );
-                PRAGMA user_version = 1;
+                INSERT INTO markets (
+                    market_id, match_id, score, token_id, settlement_value,
+                    closed, history_complete
+                )
+                SELECT
+                    market_id, match_id, score, token_id, settlement_value,
+                    closed, history_complete
+                FROM markets_v1
                 """
             )
+            connection.execute(
+                """
+                INSERT INTO price_points (token_id, timestamp, price)
+                SELECT token_id, timestamp, price FROM price_points_v1
+                """
+            )
+            connection.execute("UPDATE matches SET frozen = 0")
+            connection.execute("DROP TABLE price_points_v1")
+            connection.execute("DROP TABLE markets_v1")
+            connection.execute("PRAGMA user_version = 2")
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.execute("PRAGMA foreign_keys = ON")
 
     def upsert_competitions(self, competitions: list[CachedCompetition]) -> None:
         with self._connection() as connection:
@@ -288,6 +353,14 @@ class CacheRepository:
                 (token_id,),
             )
 
+    def is_history_complete(self, token_id: str) -> bool:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT history_complete FROM markets WHERE token_id = ?",
+                (token_id,),
+            ).fetchone()
+        return bool(row and row["history_complete"])
+
     def freeze_match_if_complete(self, match_id: str) -> bool:
         with self._connection() as connection:
             row = connection.execute(
@@ -310,8 +383,8 @@ class CacheRepository:
             complete = bool(
                 row
                 and row["ended"]
-                and row["market_count"] == 2
-                and row["complete_count"] == 2
+                and row["market_count"] == len(EXACT_SCORE_KEYS)
+                and row["complete_count"] == len(EXACT_SCORE_KEYS)
             )
             if complete:
                 connection.execute(
@@ -435,8 +508,7 @@ class CacheRepository:
             for match_row in match_rows:
                 market_rows = connection.execute(
                     """
-                    SELECT * FROM markets WHERE match_id = ?
-                    ORDER BY CASE score WHEN '1-0' THEN 0 ELSE 1 END
+                    SELECT * FROM markets WHERE match_id = ? ORDER BY score
                     """,
                     (match_row["match_id"],),
                 ).fetchall()
@@ -464,6 +536,7 @@ class CacheRepository:
                                 )
                                 for price_row in price_rows
                             ),
+                            history_complete=bool(market_row["history_complete"]),
                         )
                     )
                 result.append(

@@ -1,4 +1,4 @@
-"""Pure strategy backtesting for the 1-0 and 0-1 exact-score markets."""
+"""Pure strategy backtesting for selectable exact-score portfolios."""
 
 from __future__ import annotations
 
@@ -8,8 +8,16 @@ from typing import Literal
 
 from .models import PricePoint
 
-SCORES = ("1-0", "0-1")
+EXACT_SCORE_KEYS = tuple(
+    [f"{home}-{away}" for home in range(4) for away in range(4)] + ["other"]
+)
+DEFAULT_SELECTED_SCORES = ("1-0", "0-1")
+DEFAULT_TAKE_PROFIT_PERCENTAGES = tuple(
+    (score, 300.0) for score in EXACT_SCORE_KEYS
+)
+
 DateMode = Literal["season", "custom"]
+StrategyMode = Literal["equal_stake", "equal_payout"]
 ExitType = Literal["take_profit", "settlement"]
 
 
@@ -19,23 +27,47 @@ class BacktestConfig:
     date_mode: DateMode
     start_date: date | None = None
     end_date: date | None = None
-    per_leg_stake: float = 10.0
-    take_profit_percent_1_0: float = 300.0
-    take_profit_percent_0_1: float = 300.0
+    strategy_mode: StrategyMode = "equal_stake"
+    selected_scores: tuple[str, ...] = DEFAULT_SELECTED_SCORES
+    total_match_stake: float = 20.0
+    take_profit_percentages: tuple[
+        tuple[str, float], ...
+    ] = DEFAULT_TAKE_PROFIT_PERCENTAGES
     entry_minutes_before_kickoff: int = 60
 
     def __post_init__(self) -> None:
-        if self.per_leg_stake <= 0:
-            raise ValueError("每腿投入必须大于零")
-        if self.take_profit_percent_1_0 < 100:
-            raise ValueError("1-0 止盈必须至少为 100%")
-        if self.take_profit_percent_0_1 < 100:
-            raise ValueError("0-1 止盈必须至少为 100%")
+        if self.strategy_mode not in ("equal_stake", "equal_payout"):
+            raise ValueError("资金策略必须是等量投入或等预期投入")
+        if self.total_match_stake <= 0:
+            raise ValueError("本场总投入必须大于零")
+        if not self.selected_scores:
+            raise ValueError("至少选择一个比分")
+        if len(set(self.selected_scores)) != len(self.selected_scores):
+            raise ValueError("已选比分不能重复")
+        unknown = set(self.selected_scores) - set(EXACT_SCORE_KEYS)
+        if unknown:
+            raise ValueError(f"不支持的比分：{', '.join(sorted(unknown))}")
+
+        target_scores = [score for score, _percent in self.take_profit_percentages]
+        if len(target_scores) != len(EXACT_SCORE_KEYS) or set(target_scores) != set(
+            EXACT_SCORE_KEYS
+        ):
+            raise ValueError("必须为全部 17 个比分提供止盈参数")
+        if len(set(target_scores)) != len(target_scores):
+            raise ValueError("止盈比分不能重复")
+        for score, percent in self.take_profit_percentages:
+            if percent < 100:
+                raise ValueError(f"{score} 止盈必须至少为 100%")
+
         if self.date_mode == "custom":
             if self.start_date is None or self.end_date is None:
                 raise ValueError("自定义日期必须同时提供开始和结束日期")
             if self.start_date > self.end_date:
                 raise ValueError("开始日期不能晚于结束日期")
+
+    @property
+    def average_stake(self) -> float:
+        return self.total_match_stake / len(self.selected_scores)
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,6 +77,7 @@ class MarketBacktestData:
     token_id: str
     settlement_value: float | None
     prices: tuple[PricePoint, ...]
+    history_complete: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,6 +116,8 @@ class MatchResult:
     title: str
     kickoff: datetime
     final_score: str | None
+    strategy_mode: StrategyMode
+    equal_payout_amount: float | None
     legs: tuple[LegResult, ...]
     invested: float
     pnl: float
@@ -116,63 +151,142 @@ class CompetitionSummary:
     competition_id: str
     competition_title: str
     matches: int
-    take_profit_hits_1_0: int
-    take_profit_hits_0_1: int
+    take_profit_hits: int
+    take_profit_legs: int
+    take_profit_rate: float
     total_pnl: float
     average_pnl: float
     average_roi: float
 
 
 @dataclass(frozen=True, slots=True)
+class ScoreSummary:
+    competition_id: str
+    competition_title: str
+    score: str
+    matches: int
+    take_profit_hits: int
+    take_profit_rate: float
+    total_pnl: float
+    average_pnl: float
+
+
+@dataclass(frozen=True, slots=True)
 class BacktestReport:
     summary: BacktestSummary
     competition_summaries: tuple[CompetitionSummary, ...]
+    score_summaries: tuple[ScoreSummary, ...]
     matches: tuple[MatchResult, ...]
     exclusions: tuple[ExcludedMatch, ...]
 
 
 def _target_percent(config: BacktestConfig, score: str) -> float:
-    if score == "1-0":
-        return config.take_profit_percent_1_0
-    return config.take_profit_percent_0_1
+    return dict(config.take_profit_percentages)[score]
+
+
+def _valid_entry_prices(
+    market: MarketBacktestData,
+    match: MatchBacktestData,
+    config: BacktestConfig,
+) -> tuple[PricePoint, ...]:
+    entry_start = match.kickoff - timedelta(minutes=config.entry_minutes_before_kickoff)
+    return tuple(
+        sorted(
+            (
+                point
+                for point in market.prices
+                if entry_start <= point.timestamp_utc < match.kickoff
+                and point.probability > 0
+            ),
+            key=lambda point: point.timestamp_utc,
+        )
+    )
+
+
+def _portfolio_entries(
+    markets: dict[str, MarketBacktestData],
+    match: MatchBacktestData,
+    config: BacktestConfig,
+) -> dict[str, tuple[datetime, float]]:
+    candidates: dict[str, tuple[PricePoint, ...]] = {}
+    for score in config.selected_scores:
+        score_candidates = _valid_entry_prices(markets[score], match, config)
+        if not score_candidates:
+            raise ValueError(f"{score} 缺少赛前买入价")
+        candidates[score] = score_candidates
+
+    if config.strategy_mode == "equal_stake":
+        return {
+            score: (points[0].timestamp_utc, points[0].probability)
+            for score, points in candidates.items()
+        }
+
+    decision_time = max(points[0].timestamp_utc for points in candidates.values())
+    return {
+        score: (
+            decision_time,
+            next(
+                point.probability
+                for point in reversed(points)
+                if point.timestamp_utc <= decision_time
+            ),
+        )
+        for score, points in candidates.items()
+    }
+
+
+def _stakes(
+    entries: dict[str, tuple[datetime, float]], config: BacktestConfig
+) -> tuple[dict[str, float], float | None]:
+    if config.strategy_mode == "equal_stake":
+        return (
+            {score: config.average_stake for score in config.selected_scores},
+            None,
+        )
+    price_sum = sum(price for _time, price in entries.values())
+    equal_payout = config.total_match_stake / price_sum
+    return (
+        {
+            score: equal_payout * entries[score][1]
+            for score in config.selected_scores
+        },
+        equal_payout,
+    )
 
 
 def _backtest_leg(
     market: MarketBacktestData,
     match: MatchBacktestData,
     config: BacktestConfig,
+    *,
+    entry_time: datetime,
+    entry_price: float,
+    stake: float,
 ) -> LegResult:
-    entry_start = match.kickoff - timedelta(minutes=config.entry_minutes_before_kickoff)
     prices = tuple(sorted(market.prices, key=lambda point: point.timestamp_utc))
-    entry = next(
-        (
-            point
-            for point in prices
-            if entry_start <= point.timestamp_utc < match.kickoff
-            and point.probability > 0
-        ),
-        None,
-    )
-    if entry is None:
-        raise ValueError(f"{market.score} 缺少赛前买入价")
-
-    shares = config.per_leg_stake / entry.probability
-    target = entry.probability * (_target_percent(config, market.score) / 100)
+    shares = stake / entry_price
+    target = entry_price * (_target_percent(config, market.score) / 100)
     finished = match.finished_time or match.kickoff
-    hit = None
-    if target <= 1:
+
+    if target <= entry_price + 1e-12:
+        hit_time = entry_time
+    elif target <= 1:
         hit = next(
             (
                 point
                 for point in prices
-                if entry.timestamp_utc <= point.timestamp_utc <= finished
+                if entry_time <= point.timestamp_utc <= finished
                 and point.probability + 1e-12 >= target
             ),
             None,
         )
-    if hit is not None:
+        hit_time = hit.timestamp_utc if hit is not None else None
+    else:
+        hit_time = None
+
+    if hit_time is not None:
         exit_type: ExitType = "take_profit"
-        exit_time = hit.timestamp_utc
+        exit_time = hit_time
         exit_price = target
     else:
         if market.settlement_value not in (0.0, 1.0):
@@ -184,16 +298,16 @@ def _backtest_leg(
     proceeds = shares * exit_price
     return LegResult(
         score=market.score,
-        stake=config.per_leg_stake,
-        entry_time=entry.timestamp_utc,
-        entry_price=entry.probability,
+        stake=stake,
+        entry_time=entry_time,
+        entry_price=entry_price,
         shares=shares,
         target_price=target,
         exit_type=exit_type,
         exit_time=exit_time,
         exit_price=exit_price,
         proceeds=proceeds,
-        pnl=proceeds - config.per_leg_stake,
+        pnl=proceeds - stake,
     )
 
 
@@ -201,10 +315,28 @@ def _backtest_match(
     match: MatchBacktestData, config: BacktestConfig
 ) -> MatchResult:
     markets = {market.score: market for market in match.markets}
-    missing = [score for score in SCORES if score not in markets]
+    missing = [score for score in config.selected_scores if score not in markets]
     if missing:
         raise ValueError(f"缺少比分盘口：{', '.join(missing)}")
-    legs = tuple(_backtest_leg(markets[score], match, config) for score in SCORES)
+    incomplete = [
+        score for score in config.selected_scores if not markets[score].history_complete
+    ]
+    if incomplete:
+        raise ValueError(f"历史数据尚未完整：{', '.join(incomplete)}")
+
+    entries = _portfolio_entries(markets, match, config)
+    stakes, equal_payout = _stakes(entries, config)
+    legs = tuple(
+        _backtest_leg(
+            markets[score],
+            match,
+            config,
+            entry_time=entries[score][0],
+            entry_price=entries[score][1],
+            stake=stakes[score],
+        )
+        for score in config.selected_scores
+    )
     invested = sum(leg.stake for leg in legs)
     pnl = sum(leg.pnl for leg in legs)
     return MatchResult(
@@ -214,6 +346,8 @@ def _backtest_match(
         title=match.title,
         kickoff=match.kickoff,
         final_score=match.final_score,
+        strategy_mode=config.strategy_mode,
+        equal_payout_amount=equal_payout,
         legs=legs,
         invested=invested,
         pnl=pnl,
@@ -224,7 +358,7 @@ def _backtest_match(
 def run_backtest(
     matches: list[MatchBacktestData], config: BacktestConfig
 ) -> BacktestReport:
-    """Backtest settled matches and return aggregate and per-match results."""
+    """Backtest settled matches and return aggregate and per-leg results."""
     results: list[MatchResult] = []
     exclusions: list[ExcludedMatch] = []
     for match in sorted(matches, key=lambda item: item.kickoff):
@@ -258,46 +392,68 @@ def run_backtest(
         winning_matches=winning_matches,
         win_rate=winning_matches / count if count else 0.0,
     )
+
     grouped: dict[str, list[MatchResult]] = {}
     for result in results:
         grouped.setdefault(result.competition_id, []).append(result)
+
     competition_summaries: list[CompetitionSummary] = []
+    score_summaries: list[ScoreSummary] = []
     for competition_id, competition_matches in grouped.items():
         competition_title = competition_matches[0].competition_title
         competition_count = len(competition_matches)
-        legs_by_score = {
-            score: [
-                leg
-                for result in competition_matches
-                for leg in result.legs
-                if leg.score == score
-            ]
-            for score in SCORES
-        }
+        legs = [leg for result in competition_matches for leg in result.legs]
+        hit_count = sum(leg.exit_type == "take_profit" for leg in legs)
         competition_pnl = sum(result.pnl for result in competition_matches)
         competition_summaries.append(
             CompetitionSummary(
                 competition_id=competition_id,
                 competition_title=competition_title,
                 matches=competition_count,
-                take_profit_hits_1_0=sum(
-                    leg.exit_type == "take_profit" for leg in legs_by_score["1-0"]
-                ),
-                take_profit_hits_0_1=sum(
-                    leg.exit_type == "take_profit" for leg in legs_by_score["0-1"]
-                ),
+                take_profit_hits=hit_count,
+                take_profit_legs=len(legs),
+                take_profit_rate=hit_count / len(legs) if legs else 0.0,
                 total_pnl=competition_pnl,
                 average_pnl=competition_pnl / competition_count,
                 average_roi=sum(result.roi for result in competition_matches)
                 / competition_count,
             )
         )
+        for score in config.selected_scores:
+            score_legs = [leg for leg in legs if leg.score == score]
+            score_hits = sum(leg.exit_type == "take_profit" for leg in score_legs)
+            score_pnl = sum(leg.pnl for leg in score_legs)
+            score_summaries.append(
+                ScoreSummary(
+                    competition_id=competition_id,
+                    competition_title=competition_title,
+                    score=score,
+                    matches=len(score_legs),
+                    take_profit_hits=score_hits,
+                    take_profit_rate=(
+                        score_hits / len(score_legs) if score_legs else 0.0
+                    ),
+                    total_pnl=score_pnl,
+                    average_pnl=score_pnl / len(score_legs) if score_legs else 0.0,
+                )
+            )
+
     return BacktestReport(
         summary=summary,
         competition_summaries=tuple(
             sorted(
                 competition_summaries,
                 key=lambda item: (item.competition_title, item.competition_id),
+            )
+        ),
+        score_summaries=tuple(
+            sorted(
+                score_summaries,
+                key=lambda item: (
+                    item.competition_title,
+                    item.competition_id,
+                    EXACT_SCORE_KEYS.index(item.score),
+                ),
             )
         ),
         matches=tuple(results),
