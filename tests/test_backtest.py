@@ -125,7 +125,7 @@ def test_late_market_is_skipped_when_another_selected_score_is_buyable():
             (point(20, 0.10), point(30, 0.20)),
             settlement=0.0,
         ),
-        market("0-1", (point(-50, 0.20),), settlement=1.0),
+        market("0-1", (point(-60, 0.20),), settlement=1.0),
     )
 
     report = run_backtest([selected], config())
@@ -150,11 +150,56 @@ def test_match_is_excluded_when_no_selected_score_has_a_pregame_price():
     )
 
 
+@pytest.mark.parametrize("neutral_price", [0.4995, 0.5, 0.5005])
+def test_neutral_or_missing_entry_minute_is_not_backfilled(neutral_price):
+    selected = match(
+        market(
+            "1-0",
+            (point(-60, neutral_price), point(-59, 0.20)),
+            settlement=1.0,
+        )
+    )
+
+    report = run_backtest(
+        [selected],
+        config(selected_scores=("1-0",), total_match_stake=10),
+    )
+
+    assert report.summary.valid_matches == 0
+    assert report.summary.excluded_matches == 1
+    assert report.exclusions[0].reason == "1-0 进场分钟缺少有效价格"
+
+
+def test_entry_uses_utc_minute_bucket_when_kickoff_has_seconds():
+    kickoff_with_seconds = KICKOFF + timedelta(seconds=30)
+    selected = replace(
+        match(
+            market(
+                "1-0",
+                (
+                    PricePoint(KICKOFF - timedelta(minutes=60) + timedelta(seconds=10), 0.1),
+                    PricePoint(KICKOFF - timedelta(minutes=59) + timedelta(seconds=10), 0.2),
+                ),
+                settlement=1.0,
+            )
+        ),
+        kickoff=kickoff_with_seconds,
+    )
+
+    report = run_backtest(
+        [selected],
+        config(selected_scores=("1-0",), total_match_stake=10),
+    )
+
+    assert report.summary.valid_matches == 1
+    assert report.matches[0].legs[0].entry_price == pytest.approx(0.1)
+
+
 def test_equal_stake_sells_each_leg_on_its_own_verified_sell_trade():
     selected = match(
         market(
             "1-0",
-            (point(-59, 0.10), point(-30, 0.31)),
+            (point(-60, 0.10), point(-30, 0.31)),
             trades=(trade(-30, 0.31),),
         ),
         market(
@@ -191,7 +236,30 @@ def test_midpoint_spikes_without_sell_trades_do_not_trigger_take_profit():
     assert result.pnl == pytest.approx(-20)
 
 
-def test_equal_payout_uses_first_common_decision_time_and_equalizes_shares():
+@pytest.mark.parametrize("neutral_price", [0.4995, 0.5, 0.5005])
+def test_neutral_sell_trade_does_not_trigger_take_profit(neutral_price):
+    selected = match(
+        market(
+            "1-0",
+            (point(-60, 0.20),),
+            settlement=0.0,
+            trades=(trade(-30, neutral_price),),
+        )
+    )
+
+    report = run_backtest(
+        [selected],
+        config(
+            selected_scores=("1-0",),
+            total_match_stake=10,
+            take_profit_percentages=targets(**{"1-0": 200}),
+        ),
+    )
+
+    assert report.matches[0].legs[0].exit_type == "settlement"
+
+
+def test_equal_payout_uses_configured_entry_minute_and_equalizes_shares():
     selected = match(
         market(
             "1-0",
@@ -200,7 +268,7 @@ def test_equal_payout_uses_first_common_decision_time_and_equalizes_shares():
         ),
         market(
             "0-1",
-            (point(-40, 0.30), point(-20, 0.40)),
+            (point(-60, 0.30), point(-20, 0.40)),
             settlement=0.0,
         ),
     )
@@ -217,14 +285,14 @@ def test_equal_payout_uses_first_common_decision_time_and_equalizes_shares():
     result = report.matches[0]
     assert result.strategy_mode == "equal_payout"
     assert [leg.entry_time for leg in result.legs] == [
-        KICKOFF - timedelta(minutes=40),
-        KICKOFF - timedelta(minutes=40),
+        KICKOFF - timedelta(minutes=60),
+        KICKOFF - timedelta(minutes=60),
     ]
-    assert [leg.entry_price for leg in result.legs] == pytest.approx([0.12, 0.30])
-    assert [leg.stake for leg in result.legs] == pytest.approx([12, 30])
-    assert [leg.shares for leg in result.legs] == pytest.approx([100, 100])
-    assert result.equal_payout_amount == pytest.approx(100)
-    assert result.pnl == pytest.approx(58)
+    assert [leg.entry_price for leg in result.legs] == pytest.approx([0.10, 0.30])
+    assert [leg.stake for leg in result.legs] == pytest.approx([10.5, 31.5])
+    assert [leg.shares for leg in result.legs] == pytest.approx([105, 105])
+    assert result.equal_payout_amount == pytest.approx(105)
+    assert result.pnl == pytest.approx(63)
 
 
 def test_unselected_markets_are_ignored_but_missing_selected_market_excludes_match():

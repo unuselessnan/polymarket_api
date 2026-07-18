@@ -4,14 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import UTC, datetime
-from pathlib import Path
 
 import httpx
 import pandas as pd
 import streamlit as st
 
 from polymarket_dashboard.api import ClobClient, DataApiClient, GammaClient
-from polymarket_dashboard.cache import CacheRepository
 from polymarket_dashboard.chart import SHANGHAI, build_probability_figure
 from polymarket_dashboard.dashboard import (
     build_market_series,
@@ -22,7 +20,7 @@ from polymarket_dashboard.dashboard import (
 )
 from polymarket_dashboard.history import HistoryFetchResult, fetch_price_histories
 from polymarket_dashboard.interactive_chart import render_interactive_chart
-from polymarket_dashboard.models import EventGroup, MarketSeries, PricePoint, ResolvedMatch
+from polymarket_dashboard.models import EventGroup, MarketSeries, ResolvedMatch
 from polymarket_dashboard.resolver import (
     AmbiguousReference,
     InvalidReference,
@@ -36,12 +34,6 @@ from polymarket_dashboard.trades import TradeFetchResult, fetch_trade_histories
 from polymarket_dashboard.ui_state import SelectionAction, update_selection
 
 HistoryLoader = Callable[[list[MarketSeries], int, int, bool], HistoryFetchResult]
-CACHE_PATH = Path(__file__).resolve().parents[2] / "data" / "polymarket_cache.sqlite3"
-HistoryCachePayload = tuple[
-    tuple[tuple[str, tuple[tuple[int, float], ...]], ...],
-    tuple[tuple[str, str], ...],
-    int,
-]
 
 
 PAGE_STYLES = """
@@ -147,21 +139,30 @@ def _market_rows(
             else None
         )
         points = result.histories.get(token_id, ()) if token_id else ()
-        gamma_price = (
-            float(market.outcome_prices[outcome_index]) * 100
-            if outcome_index < len(market.outcome_prices)
+        quality = result.quality.get(token_id or "")
+        probability = points[-1].probability * 100 if points else None
+        completeness = (
+            quality.accepted_points / quality.expected_minutes
+            if quality is not None and quality.expected_minutes
             else None
         )
-        probability = points[-1].probability * 100 if points else gamma_price
         rows.append(
             {
                 "Market ID": market.id,
+                "Token": token_id,
                 "盘口": market.label,
                 "类型": market.market_type,
                 "Outcomes": " / ".join(market.outcomes),
                 "成交量": market.volume,
-                "当前/最终概率": probability,
+                "官方历史最新概率": probability,
                 "状态": "已结束" if market.closed else "交易中",
+                "来源": quality.source if quality is not None else None,
+                "有效分钟": quality.accepted_points if quality is not None else 0,
+                "过滤 50% 点": (
+                    quality.rejected_neutral_points if quality is not None else 0
+                ),
+                "缺失分钟": quality.missing_minutes if quality is not None else None,
+                "分钟完整率": completeness,
                 "历史数据": (
                     f"{len(points):,} 点"
                     if points
@@ -362,7 +363,8 @@ def render_dashboard(
             use_container_width=True,
             column_config={
                 "成交量": st.column_config.NumberColumn(format="$%.2f"),
-                "当前/最终概率": st.column_config.NumberColumn(format="%.1f%%"),
+                "官方历史最新概率": st.column_config.NumberColumn(format="%.1f%%"),
+                "分钟完整率": st.column_config.NumberColumn(format="%.1f%%"),
             },
         )
 
@@ -384,100 +386,36 @@ def _data_api_client() -> DataApiClient:
     return DataApiClient()
 
 
-@st.cache_resource
-def _strategy_repository() -> CacheRepository:
-    return CacheRepository(CACHE_PATH)
-
-
-@st.cache_resource
-def _strategy_service() -> StrategyDataService:
+def _build_strategy_service() -> StrategyDataService:
     return StrategyDataService(
-        _strategy_repository(),
         _gamma_client(),
         _strategy_history_loader,
         _trade_loader,
     )
 
 
-def _history_cache_payload(result: HistoryFetchResult) -> HistoryCachePayload:
-    """Keep custom domain objects outside Streamlit's pickle cache boundary."""
-    histories = tuple(
-        (
-            token_id,
-            tuple(
-                (int(point.timestamp_utc.timestamp()), point.probability)
-                for point in points
-            ),
-        )
-        for token_id, points in result.histories.items()
-    )
-    return histories, tuple(result.failures.items()), result.failed_batches
-
-
-def _history_result_from_payload(payload: HistoryCachePayload) -> HistoryFetchResult:
-    histories, failures, failed_batches = payload
-    return HistoryFetchResult(
-        histories={
-            token_id: tuple(
-                PricePoint(
-                    timestamp_utc=datetime.fromtimestamp(timestamp, tz=UTC),
-                    probability=probability,
-                )
-                for timestamp, probability in points
-            )
-            for token_id, points in histories
-        },
-        failures=dict(failures),
-        failed_batches=failed_batches,
-    )
-
-
-@st.cache_data(show_spinner=False)
-def _closed_histories(
-    series: tuple[MarketSeries, ...], start_ts: int, end_ts: int
-) -> HistoryCachePayload:
-    return _history_cache_payload(
-        fetch_price_histories(
-            list(series),
-            start_ts=start_ts,
-            end_ts=end_ts,
-            fidelity=1,
-            client=_clob_client(),
-        )
-    )
-
-
-@st.cache_data(ttl=55, show_spinner=False)
-def _live_histories(
-    series: tuple[MarketSeries, ...], start_ts: int, end_ts: int
-) -> HistoryCachePayload:
-    return _history_cache_payload(
-        fetch_price_histories(
-            list(series),
-            start_ts=start_ts,
-            end_ts=end_ts,
-            fidelity=1,
-            client=_clob_client(),
-        )
-    )
+def _strategy_service() -> StrategyDataService:
+    key = "strategy_direct_api_service"
+    if key not in st.session_state:
+        st.session_state[key] = _build_strategy_service()
+    return st.session_state[key]
 
 
 def _history_loader(
-    series: list[MarketSeries], start_ts: int, end_ts: int, closed: bool
+    series: list[MarketSeries], start_ts: int, end_ts: int, _closed: bool
 ) -> HistoryFetchResult:
-    frozen = tuple(series)
-    if closed:
-        return _history_result_from_payload(
-            _closed_histories(frozen, start_ts, end_ts)
-        )
-    return _history_result_from_payload(_live_histories(frozen, start_ts, end_ts))
+    return fetch_price_histories(
+        series,
+        start_ts=start_ts,
+        end_ts=end_ts,
+        fidelity=1,
+        client=_clob_client(),
+    )
 
 
 def _strategy_history_loader(
     series: list[MarketSeries], start_ts: int, end_ts: int, _closed: bool
 ) -> HistoryFetchResult:
-    # SQLite is the strategy cache. A second Streamlit pickle cache adds stale failures
-    # and can break across hot reloads when custom classes have been redefined.
     return fetch_price_histories(
         series,
         start_ts=start_ts,
@@ -493,7 +431,6 @@ def _trade_loader(
     end_ts: int,
     _closed: bool,
 ) -> TradeFetchResult:
-    # SQLite owns persistence; avoiding st.cache_data also avoids stale custom-class pickles.
     return fetch_trade_histories(
         series,
         start_ts=start_ts,
@@ -556,7 +493,7 @@ def main() -> None:
         label_visibility="collapsed",
     )
     if page == "策略回测":
-        render_strategy_page(_strategy_service(), _strategy_repository())
+        render_strategy_page(_strategy_service())
         return
 
     input_col, button_col = st.columns([5, 1], vertical_alignment="bottom")

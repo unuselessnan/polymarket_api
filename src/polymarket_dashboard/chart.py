@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
+from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 import plotly.graph_objects as go
 
-from .history import HistoryFetchResult
-from .models import MarketSeries
+from .history import NEUTRAL_PRICES, HistoryFetchResult
+from .models import MarketSeries, PricePoint
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 SCORE_LABEL_PATTERN = re.compile(r"\b(\d+)\s*-\s*(\d+)\b")
@@ -33,6 +34,29 @@ LINE_COLORS = (
     "#3f6212",
     "#9a3412",
 )
+
+
+def is_neutral_price(price: float) -> bool:
+    return Decimal(str(price)) in NEUTRAL_PRICES
+
+
+def minute_trace_values(
+    points: tuple[PricePoint, ...], *, scale: float
+) -> tuple[list[datetime | None], list[float | None]]:
+    x_values: list[datetime | None] = []
+    y_values: list[float | None] = []
+    previous_minute: int | None = None
+    for point in points:
+        if is_neutral_price(point.probability):
+            continue
+        minute = int(point.timestamp_utc.timestamp()) // 60
+        if previous_minute is not None and minute > previous_minute + 1:
+            x_values.append(None)
+            y_values.append(None)
+        x_values.append(point.timestamp_utc.astimezone(SHANGHAI))
+        y_values.append(point.probability * scale)
+        previous_minute = minute
+    return x_values, y_values
 
 
 def _hover_label(item: MarketSeries) -> str:
@@ -72,13 +96,17 @@ def build_probability_figure(
         points = result.histories.get(item.token_id, ())
         if not points:
             continue
+        x_values, y_values = minute_trace_values(points, scale=100)
+        if not y_values:
+            continue
         figure.add_trace(
             go.Scattergl(
-                x=[point.timestamp_utc.astimezone(SHANGHAI) for point in points],
-                y=[point.probability * 100 for point in points],
-                mode="lines",
+                x=x_values,
+                y=y_values,
+                mode="lines+markers",
                 name=item.label,
                 line={"width": 1.8, "color": LINE_COLORS[index % len(LINE_COLORS)]},
+                marker={"size": 4, "color": LINE_COLORS[index % len(LINE_COLORS)]},
                 connectgaps=False,
                 hovertemplate=(
                     f"{_hover_label(item)}&nbsp;&nbsp;%{{y:.1f}}%<extra></extra>"

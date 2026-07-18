@@ -81,6 +81,72 @@ def test_fetch_price_histories_keeps_empty_official_history_without_fabrication(
     assert result.failures == {}
 
 
+def test_fetch_price_histories_rejects_neutral_prices_and_reports_quality():
+    class Client(FakeClobClient):
+        def get_batch_price_history(self, token_ids, *, start_ts, end_ts, fidelity):
+            return {
+                "token-1": [
+                    {"t": 1782900000, "p": "0.4994"},
+                    {"t": 1782900060, "p": "0.4995"},
+                    {"t": 1782900120, "p": "0.5000"},
+                    {"t": 1782900180, "p": "0.5005"},
+                    {"t": 1782900240, "p": "0.5006"},
+                ]
+            }
+
+    result = fetch_price_histories(
+        [series("token-1")],
+        start_ts=1782900000,
+        end_ts=1782900240,
+        fidelity=1,
+        client=Client(),
+    )
+
+    assert [point.probability for point in result.histories["token-1"]] == [
+        0.4994,
+        0.5006,
+    ]
+    quality = result.quality["token-1"]
+    assert quality.source == "Polymarket CLOB /batch-prices-history"
+    assert quality.raw_points == 5
+    assert quality.accepted_points == 2
+    assert quality.rejected_neutral_points == 3
+    assert quality.expected_minutes == 5
+    assert quality.missing_minutes == 3
+    assert quality.fetched_at_utc.tzinfo is UTC
+
+
+def test_fetch_price_histories_keeps_last_point_per_minute_and_reports_gaps():
+    class Client(FakeClobClient):
+        def get_batch_price_history(self, token_ids, *, start_ts, end_ts, fidelity):
+            return {
+                "token-1": [
+                    {"t": 1782900010, "p": 0.20},
+                    {"t": 1782900050, "p": 0.21},
+                    {"t": 1782900125, "p": 0.30},
+                ]
+            }
+
+    result = fetch_price_histories(
+        [series("token-1")],
+        start_ts=1782900000,
+        end_ts=1782900179,
+        fidelity=1,
+        client=Client(),
+    )
+
+    assert [
+        (int(point.timestamp_utc.timestamp()), point.probability)
+        for point in result.histories["token-1"]
+    ] == [
+        (1782900050, 0.21),
+        (1782900125, 0.30),
+    ]
+    quality = result.quality["token-1"]
+    assert quality.expected_minutes == 3
+    assert quality.missing_minutes == 1
+
+
 def test_fetch_price_histories_keeps_successful_batches_when_one_batch_fails():
     class FailingSecondBatchClient(FakeClobClient):
         def get_batch_price_history(self, token_ids, *, start_ts, end_ts, fidelity):

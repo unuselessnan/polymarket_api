@@ -1,4 +1,3 @@
-import pickle
 import tomllib
 from datetime import UTC, datetime
 from pathlib import Path
@@ -7,7 +6,7 @@ from streamlit.testing.v1 import AppTest
 
 import polymarket_dashboard.app as app_module
 from polymarket_dashboard.app import _format_time, _market_rows
-from polymarket_dashboard.history import HistoryFetchResult
+from polymarket_dashboard.history import HistoryFetchResult, HistoryQuality
 from polymarket_dashboard.models import EventGroup, PricePoint
 
 APP_PATH = Path(__file__).parents[1] / "src" / "polymarket_dashboard" / "app.py"
@@ -68,7 +67,56 @@ def test_market_rows_only_include_the_selected_market_type():
     assert [row["Market ID"] for row in rows] == ["moneyline"]
 
 
-def test_strategy_history_loader_bypasses_streamlit_data_cache(monkeypatch):
+def test_market_rows_show_official_quality_without_gamma_price_fallback():
+    group = EventGroup.from_api(
+        {
+            "id": "event",
+            "title": "A vs. B",
+            "markets": [
+                {
+                    "id": "market",
+                    "sportsMarketType": "soccer_exact_score",
+                    "groupItemTitle": "1-1",
+                    "outcomes": '["Yes", "No"]',
+                    "clobTokenIds": '["yes-token", "no-token"]',
+                    "outcomePrices": '["0.9", "0.1"]',
+                    "enableOrderBook": True,
+                }
+            ],
+        }
+    )
+    quality = HistoryQuality(
+        source="Polymarket CLOB /batch-prices-history",
+        fetched_at_utc=datetime(2026, 7, 18, tzinfo=UTC),
+        raw_points=3,
+        accepted_points=0,
+        rejected_neutral_points=2,
+        expected_minutes=3,
+        missing_minutes=3,
+    )
+
+    rows = _market_rows(
+        group,
+        HistoryFetchResult(
+            histories={"yes-token": ()},
+            failures={},
+            quality={"yes-token": quality},
+        ),
+        outcome_index=0,
+        market_type="soccer_exact_score",
+    )
+
+    assert rows[0]["官方历史最新概率"] is None
+    assert rows[0]["Token"] == "yes-token"
+    assert rows[0]["来源"] == "Polymarket CLOB /batch-prices-history"
+    assert rows[0]["过滤 50% 点"] == 2
+    assert rows[0]["缺失分钟"] == 3
+    assert rows[0]["分钟完整率"] == 0
+
+
+def test_history_loaders_call_the_official_fetcher_without_streamlit_data_cache(
+    monkeypatch,
+):
     expected = HistoryFetchResult(histories={}, failures={})
     calls = []
 
@@ -79,37 +127,26 @@ def test_strategy_history_loader_bypasses_streamlit_data_cache(monkeypatch):
     clob = object()
     monkeypatch.setattr(app_module, "fetch_price_histories", fake_fetch)
     monkeypatch.setattr(app_module, "_clob_client", lambda: clob)
-    monkeypatch.setattr(
-        app_module,
-        "_live_histories",
-        lambda *_args: (_ for _ in ()).throw(AssertionError("cache used")),
-    )
-    monkeypatch.setattr(
-        app_module,
-        "_closed_histories",
-        lambda *_args: (_ for _ in ()).throw(AssertionError("cache used")),
-    )
+    strategy_result = app_module._strategy_history_loader([], 1, 2, False)
+    dashboard_result = app_module._history_loader([], 1, 2, True)
 
-    result = app_module._strategy_history_loader([], 1, 2, False)
-
-    assert result is expected
-    assert calls == [([], 1, 2, 1, clob)]
+    assert strategy_result is expected
+    assert dashboard_result is expected
+    assert calls == [([], 1, 2, 1, clob), ([], 1, 2, 1, clob)]
 
 
-def test_strategy_service_uses_uncached_history_loader(monkeypatch):
-    repository = object()
+def test_strategy_service_has_no_repository_and_uses_direct_history_loader(monkeypatch):
     gamma = object()
-    monkeypatch.setattr(app_module, "_strategy_repository", lambda: repository)
     monkeypatch.setattr(app_module, "_gamma_client", lambda: gamma)
 
-    service = app_module._strategy_service.__wrapped__()
+    service = app_module._build_strategy_service()
 
-    assert service.repository is repository
+    assert not hasattr(service, "repository")
     assert service.gamma_client is gamma
     assert service.history_loader is app_module._strategy_history_loader
 
 
-def test_streamlit_history_cache_payload_contains_only_builtin_values():
+def test_direct_history_loader_preserves_quality_metadata(monkeypatch):
     source = HistoryFetchResult(
         histories={
             "token": (
@@ -118,17 +155,24 @@ def test_streamlit_history_cache_payload_contains_only_builtin_values():
         },
         failures={"failed": "temporary"},
         failed_batches=1,
+        quality={
+            "token": HistoryQuality(
+                source="Polymarket CLOB /batch-prices-history",
+                fetched_at_utc=datetime(2026, 7, 18, 1, 3, tzinfo=UTC),
+                raw_points=4,
+                accepted_points=1,
+                rejected_neutral_points=3,
+                expected_minutes=5,
+                missing_minutes=4,
+            )
+        },
     )
+    monkeypatch.setattr(app_module, "fetch_price_histories", lambda *args, **kwargs: source)
 
-    payload = app_module._history_cache_payload(source)
+    result = app_module._history_loader([], 1, 2, True)
 
-    assert payload == (
-        (("token", ((1784336520, 0.25),)),),
-        (("failed", "temporary"),),
-        1,
-    )
-    assert pickle.loads(pickle.dumps(payload)) == payload
-    assert app_module._history_result_from_payload(payload) == source
+    assert result is source
+    assert result.quality["token"].rejected_neutral_points == 3
 
 
 def test_app_initial_state_and_blank_reference_error():

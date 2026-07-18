@@ -58,7 +58,7 @@ def test_score_chart_keeps_post_final_prices_through_market_close():
     )
 
     traces = {trace.name: trace for trace in view.figure.data}
-    assert tuple(traces["1-1 价格"].y) == (0.10, 0.50, 0.995, 0.9995)
+    assert tuple(traces["1-1 价格"].y) == (0.10, None, 0.995, None, 0.9995)
     assert "真实 SELL" not in traces
     assert view.status_code == "not_hit"
     assert view.figure.layout.xaxis.range[1] == CLOSED_TIME.astimezone(SHANGHAI)
@@ -107,7 +107,7 @@ def test_score_chart_filters_to_backtest_window_and_marks_verified_sell_hit():
     )
 
     traces = {trace.name: trace for trace in view.figure.data}
-    assert tuple(traces["1-0 价格"].y) == (0.10, 0.35)
+    assert tuple(traces["1-0 价格"].y) == (0.10, None, 0.35)
     assert tuple(traces["真实 SELL"].y) == (0.32,)
     assert tuple(traces["首个达标 SELL"].y) == (0.32,)
     assert tuple(traces["回测退出"].y) == (0.30,)
@@ -117,6 +117,90 @@ def test_score_chart_filters_to_backtest_window_and_marks_verified_sell_hit():
     assert view.figure.layout.yaxis.tickprefix == "$"
     assert any(shape.type == "line" and shape.y0 == 0.30 for shape in view.figure.layout.shapes)
     assert any(annotation.text == "开赛" for annotation in view.figure.layout.annotations)
+
+
+def test_score_chart_marks_minutes_and_breaks_at_neutral_or_missing_minutes():
+    market = MarketBacktestData(
+        market_id="market-1-1",
+        score="1-1",
+        token_id="token-1-1",
+        settlement_value=0.0,
+        prices=(
+            PricePoint(ENTRY, 0.20),
+            PricePoint(ENTRY + timedelta(minutes=1), 0.4995),
+            PricePoint(ENTRY + timedelta(minutes=2), 0.30),
+            PricePoint(ENTRY + timedelta(minutes=4), 0.40),
+        ),
+        history_source="Polymarket CLOB /batch-prices-history",
+    )
+    leg = LegResult(
+        score="1-1",
+        stake=10.0,
+        entry_time=ENTRY,
+        entry_price=0.20,
+        shares=50.0,
+        target_price=0.60,
+        exit_type="settlement",
+        exit_time=FINISHED,
+        exit_price=0.0,
+        proceeds=0.0,
+        pnl=-10.0,
+    )
+
+    view = build_score_chart(
+        market,
+        leg,
+        kickoff=KICKOFF,
+        finished=FINISHED,
+        compact=False,
+    )
+
+    price_trace = next(trace for trace in view.figure.data if trace.name == "1-1 价格")
+    assert price_trace.mode == "lines+markers"
+    assert tuple(price_trace.y) == (0.20, None, 0.30, None, 0.40)
+    assert all(value not in (0.4995, 0.5, 0.5005) for value in price_trace.y)
+    assert "token-1-1" in price_trace.hovertemplate
+    assert "Polymarket CLOB /batch-prices-history" in price_trace.hovertemplate
+
+
+def test_score_chart_does_not_render_neutral_sell_markers():
+    market = MarketBacktestData(
+        market_id="market-1-1",
+        score="1-1",
+        token_id="token-1-1",
+        settlement_value=0.0,
+        prices=(PricePoint(ENTRY, 0.20),),
+        trades=(
+            TradePoint(KICKOFF, 0.4995, "SELL", 1.0, "neutral-a"),
+            TradePoint(KICKOFF, 0.5, "SELL", 1.0, "neutral-b"),
+            TradePoint(KICKOFF, 0.5005, "SELL", 1.0, "neutral-c"),
+            TradePoint(KICKOFF, 0.60, "SELL", 1.0, "valid"),
+        ),
+    )
+    leg = LegResult(
+        score="1-1",
+        stake=10.0,
+        entry_time=ENTRY,
+        entry_price=0.20,
+        shares=50.0,
+        target_price=0.60,
+        exit_type="take_profit",
+        exit_time=KICKOFF,
+        exit_price=0.60,
+        proceeds=30.0,
+        pnl=20.0,
+    )
+
+    view = build_score_chart(
+        market,
+        leg,
+        kickoff=KICKOFF,
+        finished=FINISHED,
+        compact=False,
+    )
+
+    trades = next(trace for trace in view.figure.data if trace.name == "真实 SELL")
+    assert tuple(trades.y) == (0.60,)
 
 
 def test_score_chart_distinguishes_curve_crossing_without_verified_sell():

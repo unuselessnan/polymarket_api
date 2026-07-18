@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Any, Protocol
 
+from .history import NEUTRAL_PRICES
 from .models import MarketSeries, TradePoint
 
 
@@ -60,6 +62,7 @@ def fetch_trade_histories(
             for row in rows
             if str(row.get("asset") or "") == item.token_id
             and str(row.get("side") or "").upper() == "SELL"
+            and Decimal(str(row.get("price"))) not in NEUTRAL_PRICES
         ]
         trades[item.token_id] = tuple(
             sorted(points, key=lambda point: point.timestamp_utc)

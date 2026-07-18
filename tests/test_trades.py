@@ -22,6 +22,30 @@ class FakeTradeClient:
             },
             {
                 "asset": "token-1-0",
+                "timestamp": 1783281301,
+                "price": 0.4995,
+                "side": "SELL",
+                "size": 1,
+                "transactionHash": "0xneutral-a",
+            },
+            {
+                "asset": "token-1-0",
+                "timestamp": 1783281302,
+                "price": 0.5,
+                "side": "SELL",
+                "size": 1,
+                "transactionHash": "0xneutral-b",
+            },
+            {
+                "asset": "token-1-0",
+                "timestamp": 1783281303,
+                "price": 0.5005,
+                "side": "SELL",
+                "size": 1,
+                "transactionHash": "0xneutral-c",
+            },
+            {
+                "asset": "token-1-0",
                 "timestamp": 1783281200,
                 "price": 0.10,
                 "side": "BUY",
@@ -64,6 +88,7 @@ def test_fetch_trade_histories_filters_selected_tokens_and_normalizes_executions
     assert result.failures == {}
     assert set(result.trades) == {"token-1-0", "token-0-1"}
     assert [point.side for point in result.trades["token-1-0"]] == ["SELL"]
+    assert [point.price for point in result.trades["token-1-0"]] == [0.31]
     assert result.trades["token-1-0"][0].timestamp_utc == datetime(
         2026, 7, 5, 19, 55, tzinfo=UTC
     )

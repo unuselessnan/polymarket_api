@@ -9,7 +9,7 @@ from typing import Literal
 import plotly.graph_objects as go
 
 from .backtest import LegResult, MarketBacktestData
-from .chart import SHANGHAI
+from .chart import SHANGHAI, is_neutral_price, minute_trace_values
 
 ChartStatusCode = Literal[
     "immediate",
@@ -41,6 +41,7 @@ def _status(
         return "sell_hit", "真实 SELL 已触发"
     crossed = any(
         leg.entry_time <= point.timestamp_utc <= finished
+        and not is_neutral_price(point.probability)
         and point.probability + 1e-12 >= leg.target_price
         for point in market.prices
     )
@@ -57,7 +58,7 @@ def build_score_chart(
     finished: datetime,
     compact: bool,
 ) -> ScoreChartView:
-    """Build one score's cached price, target, and verified SELL chart."""
+    """Build one score's official price, target, and verified SELL chart."""
     chart_end = (
         max(finished, market.closed_time)
         if market.closed_time is not None
@@ -67,11 +68,14 @@ def build_score_chart(
         point
         for point in market.prices
         if leg.entry_time <= point.timestamp_utc <= chart_end
+        and not is_neutral_price(point.probability)
     )
     sells = tuple(
         trade
         for trade in market.trades
-        if trade.side == "SELL" and leg.entry_time <= trade.timestamp_utc <= finished
+        if trade.side == "SELL"
+        and not is_neutral_price(trade.price)
+        and leg.entry_time <= trade.timestamp_utc <= finished
     )
     status_code, status_label = _status(market, leg, finished=finished)
     qualifying_sell = next(
@@ -85,17 +89,20 @@ def build_score_chart(
 
     figure = go.Figure()
     if prices:
+        price_x, price_y = minute_trace_values(prices, scale=1)
         figure.add_trace(
             go.Scattergl(
-                x=[point.timestamp_utc.astimezone(SHANGHAI) for point in prices],
-                y=[point.probability for point in prices],
-                customdata=[point.probability * 100 for point in prices],
-                mode="lines",
+                x=price_x,
+                y=price_y,
+                customdata=[value * 100 if value is not None else None for value in price_y],
+                mode="lines+markers",
                 name=f"{leg.score} 价格",
                 line={"color": "#0f766e", "width": 2},
+                marker={"color": "#0f766e", "size": 4},
                 connectgaps=False,
                 hovertemplate=(
                     "%{x|%Y-%m-%d %H:%M}<br>单价 $%{y:.4f}<br>概率 %{customdata:.1f}%"
+                    f"<br>token {market.token_id}<br>来源 {market.history_source}"
                     "<extra></extra>"
                 ),
             )

@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from typing import Any, Protocol
 
 from .models import MarketSeries, PricePoint
@@ -22,10 +22,36 @@ class BatchHistoryClient(Protocol):
 
 
 @dataclass(frozen=True, slots=True)
+class HistoryQuality:
+    source: str
+    fetched_at_utc: datetime
+    raw_points: int
+    accepted_points: int
+    rejected_neutral_points: int
+    expected_minutes: int
+    missing_minutes: int
+
+
+@dataclass(frozen=True, slots=True)
 class HistoryFetchResult:
     histories: dict[str, tuple[PricePoint, ...]]
     failures: dict[str, str]
     failed_batches: int = 0
+    quality: dict[str, HistoryQuality] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class _NormalizedHistory:
+    points: tuple[PricePoint, ...]
+    raw_points: int
+    rejected_neutral_points: int
+    expected_minutes: int
+
+
+NEUTRAL_PRICES = frozenset(
+    {Decimal("0.4995"), Decimal("0.5000"), Decimal("0.5005")}
+)
+HISTORY_SOURCE = "Polymarket CLOB /batch-prices-history"
 
 
 def _chunks(values: list[str], size: int = 20):
@@ -39,11 +65,13 @@ def _normalize_history(
     start_ts: int,
     end_ts: int,
     token_end_ts: int,
-) -> tuple[PricePoint, ...]:
+) -> _NormalizedHistory:
     if not isinstance(raw_points, list):
         raise ValueError("价格历史必须是数组")
 
-    unique: dict[int, float] = {}
+    per_minute: dict[int, tuple[int, Decimal]] = {}
+    raw_count = 0
+    rejected_neutral = 0
     for raw_point in raw_points:
         if not isinstance(raw_point, dict):
             raise ValueError("价格点必须是对象")
@@ -58,22 +86,36 @@ def _normalize_history(
         ):
             raise ValueError("价格点 t 必须是整数时间戳")
         try:
-            probability = float(raw_point["p"])
-        except (TypeError, ValueError, OverflowError) as error:
+            probability = Decimal(str(raw_point["p"]))
+        except (InvalidOperation, TypeError, ValueError) as error:
             raise ValueError("价格 p 必须是数字") from error
         if not start_ts <= timestamp <= end_ts:
             raise ValueError("价格时间戳超出请求窗口")
-        if not math.isfinite(probability) or not 0 <= probability <= 1:
+        if not probability.is_finite() or not Decimal(0) <= probability <= Decimal(1):
             raise ValueError("价格必须是 [0, 1] 内的有限数")
         if timestamp <= token_end_ts:
-            unique[timestamp] = probability
+            raw_count += 1
+            if probability in NEUTRAL_PRICES:
+                rejected_neutral += 1
+            minute = timestamp // 60
+            previous = per_minute.get(minute)
+            if previous is None or timestamp >= previous[0]:
+                per_minute[minute] = (timestamp, probability)
 
-    return tuple(
+    points = tuple(
         PricePoint(
             timestamp_utc=datetime.fromtimestamp(timestamp, tz=UTC),
-            probability=probability,
+            probability=float(probability),
         )
-        for timestamp, probability in sorted(unique.items())
+        for timestamp, probability in sorted(per_minute.values())
+        if probability not in NEUTRAL_PRICES
+    )
+    expected_minutes = max(0, token_end_ts // 60 - start_ts // 60 + 1)
+    return _NormalizedHistory(
+        points=points,
+        raw_points=raw_count,
+        rejected_neutral_points=rejected_neutral,
+        expected_minutes=expected_minutes,
     )
 
 
@@ -88,7 +130,9 @@ def fetch_price_histories(
     """Fetch selected histories in stable batches of at most twenty tokens."""
     histories: dict[str, tuple[PricePoint, ...]] = {}
     failures: dict[str, str] = {}
+    quality: dict[str, HistoryQuality] = {}
     failed_batches = 0
+    fetched_at_utc = datetime.now(tz=UTC)
     series_by_token = {item.token_id: item for item in series}
     token_ids = list(series_by_token)
     for token_batch in _chunks(token_ids):
@@ -129,11 +173,23 @@ def fetch_price_histories(
                 )
             )
             try:
-                histories[token_id] = _normalize_history(
+                normalized = _normalize_history(
                     raw_histories.get(token_id, []),
                     start_ts=start_ts,
                     end_ts=end_ts,
                     token_end_ts=token_end_ts,
+                )
+                histories[token_id] = normalized.points
+                quality[token_id] = HistoryQuality(
+                    source=HISTORY_SOURCE,
+                    fetched_at_utc=fetched_at_utc,
+                    raw_points=normalized.raw_points,
+                    accepted_points=len(normalized.points),
+                    rejected_neutral_points=normalized.rejected_neutral_points,
+                    expected_minutes=normalized.expected_minutes,
+                    missing_minutes=max(
+                        0, normalized.expected_minutes - len(normalized.points)
+                    ),
                 )
             except ValueError as error:
                 failures[token_id] = str(error)
@@ -141,4 +197,5 @@ def fetch_price_histories(
         histories=histories,
         failures=failures,
         failed_batches=failed_batches,
+        quality=quality,
     )

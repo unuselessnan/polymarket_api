@@ -6,7 +6,6 @@ from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
-from typing import Protocol
 
 import pandas as pd
 import plotly.graph_objects as go
@@ -18,15 +17,21 @@ from .backtest import (
     BacktestReport,
     ExcludedMatch,
     LegResult,
+    MarketBacktestData,
     MatchBacktestData,
     MatchResult,
     run_backtest,
 )
-from .cache import CachedCompetition, CacheStats
 from .chart import SHANGHAI
 from .competition_names import competition_display_name
 from .strategy_detail_chart import build_score_chart
-from .strategy_sync import StrategyDataService, SyncReport, sync_scope_key
+from .strategy_sync import (
+    CompetitionInfo,
+    StrategyDataService,
+    StrategyDataset,
+    SyncReport,
+    sync_scope_key,
+)
 
 SCORE_ENABLED_KEY = "strategy_score_enabled::"
 TAKE_PROFIT_KEY = "strategy_take_profit::"
@@ -55,26 +60,6 @@ MATCH_SUMMARY_HEADERS = (
     "整场 ROI",
 )
 MATCH_SUMMARY_WIDTHS = (1.5, 1.6, 1.7, 2.2, 1.0, 1.2, 1.5, 1.0, 1.0, 1.0)
-
-
-class StrategyRepository(Protocol):
-    def cache_stats(self) -> CacheStats: ...
-
-    def load_backtest_matches(
-        self,
-        competition_ids: tuple[str, ...],
-        *,
-        start_time: datetime | None = None,
-        end_time: datetime | None = None,
-    ) -> list[MatchBacktestData]: ...
-
-    def count_open_matches(
-        self,
-        competition_ids: tuple[str, ...],
-        *,
-        start_time: datetime | None = None,
-        end_time: datetime | None = None,
-    ) -> int: ...
 
 
 def _score_label(score: str) -> str:
@@ -151,13 +136,30 @@ def _time_bounds(config: BacktestConfig) -> tuple[datetime | None, datetime | No
 
 
 def _sync_caption(report: SyncReport) -> str:
+    coverage = (
+        (report.expected_minutes - report.missing_minutes) / report.expected_minutes
+        if report.expected_minutes
+        else 0.0
+    )
     return (
-        f"发现 {report.discovered_matches} 场 · 缓存命中 {report.cached_matches} 场 · "
-        f"更新 {report.updated_matches} 场 · 下载 {report.downloaded_price_points:,} 个价格点 / "
-        f"{report.downloaded_trade_points:,} 条成交 · API 新增量 "
-        f"{report.new_price_points:,} / {report.new_trade_points:,} · "
-        f"冻结 {report.frozen_matches} 场 · 失败批次 {report.failed_batches} 个"
+        f"官方 API 直取 {report.discovered_matches} 场 · "
+        f"有效价格 {report.downloaded_price_points:,} 点 / "
+        f"真实成交 {report.downloaded_trade_points:,} 条 · "
+        f"过滤 50% 中性点 {report.rejected_neutral_points:,} 个 · "
+        f"分钟完整率 {coverage:.1%} · 失败批次 {report.failed_batches} 个"
         f"（{report.failed_tokens} 个 token，{report.failed_trade_events} 场成交历史）"
+    )
+
+
+def _api_failure_message(report: SyncReport) -> str | None:
+    if not (
+        report.failed_batches or report.failed_tokens or report.failed_trade_events
+    ):
+        return None
+    return (
+        "官方 API 请求失败："
+        f"{report.failed_batches} 个价格批次、{report.failed_tokens} 个价格 token、"
+        f"{report.failed_trade_events} 场成交历史不可用；失败数据不会回退或参与回测。"
     )
 
 
@@ -339,6 +341,25 @@ def _paginated_legs(
     return legs[start : start + DETAIL_PAGE_SIZE], current_page, page_count
 
 
+def _history_quality_caption(market: MarketBacktestData) -> str:
+    expected = (
+        f"{market.history_expected_minutes:,}"
+        if market.history_expected_minutes
+        else "—"
+    )
+    fetched = (
+        _format_time(market.history_fetched_at)
+        if market.history_fetched_at is not None
+        else "—"
+    )
+    return (
+        f"token {market.token_id} · 来源 {market.history_source} · "
+        f"有效点 {len(market.prices):,}/{expected} · "
+        f"过滤 50% 点 {market.history_rejected_neutral_points:,} · "
+        f"缺失分钟 {market.history_missing_minutes:,} · 获取时间 {fetched}"
+    )
+
+
 def _render_match_detail_content(
     result: MatchResult,
     source: MatchBacktestData,
@@ -374,6 +395,7 @@ def _render_match_detail_content(
                 finished=source.finished_time,
                 compact=False,
             )
+            st.caption(_history_quality_caption(selected_market))
             st.plotly_chart(
                 view.figure,
                 width="stretch",
@@ -403,7 +425,7 @@ def _render_match_detail_content(
                         st.markdown(f"##### {_score_label(leg.score)}")
                         market = markets_by_score.get(leg.score)
                         if market is None:
-                            st.warning("缓存中缺少该比分盘口，无法绘图。")
+                            st.warning("本次 API 数据中缺少该比分盘口，无法绘图。")
                         else:
                             view = build_score_chart(
                                 market,
@@ -412,6 +434,7 @@ def _render_match_detail_content(
                                 finished=source.finished_time,
                                 compact=True,
                             )
+                            st.caption(_history_quality_caption(market))
                             st.plotly_chart(
                                 view.figure,
                                 width="stretch",
@@ -514,14 +537,14 @@ def _render_summary(report: BacktestReport) -> None:
 
 def render_strategy_page(
     service: StrategyDataService,
-    repository: StrategyRepository,
     *,
     now_provider: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> None:
-    """Render controls, cache state, and locally recomputed portfolio results."""
+    """Render direct-API controls and session-memory portfolio results."""
     st.subheader("多赛事精确比分策略回测")
     st.caption(
-        "从 17 个比分配置项中自由选择；各腿独立止盈。高于 100% 的目标必须有"
+        "数据在点击同步时从 Polymarket 官方 API 直取，仅保留在当前页面会话；"
+        "从 17 个比分配置项中自由选择，各腿独立止盈。高于 100% 的目标必须有"
         "实际 Yes 卖出成交验证，100% 在买入点即时退出。买入仍使用 CLOB 参考价，"
         "结果不含手续费、点差和滑点。"
     )
@@ -537,7 +560,7 @@ def render_strategy_page(
         st.error(f"赛事目录加载失败：{error}")
         return
 
-    competition_by_id: dict[str, CachedCompetition] = {
+    competition_by_id: dict[str, CompetitionInfo] = {
         item.series_id: item for item in competitions
     }
     label_to_id = {
@@ -660,22 +683,19 @@ def render_strategy_page(
             st.warning("请至少选择一个赛事和一个比分，并提供完整日期范围。")
         else:
             try:
-                with st.spinner("正在补齐本地缓存…"):
-                    sync_report = service.sync(config, now=now)
-                st.session_state["strategy_sync_report"] = sync_report
-                sync_start, sync_end = _time_bounds(config)
-                open_matches = repository.count_open_matches(
-                    config.competition_ids,
-                    start_time=sync_start,
-                    end_time=sync_end,
-                )
-                if _needs_auto_retry(sync_report, open_matches=open_matches):
+                with st.spinner("正在从 Polymarket 官方 API 获取数据…"):
+                    dataset = service.fetch_dataset(config, now=now)
+                st.session_state["strategy_dataset"] = dataset
+                st.session_state["strategy_sync_report"] = dataset.report
+                if _needs_auto_retry(dataset.report, open_matches=dataset.open_matches):
                     st.session_state["strategy_auto_scope"] = sync_scope_key(config)
                     st.session_state["strategy_last_auto_sync"] = now
                 else:
                     st.session_state.pop("strategy_auto_scope", None)
                     st.session_state.pop("strategy_last_auto_sync", None)
-            except Exception as error:  # noqa: BLE001 - keep cached analysis available
+            except Exception as error:  # noqa: BLE001 - never fall back to stale data
+                st.session_state.pop("strategy_dataset", None)
+                st.session_state.pop("strategy_sync_report", None)
                 st.session_state["strategy_auto_scope"] = sync_scope_key(config)
                 st.session_state["strategy_last_auto_sync"] = now
                 st.error(f"同步失败：{error}")
@@ -683,52 +703,44 @@ def render_strategy_page(
     sync_report = st.session_state.get("strategy_sync_report")
     if isinstance(sync_report, SyncReport):
         st.caption(_sync_caption(sync_report))
-    stats = repository.cache_stats()
-    st.caption(
-        f"本地缓存：{stats.competitions:,} 个赛事 · {stats.matches:,} 场比赛 · "
-        f"{stats.frozen_matches:,} 场已冻结 · {stats.price_points:,} 个价格点 · "
-        f"{stats.trade_points:,} 条成交"
-    )
-
+        if failure_message := _api_failure_message(sync_report):
+            st.error(failure_message)
     @st.fragment(run_every="60s")
     def refresh_open_matches() -> None:
         if config is None:
             return
         if st.session_state.get("strategy_auto_scope") != sync_scope_key(config):
             return
-        refresh_start, refresh_end = _time_bounds(config)
         last_sync = st.session_state.get("strategy_last_auto_sync")
         refresh_now = now_provider()
         if isinstance(last_sync, datetime) and refresh_now - last_sync < timedelta(seconds=55):
             return
         try:
-            report = service.sync(config, now=refresh_now)
+            dataset = service.fetch_dataset(config, now=refresh_now)
+            report = dataset.report
+            st.session_state["strategy_dataset"] = dataset
             st.session_state["strategy_sync_report"] = report
             st.session_state["strategy_last_auto_sync"] = refresh_now
             st.caption(f"自动更新：{_sync_caption(report)}")
-            open_matches = repository.count_open_matches(
-                config.competition_ids,
-                start_time=refresh_start,
-                end_time=refresh_end,
-            )
-            if not _needs_auto_retry(report, open_matches=open_matches):
+            if not _needs_auto_retry(report, open_matches=dataset.open_matches):
                 st.session_state.pop("strategy_auto_scope", None)
                 st.session_state.pop("strategy_last_auto_sync", None)
                 st.rerun()
-        except Exception as error:  # noqa: BLE001 - retain prior cache on refresh failures
-            st.warning(f"自动更新失败，继续使用已有缓存：{error}")
+        except Exception as error:  # noqa: BLE001 - never retain stale API data
+            st.session_state.pop("strategy_dataset", None)
+            st.session_state.pop("strategy_sync_report", None)
+            st.warning(f"自动更新失败，当前不展示旧数据：{error}")
 
     refresh_open_matches()
 
     if config is None:
-        st.info("选择赛事和比分后即可读取本地缓存；点击“同步并回测”补齐缺失数据。")
+        st.info("选择赛事和比分后，点击“同步并回测”从官方 API 获取数据。")
         return
-    start_time, end_time = _time_bounds(config)
-    matches = repository.load_backtest_matches(
-        config.competition_ids,
-        start_time=start_time,
-        end_time=end_time,
-    )
+    dataset = st.session_state.get("strategy_dataset")
+    if not isinstance(dataset, StrategyDataset) or dataset.scope_key != sync_scope_key(config):
+        st.info("当前条件尚未获取官方 API 数据，请点击“同步并回测”。")
+        return
+    matches = list(dataset.matches)
     bilingual_by_id = {
         series_id: competition_display_name(item.sport_code, item.series_id, item.title)
         for series_id, item in competition_by_id.items()
@@ -761,7 +773,7 @@ def render_strategy_page(
         source_by_id = {match.match_id: match for match in localized_matches}
         selected_source = source_by_id.get(selected_result.match_id)
         if selected_source is None:
-            st.warning("当前回测结果对应的缓存比赛已变化，请重新运行回测。")
+            st.warning("当前回测结果对应的 API 比赛已变化，请重新运行回测。")
         else:
             st.session_state[DETAIL_MATCH_KEY] = selected_result.match_id
             st.session_state[DETAIL_PAGE_KEY] = 0

@@ -2,7 +2,7 @@ from datetime import date
 
 from streamlit.testing.v1 import AppTest
 
-from polymarket_dashboard.strategy_page import _needs_auto_retry
+from polymarket_dashboard.strategy_page import _api_failure_message, _needs_auto_retry
 from polymarket_dashboard.strategy_sync import SyncReport
 
 
@@ -13,11 +13,8 @@ def _by_label(elements, label):
 def _sync_report(*, price_failures=0, trade_failures=0):
     return SyncReport(
         discovered_matches=1,
-        cached_matches=0,
         updated_matches=1,
         downloaded_price_points=0,
-        new_price_points=0,
-        frozen_matches=0,
         failed_tokens=price_failures,
         failed_batches=int(price_failures > 0),
         failed_trade_events=trade_failures,
@@ -80,35 +77,25 @@ def _strategy_defaults_script() -> str:
     return r'''
 from datetime import UTC, datetime
 
-from polymarket_dashboard.cache import CacheStats, CachedCompetition
+from polymarket_dashboard.strategy_sync import CompetitionInfo
 from polymarket_dashboard.strategy_page import render_strategy_page
 
 now = datetime(2026, 7, 17, 8, tzinfo=UTC)
 
-class FakeRepository:
-    def cache_stats(self):
-        return CacheStats(competitions=2, matches=0, frozen_matches=0, price_points=0)
-
-    def load_backtest_matches(self, competition_ids, *, start_time=None, end_time=None):
-        return []
-
-    def count_open_matches(self, competition_ids, *, start_time=None, end_time=None):
-        return 0
-
 class FakeService:
     def load_competitions(self, *, now, force=False):
         return [
-            CachedCompetition(
+            CompetitionInfo(
                 series_id="10188", sport_code="epl", title="Premier League",
                 slug="premier-league", season_start=None, active=True, updated_at=now,
             ),
-            CachedCompetition(
+            CompetitionInfo(
                 series_id="11433", sport_code="fifwc", title="FIFA World Cup",
                 slug="soccer-fifwc", season_start=None, active=True, updated_at=now,
             ),
         ]
 
-render_strategy_page(FakeService(), FakeRepository(), now_provider=lambda: now)
+render_strategy_page(FakeService(), now_provider=lambda: now)
 '''
 
 
@@ -171,6 +158,25 @@ def test_match_detail_content_renders_four_overview_charts_and_full_leg_table():
     assert len(app.dataframe) == 1
     assert len(app.dataframe[0].value) == 5
     assert "预期卖出单价" in app.dataframe[0].value.columns
+    assert any(
+        "token-0-0" in caption.value
+        and "Polymarket CLOB /batch-prices-history" in caption.value
+        and "有效点" in caption.value
+        for caption in app.caption
+    )
+
+
+def test_api_failures_are_formatted_as_a_visible_failure_notice():
+    message = _api_failure_message(_sync_report(price_failures=2, trade_failures=1))
+
+    assert message is not None
+    assert "官方 API 请求失败" in message
+    assert "2 个价格 token" in message
+    assert "1 场成交历史" in message
+
+
+def test_successful_api_report_has_no_failure_notice():
+    assert _api_failure_message(_sync_report()) is None
 
 
 def test_match_detail_content_pages_to_remaining_score_and_updates_controls():
@@ -244,32 +250,31 @@ def test_strategy_page_arms_auto_retry_when_sync_raises():
     script = r'''
 from datetime import UTC, datetime
 
-from polymarket_dashboard.cache import CacheStats, CachedCompetition
+import streamlit as st
+
+from polymarket_dashboard.strategy_sync import CompetitionInfo
 from polymarket_dashboard.strategy_page import render_strategy_page
+from polymarket_dashboard.strategy_sync import SyncReport
 
 now = datetime(2026, 7, 18, 1, tzinfo=UTC)
-
-class FakeRepository:
-    def cache_stats(self):
-        return CacheStats(competitions=1, matches=0, frozen_matches=0, price_points=0)
-
-    def load_backtest_matches(self, competition_ids, *, start_time=None, end_time=None):
-        return []
-
-    def count_open_matches(self, competition_ids, *, start_time=None, end_time=None):
-        return 0
+st.session_state["strategy_dataset"] = "stale"
+st.session_state["strategy_sync_report"] = SyncReport(
+    discovered_matches=99, updated_matches=0,
+    downloaded_price_points=99,
+    failed_tokens=0, failed_batches=0,
+)
 
 class FailingService:
     def load_competitions(self, *, now, force=False):
-        return [CachedCompetition(
+        return [CompetitionInfo(
             series_id="10439", sport_code="chi", title="Chinese Super League",
             slug="chinese-super-league", season_start=None, active=True, updated_at=now,
         )]
 
-    def sync(self, config, *, now):
+    def fetch_dataset(self, config, *, now):
         raise RuntimeError("temporary API failure")
 
-render_strategy_page(FailingService(), FakeRepository(), now_provider=lambda: now)
+render_strategy_page(FailingService(), now_provider=lambda: now)
 '''
     app = AppTest.from_string(script, default_timeout=10).run()
     app.multiselect[0].set_value([app.multiselect[0].options[0]])
@@ -282,6 +287,8 @@ render_strategy_page(FailingService(), FakeRepository(), now_provider=lambda: no
     assert app.error
     assert "strategy_auto_scope" in app.session_state
     assert app.session_state["strategy_last_auto_sync"] is not None
+    assert "strategy_dataset" not in app.session_state
+    assert "strategy_sync_report" not in app.session_state
 
 
 def _strategy_results_script() -> str:
@@ -291,10 +298,10 @@ from datetime import UTC, datetime, timedelta
 import streamlit as st
 
 from polymarket_dashboard.backtest import MarketBacktestData, MatchBacktestData
-from polymarket_dashboard.cache import CacheStats, CachedCompetition
+from polymarket_dashboard.strategy_sync import CompetitionInfo
 from polymarket_dashboard.models import PricePoint, TradePoint
 from polymarket_dashboard.strategy_page import render_strategy_page
-from polymarket_dashboard.strategy_sync import SyncReport
+from polymarket_dashboard.strategy_sync import StrategyDataset, SyncReport, sync_scope_key
 
 now = datetime(2026, 7, 17, 8, tzinfo=UTC)
 kickoff = datetime(2026, 7, 5, 20, tzinfo=UTC)
@@ -328,39 +335,35 @@ def make_match(match_id, title, match_kickoff):
         ),
     )
 
-class FakeRepository:
-    def cache_stats(self):
-        return CacheStats(competitions=1, matches=2, frozen_matches=0, price_points=8)
-
-    def load_backtest_matches(self, competition_ids, *, start_time=None, end_time=None):
-        return [
-            make_match("match-1", "Brazil vs. Norway", kickoff),
-            make_match("match-2", "France vs. Spain", kickoff + timedelta(days=1)),
-        ]
-
-    def count_open_matches(self, competition_ids, *, start_time=None, end_time=None):
-        return 0
-
 class FakeService:
     def load_competitions(self, *, now, force=False):
-        return [CachedCompetition(
+        return [CompetitionInfo(
             series_id="11433", sport_code="fifwc", title="FIFA World Cup",
             slug="soccer-fifwc", season_start=datetime(2026, 6, 11, tzinfo=UTC),
             active=True, updated_at=now,
         )]
 
-    def sync(self, config, *, now):
+    def fetch_dataset(self, config, *, now):
         st.session_state["fake_sync_calls"] += 1
         st.session_state["last_strategy_mode"] = config.strategy_mode
         st.session_state["last_selected_scores"] = config.selected_scores
         st.session_state["last_total_stake"] = config.total_match_stake
-        return SyncReport(
-            discovered_matches=1, cached_matches=1, updated_matches=0,
-            downloaded_price_points=0, new_price_points=0, frozen_matches=0,
+        report = SyncReport(
+            discovered_matches=1, updated_matches=0,
+            downloaded_price_points=0,
             failed_tokens=0, failed_batches=0,
         )
+        return StrategyDataset(
+            scope_key=sync_scope_key(config),
+            matches=(
+                make_match("match-1", "Brazil vs. Norway", kickoff),
+                make_match("match-2", "France vs. Spain", kickoff + timedelta(days=1)),
+            ),
+            report=report,
+            open_matches=0,
+        )
 
-render_strategy_page(FakeService(), FakeRepository(), now_provider=lambda: now)
+render_strategy_page(FakeService(), now_provider=lambda: now)
 '''
 
 
@@ -409,6 +412,14 @@ def test_strategy_page_exposes_seventeen_scores_linked_budgets_and_long_results(
     app.run()
     assert not app.exception
     assert any("世界杯（FIFA World Cup）" in str(item.options) for item in app.multiselect)
+
+    _by_label(app.button, "同步并回测").click()
+    app.run()
+    assert app.session_state["fake_sync_calls"] == 1
+    assert app.session_state["last_strategy_mode"] == "equal_payout"
+    assert app.session_state["last_selected_scores"] == ("0-0", "1-1")
+    assert app.session_state["last_total_stake"] == 120.0
+    assert "strategy_auto_scope" not in app.session_state
     assert len(app.metric) == 8
     assert len(app.dataframe) == 2
     detail_buttons = [button for button in app.button if button.label == "查看明细"]
@@ -418,14 +429,6 @@ def test_strategy_page_exposes_seventeen_scores_linked_budgets_and_long_results(
         "strategy_match_detail::match-1",
         "strategy_match_detail::match-2",
     }
-
-    _by_label(app.button, "同步并回测").click()
-    app.run()
-    assert app.session_state["fake_sync_calls"] == 1
-    assert app.session_state["last_strategy_mode"] == "equal_payout"
-    assert app.session_state["last_selected_scores"] == ("0-0", "1-1")
-    assert app.session_state["last_total_stake"] == 120.0
-    assert "strategy_auto_scope" not in app.session_state
 
     _by_label(app.number_input, "1-0 止盈（%）").set_value(400.0)
     app.run()
@@ -443,6 +446,8 @@ def test_strategy_page_exposes_seventeen_scores_linked_budgets_and_long_results(
 def test_strategy_page_opens_the_match_owned_by_the_inline_detail_button():
     app = AppTest.from_string(_strategy_results_script(), default_timeout=10).run()
     app.multiselect[0].set_value(["世界杯（FIFA World Cup）"])
+    app.run()
+    _by_label(app.button, "同步并回测").click()
     app.run()
 
     second_detail = next(

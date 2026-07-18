@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from typing import Literal
 
+from .history import NEUTRAL_PRICES
 from .models import PricePoint, TradePoint
 
 EXACT_SCORE_KEYS = tuple(
@@ -81,6 +83,12 @@ class MarketBacktestData:
     history_complete: bool = True
     trades: tuple[TradePoint, ...] = ()
     trades_complete: bool = True
+    history_source: str = "Polymarket CLOB /batch-prices-history"
+    history_fetched_at: datetime | None = None
+    history_raw_points: int = 0
+    history_rejected_neutral_points: int = 0
+    history_expected_minutes: int = 0
+    history_missing_minutes: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,18 +200,21 @@ def _valid_entry_prices(
     match: MatchBacktestData,
     config: BacktestConfig,
 ) -> tuple[PricePoint, ...]:
-    entry_start = match.kickoff - timedelta(minutes=config.entry_minutes_before_kickoff)
-    return tuple(
+    entry_at = match.kickoff - timedelta(minutes=config.entry_minutes_before_kickoff)
+    entry_minute = int(entry_at.timestamp()) // 60
+    points = tuple(
         sorted(
             (
                 point
                 for point in market.prices
-                if entry_start <= point.timestamp_utc < match.kickoff
+                if int(point.timestamp_utc.timestamp()) // 60 == entry_minute
                 and point.probability > 0
+                and Decimal(str(point.probability)) not in NEUTRAL_PRICES
             ),
             key=lambda point: point.timestamp_utc,
         )
     )
+    return points[-1:]
 
 
 def _portfolio_entries(
@@ -271,6 +282,7 @@ def _take_profit_hit_time(
             trade
             for trade in sorted(market.trades, key=lambda item: item.timestamp_utc)
             if trade.side == "SELL"
+            and Decimal(str(trade.price)) not in NEUTRAL_PRICES
             and entry_time <= trade.timestamp_utc <= finished
             and trade.price + 1e-12 >= target
         ),
@@ -357,6 +369,13 @@ def _backtest_match(
                 f"{', '.join(late_scores)} 官方盘口开盘晚于开赛，"
                 "无法按赛前策略买入"
             )
+        pregame_scores = [
+            score
+            for score in available_scores
+            if any(point.timestamp_utc < match.kickoff for point in markets[score].prices)
+        ]
+        if len(pregame_scores) == len(available_scores):
+            raise ValueError(f"{', '.join(available_scores)} 进场分钟缺少有效价格")
         raise ValueError(f"{', '.join(available_scores)} 缺少赛前买入价")
 
     incomplete_trades = [

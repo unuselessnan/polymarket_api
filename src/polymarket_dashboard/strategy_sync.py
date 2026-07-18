@@ -1,4 +1,4 @@
-"""Competition discovery and persistent strategy-data synchronization."""
+"""Competition discovery and direct official-API strategy datasets."""
 
 from __future__ import annotations
 
@@ -9,14 +9,7 @@ from datetime import UTC, datetime, time, timedelta
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
-from .backtest import BacktestConfig
-from .cache import (
-    CachedCompetition,
-    CachedMarket,
-    CachedMatch,
-    CacheRepository,
-    SyncState,
-)
+from .backtest import BacktestConfig, MarketBacktestData, MatchBacktestData
 from .dashboard import EXACT_SCORE_PATTERN
 from .history import HistoryFetchResult
 from .models import EventGroup, MarketInfo, MarketSeries
@@ -62,16 +55,34 @@ def _datetime(value: Any) -> datetime | None:
 @dataclass(frozen=True, slots=True)
 class SyncReport:
     discovered_matches: int
-    cached_matches: int
     updated_matches: int
     downloaded_price_points: int
-    new_price_points: int
-    frozen_matches: int
     failed_tokens: int
     failed_batches: int
     downloaded_trade_points: int = 0
-    new_trade_points: int = 0
     failed_trade_events: int = 0
+    rejected_neutral_points: int = 0
+    expected_minutes: int = 0
+    missing_minutes: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class StrategyDataset:
+    scope_key: str
+    matches: tuple[MatchBacktestData, ...]
+    report: SyncReport
+    open_matches: int
+
+
+@dataclass(frozen=True, slots=True)
+class CompetitionInfo:
+    series_id: str
+    sport_code: str
+    title: str
+    slug: str
+    season_start: datetime | None
+    active: bool
+    updated_at: datetime
 
 
 def _date_bounds(config: BacktestConfig) -> tuple[datetime | None, datetime | None]:
@@ -107,11 +118,35 @@ def _score_market(markets: tuple[MarketInfo, ...], score: str) -> MarketInfo | N
     return None
 
 
-def _settlement_value(market: MarketInfo) -> float | None:
+def _yes_outcome_index(market: MarketInfo) -> int:
+    indexes = [
+        index
+        for index, outcome in enumerate(market.outcomes)
+        if outcome.strip().casefold() == "yes"
+    ]
+    if len(indexes) != 1:
+        raise ValueError(
+            f"Market {market.id} must have exactly one Yes outcome; got {market.outcomes!r}"
+        )
+    index = indexes[0]
+    if index not in market.available_outcome_indexes:
+        raise ValueError(
+            f"Market {market.id} Yes outcome is unavailable: {market.unavailable_reason}"
+        )
+    return index
+
+
+def _settlement_value(market: MarketInfo, outcome_index: int) -> float | None:
     if not market.closed or not market.outcome_prices:
         return None
-    value = float(market.outcome_prices[0])
+    if outcome_index >= len(market.outcome_prices):
+        raise ValueError(f"Market {market.id} is missing the Yes settlement price")
+    value = float(market.outcome_prices[outcome_index])
     return value if value in (0.0, 1.0) else None
+
+
+def _utc_minute_start(value: datetime) -> datetime:
+    return datetime.fromtimestamp((int(value.timestamp()) // 60) * 60, tz=UTC)
 
 
 def _base_match_title(title: str) -> str:
@@ -155,55 +190,43 @@ def _history_target(
 
 
 class StrategyDataService:
-    """Keep the competition catalog and selected match histories in SQLite."""
+    """Keep only this session's catalog while fetching market data on demand."""
 
     catalog_ttl = timedelta(hours=24)
 
     def __init__(
         self,
-        repository: CacheRepository,
         gamma_client: StrategyGammaClient,
         history_loader: HistoryLoader,
         trade_loader: TradeLoader,
     ) -> None:
-        self.repository = repository
         self.gamma_client = gamma_client
         self.history_loader = history_loader
         self.trade_loader = trade_loader
-        self._exact_event_details: dict[str, EventGroup] = {}
+        self._competition_catalog: list[CompetitionInfo] = []
 
     def _complete_exact_group(
         self,
         exact: EventGroup,
         selected_scores: tuple[str, ...],
     ) -> EventGroup:
-        """Refresh a possibly abbreviated child event once per service lifetime."""
-        selected = {
-            score: _score_market(exact.markets, score) for score in selected_scores
-        }
-        if all(
-            market is not None and market.available_outcome_indexes
-            for market in selected.values()
-        ):
-            return exact
-
-        cached = self._exact_event_details.get(exact.id)
-        if cached is not None:
-            return cached
-        try:
-            payload = self.gamma_client.get_event_by_id(exact.id)
-            refreshed = EventGroup.from_api(payload) if payload is not None else exact
-        except Exception:  # noqa: BLE001 - keep syncing markets from the series payload
-            return exact
+        """Fetch and validate the authoritative exact-score event for this request."""
+        payload = self.gamma_client.get_event_by_id(exact.id)
+        if payload is None:
+            raise RuntimeError(f"Gamma event detail {exact.id} returned no data")
+        refreshed = EventGroup.from_api(payload)
         if not refreshed.has_market_type("soccer_exact_score"):
-            refreshed = exact
-        self._exact_event_details[exact.id] = refreshed
+            raise ValueError(f"Gamma event detail {exact.id} has no exact-score markets")
+        for score in selected_scores:
+            market = _score_market(refreshed.markets, score)
+            if market is not None:
+                _yes_outcome_index(market)
         return refreshed
 
     def load_competitions(
         self, *, now: datetime, force: bool = False
-    ) -> list[CachedCompetition]:
-        cached = self.repository.list_competitions()
+    ) -> list[CompetitionInfo]:
+        cached = list(self._competition_catalog)
         if (
             not force
             and cached
@@ -230,14 +253,14 @@ class StrategyDataService:
             str(item["id"]): item
             for item in self.gamma_client.get_series_by_ids(series_ids)
         }
-        competitions: list[CachedCompetition] = []
+        competitions: list[CompetitionInfo] = []
         for sport in soccer_sports:
             series_id = str(sport.get("series") or "")
             series = series_by_id.get(series_id)
             if series is None or not series.get("title"):
                 continue
             competitions.append(
-                CachedCompetition(
+                CompetitionInfo(
                     series_id=series_id,
                     sport_code=str(sport.get("sport") or ""),
                     title=str(series["title"]),
@@ -247,10 +270,11 @@ class StrategyDataService:
                     updated_at=now,
                 )
             )
-        self.repository.upsert_competitions(competitions)
-        return self.repository.list_competitions()
+        self._competition_catalog = list(competitions)
+        return list(competitions)
 
-    def sync(self, config: BacktestConfig, *, now: datetime) -> SyncReport:
+    def fetch_dataset(self, config: BacktestConfig, *, now: datetime) -> StrategyDataset:
+        """Fetch a complete strategy dataset from official APIs into session memory."""
         start_time, end_time = _date_bounds(config)
         payloads = self.gamma_client.list_events_by_series(
             list(config.competition_ids),
@@ -267,19 +291,20 @@ class StrategyDataService:
             group for group in groups if group.has_market_type("soccer_exact_score")
         ]
 
+        matches: list[MatchBacktestData] = []
         discovered_matches = 0
-        cached_matches = 0
         updated_matches = 0
         downloaded_price_points = 0
-        new_price_points = 0
-        frozen_matches = 0
         failed_tokens = 0
         failed_batches = 0
         downloaded_trade_points = 0
-        new_trade_points = 0
         failed_trade_events = 0
-
+        rejected_neutral_points = 0
+        expected_minutes = 0
+        missing_minutes = 0
+        open_matches = 0
         used_exact_ids: set[str] = set()
+
         for root in roots:
             exact = next(
                 (
@@ -301,7 +326,6 @@ class StrategyDataService:
                 continue
             used_exact_ids.add(exact.id)
             exact = self._complete_exact_group(exact, config.selected_scores)
-            game_id = root.game_id or root.id
             competition = next(
                 (
                     item
@@ -317,54 +341,22 @@ class StrategyDataService:
 
             discovered_matches += 1
             ended = bool(root.ended or (root.closed and root.finished_time is not None))
+            open_matches += int(not ended)
             finished_time = _effective_finished_time(
                 root,
                 exact,
                 ended=ended,
                 now=now,
             )
-            cached_match = CachedMatch(
-                match_id=root.id,
-                game_id=game_id,
-                competition_id=competition.series_id,
-                exact_score_event_id=exact.id,
-                title=root.title,
-                kickoff=root.start_time,
-                finished_time=finished_time,
-                final_score=root.score,
-                ended=ended,
-                updated_at=now,
-            )
-            self.repository.upsert_match(cached_match)
-
-            selected_markets = {
-                score: _score_market(exact.markets, score)
-                for score in config.selected_scores
-            }
             typed_markets = {
                 score: market
-                for score, market in selected_markets.items()
-                if market is not None and market.available_outcome_indexes
+                for score in config.selected_scores
+                if (market := _score_market(exact.markets, score)) is not None
             }
-            cached_markets = [
-                CachedMarket(
-                    market_id=market.id,
-                    match_id=root.id,
-                    score=score,
-                    token_id=market.token_ids[0],
-                    settlement_value=_settlement_value(market),
-                    closed=market.closed,
-                    closed_time=market.closed_time,
-                )
+            yes_indexes = {
+                score: _yes_outcome_index(market)
                 for score, market in typed_markets.items()
-            ]
-            self.repository.upsert_markets(cached_markets)
-            if not cached_markets:
-                continue
-            if self.repository.is_match_frozen(root.id):
-                cached_matches += 1
-                continue
-
+            }
             series = [
                 MarketSeries(
                     market_id=market.id,
@@ -372,201 +364,165 @@ class StrategyDataService:
                     event_title=exact.title,
                     market_type="soccer_exact_score",
                     label=score,
-                    outcome_index=0,
+                    outcome_index=yes_indexes[score],
                     outcome_label="Yes",
-                    token_id=market.token_ids[0],
+                    token_id=market.token_ids[yes_indexes[score]],
                     condition_id=market.condition_id,
                     closed_time=market.closed_time,
                 )
                 for score, market in typed_markets.items()
             ]
-            markets_by_token = {
-                market.token_ids[0]: market for market in typed_markets.values()
-            }
-            needed_history_series: list[MarketSeries] = []
+            window_start = _utc_minute_start(root.start_time - timedelta(minutes=60))
+            history_series: list[MarketSeries] = []
+            history_targets: dict[str, tuple[datetime, bool]] = {}
+            invalid_history_tokens: set[str] = set()
             for item in series:
-                market = markets_by_token[item.token_id]
-                scanned = self.repository.history_scanned_through(item.token_id)
-                if (
-                    not ended
-                    or not self.repository.is_history_complete(item.token_id)
-                    or market.closed_time is None
-                    or scanned is None
-                    or scanned < market.closed_time
-                ):
-                    needed_history_series.append(item)
-            needed_trade_series = [
-                item
-                for item in series
-                if not ended
-                or not self.repository.is_trades_complete(item.token_id)
-            ]
-            if not needed_history_series and not needed_trade_series:
-                cached_matches += 1
-                if ended and self.repository.freeze_match_if_complete(root.id):
-                    frozen_matches += 1
-                continue
+                target = _history_target(
+                    typed_markets[item.label],
+                    ended=ended,
+                    now=now,
+                )
+                if target is None or target[0] <= window_start:
+                    invalid_history_tokens.add(item.token_id)
+                    continue
+                history_series.append(item)
+                history_targets[item.token_id] = target
 
-            window_start = root.start_time - timedelta(minutes=60)
+            if history_series:
+                history_end = max(target for target, _complete in history_targets.values())
+                try:
+                    history_result = self.history_loader(
+                        history_series,
+                        int(window_start.timestamp()),
+                        int(history_end.timestamp()),
+                        ended,
+                    )
+                except Exception as error:  # noqa: BLE001 - report direct API failure
+                    message = str(error) or error.__class__.__name__
+                    history_result = HistoryFetchResult(
+                        histories={},
+                        failures=dict.fromkeys(
+                            (item.token_id for item in history_series), message
+                        ),
+                        failed_batches=1,
+                    )
+            else:
+                history_result = HistoryFetchResult(histories={}, failures={})
+
             trade_end = finished_time if ended else now
-            updated_matches += 1
+            if series and trade_end is not None and trade_end > window_start:
+                try:
+                    trade_result = self.trade_loader(
+                        tuple(series),
+                        int(window_start.timestamp()),
+                        int(trade_end.timestamp()),
+                        ended,
+                    )
+                except Exception as error:  # noqa: BLE001 - report direct API failure
+                    message = str(error) or error.__class__.__name__
+                    trade_result = TradeFetchResult(
+                        trades={},
+                        failures=dict.fromkeys(
+                            (item.token_id for item in series), message
+                        ),
+                    )
+            else:
+                trade_result = TradeFetchResult(trades={}, failures={})
 
-            if needed_history_series:
-                requested_history_series: list[MarketSeries] = []
-                history_starts: list[datetime] = []
-                history_targets: dict[str, tuple[datetime, bool]] = {}
-                for item in needed_history_series:
-                    target_result = _history_target(
-                        markets_by_token[item.token_id],
-                        ended=ended,
-                        now=now,
-                    )
-                    if target_result is None:
-                        failed_tokens += 1
-                        continue
-                    target, complete = target_result
-                    if target <= window_start:
-                        failed_tokens += 1
-                        continue
-                    scanned = self.repository.history_scanned_through(item.token_id)
-                    force_closed_refresh = (
-                        complete
-                        and not self.repository.is_history_complete(item.token_id)
-                    )
-                    if (
-                        scanned is not None
-                        and scanned >= target
-                        and not force_closed_refresh
-                    ):
-                        self.repository.mark_history_scanned(
-                            item.token_id,
-                            scanned,
-                            complete=complete,
-                        )
-                        continue
-                    last_point = self.repository.last_price_timestamp(item.token_id)
-                    if (
-                        force_closed_refresh
-                        and scanned is not None
-                        and scanned >= target
-                    ):
-                        anchor = (
-                            last_point
-                            if last_point is not None and last_point <= target
-                            else None
-                        )
-                    else:
-                        anchor = scanned or last_point
-                    history_starts.append(
-                        max(window_start, anchor - timedelta(minutes=1))
-                        if anchor
-                        else window_start
-                    )
-                    requested_history_series.append(item)
-                    history_targets[item.token_id] = target_result
-                if requested_history_series:
-                    history_end = max(
-                        target for target, _complete in history_targets.values()
-                    )
-                    try:
-                        result = self.history_loader(
-                            requested_history_series,
-                            int(min(history_starts).timestamp()),
-                            int(history_end.timestamp()),
-                            ended,
-                        )
-                    except Exception as error:  # noqa: BLE001 - isolate match retries
-                        message = str(error) or error.__class__.__name__
-                        result = HistoryFetchResult(
-                            histories={},
-                            failures={
-                                item.token_id: message
-                                for item in requested_history_series
-                            },
-                            failed_batches=1,
-                        )
-                    downloaded_price_points += sum(
-                        len(points) for points in result.histories.values()
-                    )
-                    failed_tokens += len(result.failures)
-                    failed_batches += result.failed_batches
-                    for item in requested_history_series:
-                        if item.token_id in result.failures:
-                            continue
-                        new_price_points += self.repository.upsert_price_points(
-                            item.token_id, result.histories.get(item.token_id, ())
-                        )
-                        target, complete = history_targets[item.token_id]
-                        self.repository.mark_history_scanned(
-                            item.token_id,
-                            target,
-                            complete=complete,
-                        )
+            downloaded_price_points += sum(
+                len(points) for points in history_result.histories.values()
+            )
+            downloaded_trade_points += sum(
+                len(points) for points in trade_result.trades.values()
+            )
+            rejected_neutral_points += sum(
+                quality.rejected_neutral_points
+                for quality in history_result.quality.values()
+            )
+            expected_minutes += sum(
+                quality.expected_minutes for quality in history_result.quality.values()
+            )
+            missing_minutes += sum(
+                quality.missing_minutes for quality in history_result.quality.values()
+            )
+            failed_tokens += len(invalid_history_tokens | set(history_result.failures))
+            failed_batches += history_result.failed_batches
+            failed_trade_events += int(bool(trade_result.failures))
+            if series:
+                updated_matches += 1
 
-            if (
-                needed_trade_series
-                and trade_end is not None
-                and trade_end > window_start
-            ):
-                trade_starts = []
-                for item in needed_trade_series:
-                    last_timestamp = self.repository.trade_scanned_through(item.token_id)
-                    trade_starts.append(
-                        max(window_start, last_timestamp - timedelta(minutes=1))
-                        if last_timestamp
-                        else window_start
-                    )
-                trade_result = self.trade_loader(
-                    tuple(needed_trade_series),
-                    int(min(trade_starts).timestamp()),
-                    int(trade_end.timestamp()),
-                    ended,
+            market_data: list[MarketBacktestData] = []
+            for item in series:
+                market = typed_markets[item.label]
+                quality = history_result.quality.get(item.token_id)
+                history_ok = (
+                    item.token_id not in invalid_history_tokens
+                    and item.token_id not in history_result.failures
                 )
-                failed_trade_events += int(bool(trade_result.failures))
-                downloaded_trade_points += sum(
-                    len(points) for points in trade_result.trades.values()
+                trade_ok = item.token_id not in trade_result.failures
+                market_data.append(
+                    MarketBacktestData(
+                        market_id=market.id,
+                        score=item.label,
+                        token_id=item.token_id,
+                        settlement_value=_settlement_value(
+                            market, yes_indexes[item.label]
+                        ),
+                        prices=history_result.histories.get(item.token_id, ()),
+                        closed_time=market.closed_time,
+                        history_complete=history_ok and (not ended or market.closed),
+                        trades=trade_result.trades.get(item.token_id, ()),
+                        trades_complete=trade_ok and ended,
+                        history_source=(
+                            quality.source
+                            if quality is not None
+                            else "Polymarket CLOB /batch-prices-history"
+                        ),
+                        history_fetched_at=(
+                            quality.fetched_at_utc if quality is not None else now
+                        ),
+                        history_raw_points=(quality.raw_points if quality else 0),
+                        history_rejected_neutral_points=(
+                            quality.rejected_neutral_points if quality else 0
+                        ),
+                        history_expected_minutes=(
+                            quality.expected_minutes if quality else 0
+                        ),
+                        history_missing_minutes=(
+                            quality.missing_minutes if quality else 0
+                        ),
+                    )
                 )
-                for item in needed_trade_series:
-                    if item.token_id in trade_result.failures:
-                        continue
-                    new_trade_points += self.repository.upsert_trade_points(
-                        item.token_id,
-                        trade_result.trades.get(item.token_id, ()),
-                    )
-                    self.repository.mark_trades_scanned(
-                        item.token_id,
-                        trade_end,
-                        complete=ended,
-                    )
-            if ended and self.repository.freeze_match_if_complete(root.id):
-                frozen_matches += 1
+
+            matches.append(
+                MatchBacktestData(
+                    match_id=root.id,
+                    competition_id=competition.series_id,
+                    competition_title=competition.title,
+                    title=root.title,
+                    kickoff=root.start_time,
+                    finished_time=finished_time,
+                    final_score=root.score,
+                    ended=ended,
+                    markets=tuple(market_data),
+                )
+            )
 
         report = SyncReport(
             discovered_matches=discovered_matches,
-            cached_matches=cached_matches,
             updated_matches=updated_matches,
             downloaded_price_points=downloaded_price_points,
-            new_price_points=new_price_points,
-            frozen_matches=frozen_matches,
             failed_tokens=failed_tokens,
             failed_batches=failed_batches,
             downloaded_trade_points=downloaded_trade_points,
-            new_trade_points=new_trade_points,
             failed_trade_events=failed_trade_events,
+            rejected_neutral_points=rejected_neutral_points,
+            expected_minutes=expected_minutes,
+            missing_minutes=missing_minutes,
         )
-        self.repository.upsert_sync_state(
-            SyncState(
-                scope_key=sync_scope_key(config),
-                updated_at=now,
-                completed=failed_tokens == 0 and failed_trade_events == 0,
-                error=(
-                    None
-                    if failed_tokens == 0 and failed_trade_events == 0
-                    else (
-                        f"{failed_tokens} 个 token、"
-                        f"{failed_trade_events} 场成交历史同步失败"
-                    )
-                ),
-            )
+        return StrategyDataset(
+            scope_key=sync_scope_key(config),
+            matches=tuple(matches),
+            report=report,
+            open_matches=open_matches,
         )
-        return report
