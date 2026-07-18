@@ -13,7 +13,6 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from .backtest import (
-    DEFAULT_SELECTED_SCORES,
     EXACT_SCORE_KEYS,
     BacktestConfig,
     BacktestReport,
@@ -31,6 +30,11 @@ from .strategy_sync import StrategyDataService, SyncReport, sync_scope_key
 
 SCORE_ENABLED_KEY = "strategy_score_enabled::"
 TAKE_PROFIT_KEY = "strategy_take_profit::"
+DEFAULT_STRATEGY_COMPETITION_ID = "10188"
+DEFAULT_STRATEGY_SCORES = ("1-1",)
+DEFAULT_STRATEGY_LOOKBACK_DAYS = 365
+COMPETITION_SELECTION_KEY = "strategy_competitions"
+CUSTOM_DATE_RANGE_KEY = "strategy_custom_date_range"
 CENT = Decimal("0.01")
 DETAIL_PAGE_SIZE = 4
 DETAIL_MATCH_KEY = "strategy_detail_match_id"
@@ -104,7 +108,7 @@ def _score_selection_changed() -> None:
 def _initialize_strategy_state() -> None:
     for score in EXACT_SCORE_KEYS:
         st.session_state.setdefault(
-            f"{SCORE_ENABLED_KEY}{score}", score in DEFAULT_SELECTED_SCORES
+            f"{SCORE_ENABLED_KEY}{score}", score in DEFAULT_STRATEGY_SCORES
         )
         st.session_state.setdefault(f"{TAKE_PROFIT_KEY}{score}", 300.0)
     st.session_state.setdefault("strategy_average_stake", 10.0)
@@ -496,9 +500,16 @@ def render_strategy_page(
         competition_display_name(item.sport_code, item.series_id, item.title): item.series_id
         for item in competitions
     }
+    default_competition_labels = [
+        label
+        for label, competition_id in label_to_id.items()
+        if competition_id == DEFAULT_STRATEGY_COMPETITION_ID
+    ]
     selected_competition_labels = st.multiselect(
         "赛事",
         options=list(label_to_id),
+        default=default_competition_labels,
+        key=COMPETITION_SELECTION_KEY,
         help="可选择一个或多个足球赛事，并支持搜索中文或官方英文名。",
     )
     selected_ids = tuple(label_to_id[label] for label in selected_competition_labels)
@@ -514,7 +525,11 @@ def render_strategy_page(
     if date_choice == "自定义日期":
         chosen = st.date_input(
             "自定义日期区间",
-            value=((now - timedelta(days=30)).date(), now.date()),
+            value=(
+                (now - timedelta(days=DEFAULT_STRATEGY_LOOKBACK_DAYS)).date(),
+                now.date(),
+            ),
+            key=CUSTOM_DATE_RANGE_KEY,
         )
         if isinstance(chosen, tuple) and len(chosen) == 2:
             start_date, end_date = chosen
