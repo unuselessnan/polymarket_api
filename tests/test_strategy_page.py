@@ -143,6 +143,23 @@ def test_strategy_page_uses_requested_defaults_and_preserves_user_changes():
     assert app.date_input[0].value == (date(2026, 1, 1), date(2026, 2, 1))
 
 
+def test_strategy_page_preserves_custom_dates_while_the_control_is_hidden():
+    app = AppTest.from_string(_strategy_defaults_script(), default_timeout=10).run()
+    chosen_range = (date(2026, 1, 1), date(2026, 2, 1))
+    app.date_input[0].set_value(chosen_range)
+    app.run()
+
+    _by_label(app.radio, "日期范围").set_value("整赛季")
+    app.run()
+    assert not app.date_input
+
+    _by_label(app.radio, "日期范围").set_value("自定义日期")
+    app.run()
+
+    assert not app.exception
+    assert app.date_input[0].value == chosen_range
+
+
 def test_match_detail_content_renders_four_overview_charts_and_full_leg_table():
     app = AppTest.from_string(_detail_content_script(), default_timeout=10).run()
 
@@ -352,6 +369,7 @@ def test_strategy_page_exposes_seventeen_scores_linked_budgets_and_long_results(
 
     assert not app.exception
     assert [item.label for item in app.multiselect] == ["赛事"]
+    assert app.multiselect[0].value == []
     assert [item.label for item in app.radio] == ["资金策略", "日期范围"]
     assert len(app.checkbox) == 17
     score_rows = [

@@ -35,6 +35,7 @@ DEFAULT_STRATEGY_SCORES = ("1-1",)
 DEFAULT_STRATEGY_LOOKBACK_DAYS = 365
 COMPETITION_SELECTION_KEY = "strategy_competitions"
 CUSTOM_DATE_RANGE_KEY = "strategy_custom_date_range"
+CUSTOM_DATE_RANGE_STATE_KEY = "strategy_custom_date_range_value"
 CENT = Decimal("0.01")
 DETAIL_PAGE_SIZE = 4
 DETAIL_MATCH_KEY = "strategy_detail_match_id"
@@ -116,6 +117,12 @@ def _sync_average_from_total() -> None:
 
 def _score_selection_changed() -> None:
     _sync_total_from_average()
+
+
+def _custom_date_range_changed() -> None:
+    chosen = st.session_state.get(CUSTOM_DATE_RANGE_KEY)
+    if isinstance(chosen, tuple) and len(chosen) == 2:
+        st.session_state[CUSTOM_DATE_RANGE_STATE_KEY] = chosen
 
 
 def _initialize_strategy_state() -> None:
@@ -560,13 +567,19 @@ def render_strategy_page(
     start_date: date | None = None
     end_date: date | None = None
     if date_choice == "自定义日期":
+        default_date_range = (
+            (now - timedelta(days=DEFAULT_STRATEGY_LOOKBACK_DAYS)).date(),
+            now.date(),
+        )
+        stored_date_range = st.session_state.setdefault(
+            CUSTOM_DATE_RANGE_STATE_KEY,
+            default_date_range,
+        )
         chosen = st.date_input(
             "自定义日期区间",
-            value=(
-                (now - timedelta(days=DEFAULT_STRATEGY_LOOKBACK_DAYS)).date(),
-                now.date(),
-            ),
+            value=stored_date_range,
             key=CUSTOM_DATE_RANGE_KEY,
+            on_change=_custom_date_range_changed,
         )
         if isinstance(chosen, tuple) and len(chosen) == 2:
             start_date, end_date = chosen
