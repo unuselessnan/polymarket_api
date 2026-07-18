@@ -1,3 +1,5 @@
+from datetime import date
+
 from streamlit.testing.v1 import AppTest
 
 from polymarket_dashboard.strategy_page import _needs_auto_retry
@@ -74,11 +76,88 @@ _render_match_detail_content(result, source)
 '''
 
 
+def _strategy_defaults_script() -> str:
+    return r'''
+from datetime import UTC, datetime
+
+from polymarket_dashboard.cache import CacheStats, CachedCompetition
+from polymarket_dashboard.strategy_page import render_strategy_page
+
+now = datetime(2026, 7, 17, 8, tzinfo=UTC)
+
+class FakeRepository:
+    def cache_stats(self):
+        return CacheStats(competitions=2, matches=0, frozen_matches=0, price_points=0)
+
+    def load_backtest_matches(self, competition_ids, *, start_time=None, end_time=None):
+        return []
+
+    def count_open_matches(self, competition_ids, *, start_time=None, end_time=None):
+        return 0
+
+class FakeService:
+    def load_competitions(self, *, now, force=False):
+        return [
+            CachedCompetition(
+                series_id="10188", sport_code="epl", title="Premier League",
+                slug="premier-league", season_start=None, active=True, updated_at=now,
+            ),
+            CachedCompetition(
+                series_id="11433", sport_code="fifwc", title="FIFA World Cup",
+                slug="soccer-fifwc", season_start=None, active=True, updated_at=now,
+            ),
+        ]
+
+render_strategy_page(FakeService(), FakeRepository(), now_provider=lambda: now)
+'''
+
+
 def test_auto_retry_stays_active_for_ended_sync_failures():
     assert _needs_auto_retry(_sync_report(price_failures=1), open_matches=0)
     assert _needs_auto_retry(_sync_report(trade_failures=1), open_matches=0)
     assert _needs_auto_retry(_sync_report(), open_matches=1)
     assert not _needs_auto_retry(_sync_report(), open_matches=0)
+
+
+def test_strategy_page_uses_requested_defaults_and_preserves_user_changes():
+    app = AppTest.from_string(_strategy_defaults_script(), default_timeout=10).run()
+
+    assert not app.exception
+    assert app.multiselect[0].value == ["英格兰超级联赛（Premier League）"]
+    assert {item.label for item in app.checkbox if item.value} == {"1-1"}
+    assert _by_label(app.number_input, "本场总投入（$）").value == 10.0
+    assert app.date_input[0].value == (
+        date(2025, 7, 17),
+        date(2026, 7, 17),
+    )
+
+    app.multiselect[0].set_value(["世界杯（FIFA World Cup）"])
+    _by_label(app.checkbox, "1-1").set_value(False)
+    _by_label(app.checkbox, "0-0").set_value(True)
+    app.date_input[0].set_value((date(2026, 1, 1), date(2026, 2, 1)))
+    app.run()
+
+    assert not app.exception
+    assert app.multiselect[0].value == ["世界杯（FIFA World Cup）"]
+    assert {item.label for item in app.checkbox if item.value} == {"0-0"}
+    assert app.date_input[0].value == (date(2026, 1, 1), date(2026, 2, 1))
+
+
+def test_strategy_page_preserves_custom_dates_while_the_control_is_hidden():
+    app = AppTest.from_string(_strategy_defaults_script(), default_timeout=10).run()
+    chosen_range = (date(2026, 1, 1), date(2026, 2, 1))
+    app.date_input[0].set_value(chosen_range)
+    app.run()
+
+    _by_label(app.radio, "日期范围").set_value("整赛季")
+    app.run()
+    assert not app.date_input
+
+    _by_label(app.radio, "日期范围").set_value("自定义日期")
+    app.run()
+
+    assert not app.exception
+    assert app.date_input[0].value == chosen_range
 
 
 def test_match_detail_content_renders_four_overview_charts_and_full_leg_table():
@@ -205,8 +284,8 @@ render_strategy_page(FailingService(), FakeRepository(), now_provider=lambda: no
     assert app.session_state["strategy_last_auto_sync"] is not None
 
 
-def test_strategy_page_exposes_seventeen_scores_linked_budgets_and_long_results():
-    script = r'''
+def _strategy_results_script() -> str:
+    return r'''
 from datetime import UTC, datetime, timedelta
 
 import streamlit as st
@@ -222,36 +301,42 @@ kickoff = datetime(2026, 7, 5, 20, tzinfo=UTC)
 if "fake_sync_calls" not in st.session_state:
     st.session_state["fake_sync_calls"] = 0
 
+def make_match(match_id, title, match_kickoff):
+    return MatchBacktestData(
+        match_id=match_id,
+        competition_id="11433",
+        competition_title="FIFA World Cup",
+        title=title,
+        kickoff=match_kickoff,
+        finished_time=match_kickoff + timedelta(hours=2),
+        final_score="1-1",
+        ended=True,
+        markets=(
+            MarketBacktestData(
+                market_id=f"{match_id}-market-1-1", score="1-1",
+                token_id=f"{match_id}-token-1-1", settlement_value=1.0,
+                prices=(PricePoint(match_kickoff - timedelta(minutes=60), 0.1),
+                        PricePoint(match_kickoff - timedelta(minutes=30), 0.3)),
+                trades=(TradePoint(match_kickoff - timedelta(minutes=30), 0.3,
+                                   "SELL", 100.0, f"{match_id}-trade"),),
+            ),
+            MarketBacktestData(
+                market_id=f"{match_id}-market-0-0", score="0-0",
+                token_id=f"{match_id}-token-0-0", settlement_value=0.0,
+                prices=(PricePoint(match_kickoff - timedelta(minutes=60), 0.2),),
+            ),
+        ),
+    )
+
 class FakeRepository:
     def cache_stats(self):
-        return CacheStats(competitions=1, matches=1, frozen_matches=0, price_points=4)
+        return CacheStats(competitions=1, matches=2, frozen_matches=0, price_points=8)
 
     def load_backtest_matches(self, competition_ids, *, start_time=None, end_time=None):
-        return [MatchBacktestData(
-            match_id="match-1",
-            competition_id="11433",
-            competition_title="FIFA World Cup",
-            title="Brazil vs. Norway",
-            kickoff=kickoff,
-            finished_time=kickoff + timedelta(hours=2),
-            final_score="1-0",
-            ended=True,
-            markets=(
-                MarketBacktestData(
-                    market_id="market-1-0", score="1-0", token_id="token-1-0",
-                    settlement_value=1.0,
-                    prices=(PricePoint(kickoff - timedelta(minutes=60), 0.1),
-                            PricePoint(kickoff - timedelta(minutes=30), 0.3)),
-                    trades=(TradePoint(kickoff - timedelta(minutes=30), 0.3,
-                                       "SELL", 100.0, "0xtrade"),),
-                ),
-                MarketBacktestData(
-                    market_id="market-0-1", score="0-1", token_id="token-0-1",
-                    settlement_value=0.0,
-                    prices=(PricePoint(kickoff - timedelta(minutes=60), 0.2),),
-                ),
-            ),
-        )]
+        return [
+            make_match("match-1", "Brazil vs. Norway", kickoff),
+            make_match("match-2", "France vs. Spain", kickoff + timedelta(days=1)),
+        ]
 
     def count_open_matches(self, competition_ids, *, start_time=None, end_time=None):
         return 0
@@ -277,10 +362,14 @@ class FakeService:
 
 render_strategy_page(FakeService(), FakeRepository(), now_provider=lambda: now)
 '''
-    app = AppTest.from_string(script, default_timeout=10).run()
+
+
+def test_strategy_page_exposes_seventeen_scores_linked_budgets_and_long_results():
+    app = AppTest.from_string(_strategy_results_script(), default_timeout=10).run()
 
     assert not app.exception
     assert [item.label for item in app.multiselect] == ["赛事"]
+    assert app.multiselect[0].value == []
     assert [item.label for item in app.radio] == ["资金策略", "日期范围"]
     assert len(app.checkbox) == 17
     score_rows = [
@@ -290,30 +379,30 @@ render_strategy_page(FakeService(), FakeRepository(), now_provider=lambda: now)
         == ["checkbox", "number_input"]
     ]
     assert len(score_rows) == 17
-    assert {item.label for item in app.checkbox if item.value} == {"1-0", "0-1"}
+    assert {item.label for item in app.checkbox if item.value} == {"1-1"}
     assert _by_label(app.checkbox, "其他比分")
     assert any(
         "高于 100%" in item.value and "100%" in item.value and "点差" in item.value
         for item in app.caption
     )
     assert _by_label(app.number_input, "平均每比分投入（$）").value == 10.0
-    assert _by_label(app.number_input, "本场总投入（$）").value == 20.0
+    assert _by_label(app.number_input, "本场总投入（$）").value == 10.0
     assert len([item for item in app.number_input if "止盈" in item.label]) == 17
 
     average = _by_label(app.number_input, "平均每比分投入（$）")
     average.set_value(12.0)
     app.run()
-    assert _by_label(app.number_input, "本场总投入（$）").value == 24.0
+    assert _by_label(app.number_input, "本场总投入（$）").value == 12.0
 
     total = _by_label(app.number_input, "本场总投入（$）")
     total.set_value(60.0)
     app.run()
-    assert _by_label(app.number_input, "平均每比分投入（$）").value == 30.0
+    assert _by_label(app.number_input, "平均每比分投入（$）").value == 60.0
 
     _by_label(app.checkbox, "0-0").set_value(True)
     app.run()
-    assert _by_label(app.number_input, "平均每比分投入（$）").value == 30.0
-    assert _by_label(app.number_input, "本场总投入（$）").value == 90.0
+    assert _by_label(app.number_input, "平均每比分投入（$）").value == 60.0
+    assert _by_label(app.number_input, "本场总投入（$）").value == 120.0
 
     app.multiselect[0].set_value(["世界杯（FIFA World Cup）"])
     _by_label(app.radio, "资金策略").set_value("等预期投入")
@@ -321,19 +410,21 @@ render_strategy_page(FakeService(), FakeRepository(), now_provider=lambda: now)
     assert not app.exception
     assert any("世界杯（FIFA World Cup）" in str(item.options) for item in app.multiselect)
     assert len(app.metric) == 8
-    assert len(app.dataframe) >= 3
-    match_columns = tuple(app.dataframe[2].value.columns)
-    assert "已买入比分" in match_columns
-    assert "购买单价" not in match_columns
-    assert "整场盈亏" in match_columns
-    assert _by_label(app.button, "查看明细").disabled
+    assert len(app.dataframe) == 2
+    detail_buttons = [button for button in app.button if button.label == "查看明细"]
+    assert len(detail_buttons) == 2
+    assert all(not button.disabled for button in detail_buttons)
+    assert {button.key for button in detail_buttons} == {
+        "strategy_match_detail::match-1",
+        "strategy_match_detail::match-2",
+    }
 
     _by_label(app.button, "同步并回测").click()
     app.run()
     assert app.session_state["fake_sync_calls"] == 1
     assert app.session_state["last_strategy_mode"] == "equal_payout"
-    assert app.session_state["last_selected_scores"] == ("0-0", "0-1", "1-0")
-    assert app.session_state["last_total_stake"] == 90.0
+    assert app.session_state["last_selected_scores"] == ("0-0", "1-1")
+    assert app.session_state["last_total_stake"] == 120.0
     assert "strategy_auto_scope" not in app.session_state
 
     _by_label(app.number_input, "1-0 止盈（%）").set_value(400.0)
@@ -347,3 +438,21 @@ render_strategy_page(FakeService(), FakeRepository(), now_provider=lambda: now)
     _by_label(app.number_input, "本场总投入（$）").set_value(0.0)
     app.run()
     assert not app.exception
+
+
+def test_strategy_page_opens_the_match_owned_by_the_inline_detail_button():
+    app = AppTest.from_string(_strategy_results_script(), default_timeout=10).run()
+    app.multiselect[0].set_value(["世界杯（FIFA World Cup）"])
+    app.run()
+
+    second_detail = next(
+        button
+        for button in app.button
+        if button.key == "strategy_match_detail::match-2"
+    )
+    second_detail.click()
+    app.run()
+
+    assert not app.exception
+    assert app.session_state["strategy_detail_match_id"] == "match-2"
+    assert any("France vs. Spain" in item.value for item in app.markdown)
