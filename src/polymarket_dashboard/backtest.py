@@ -77,6 +77,7 @@ class MarketBacktestData:
     token_id: str
     settlement_value: float | None
     prices: tuple[PricePoint, ...]
+    closed_time: datetime | None = None
     history_complete: bool = True
     trades: tuple[TradePoint, ...] = ()
     trades_complete: bool = True

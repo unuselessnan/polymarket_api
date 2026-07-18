@@ -54,6 +54,7 @@ class CachedMarket:
     token_id: str
     settlement_value: float | None
     closed: bool
+    closed_time: datetime | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,8 +97,11 @@ class CacheRepository:
         with self._connection() as connection:
             connection.execute("PRAGMA journal_mode = WAL")
             version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version > 4:
+            if version > 5:
                 raise RuntimeError(f"不支持的缓存数据库版本：{version}")
+            if version == 0:
+                self._create_v2_schema(connection)
+                version = 2
             if version == 1:
                 self._migrate_v1_to_v2(connection)
                 version = 2
@@ -106,12 +110,9 @@ class CacheRepository:
                 version = 3
             if version == 3:
                 self._migrate_v3_to_v4(connection)
-                return
+                version = 4
             if version == 4:
-                return
-            self._create_v2_schema(connection)
-            self._migrate_v2_to_v3(connection)
-            self._migrate_v3_to_v4(connection)
+                self._migrate_v4_to_v5(connection)
 
     @staticmethod
     def _create_market_tables(connection: sqlite3.Connection) -> None:
@@ -249,6 +250,16 @@ class CacheRepository:
         )
         connection.execute("PRAGMA user_version = 4")
 
+    @staticmethod
+    def _migrate_v4_to_v5(connection: sqlite3.Connection) -> None:
+        connection.execute("ALTER TABLE markets ADD COLUMN closed_time TEXT")
+        connection.execute(
+            "ALTER TABLE markets ADD COLUMN history_scanned_through INTEGER"
+        )
+        connection.execute("UPDATE markets SET history_complete = 0")
+        connection.execute("UPDATE matches SET frozen = 0")
+        connection.execute("PRAGMA user_version = 5")
+
     def upsert_competitions(self, competitions: list[CachedCompetition]) -> None:
         with self._connection() as connection:
             connection.executemany(
@@ -334,14 +345,16 @@ class CacheRepository:
             connection.executemany(
                 """
                 INSERT INTO markets (
-                    market_id, match_id, score, token_id, settlement_value, closed
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                    market_id, match_id, score, token_id, settlement_value, closed,
+                    closed_time
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(market_id) DO UPDATE SET
                     match_id=excluded.match_id,
                     score=excluded.score,
                     token_id=excluded.token_id,
                     settlement_value=excluded.settlement_value,
-                    closed=excluded.closed
+                    closed=excluded.closed,
+                    closed_time=excluded.closed_time
                 """,
                 [
                     (
@@ -351,6 +364,7 @@ class CacheRepository:
                         item.token_id,
                         item.settlement_value,
                         int(item.closed),
+                        _iso(item.closed_time),
                     )
                     for item in markets
                 ],
@@ -462,6 +476,41 @@ class CacheRepository:
                 (token_id,),
             )
 
+    def mark_history_scanned(
+        self,
+        token_id: str,
+        through: datetime,
+        *,
+        complete: bool = False,
+    ) -> None:
+        timestamp = int(through.timestamp())
+        with self._connection() as connection:
+            connection.execute(
+                """
+                UPDATE markets SET
+                    history_scanned_through = CASE
+                        WHEN history_scanned_through IS NULL
+                             OR history_scanned_through < ? THEN ?
+                        ELSE history_scanned_through
+                    END,
+                    history_complete = CASE
+                        WHEN ? THEN 1 ELSE history_complete
+                    END
+                WHERE token_id = ?
+                """,
+                (timestamp, timestamp, int(complete), token_id),
+            )
+
+    def history_scanned_through(self, token_id: str) -> datetime | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT history_scanned_through FROM markets WHERE token_id = ?",
+                (token_id,),
+            ).fetchone()
+        if row is None or row["history_scanned_through"] is None:
+            return None
+        return datetime.fromtimestamp(row["history_scanned_through"], tz=UTC)
+
     def is_history_complete(self, token_id: str) -> bool:
         with self._connection() as connection:
             row = connection.execute(
@@ -495,6 +544,10 @@ class CacheRepository:
                     SUM(
                         mk.closed = 1
                         AND mk.history_complete = 1
+                        AND mk.closed_time IS NOT NULL
+                        AND mk.history_scanned_through >= CAST(
+                            strftime('%s', mk.closed_time) AS INTEGER
+                        )
                         AND mk.trades_complete = 1
                         AND mk.settlement_value IN (0.0, 1.0)
                     ) AS complete_count
@@ -674,6 +727,7 @@ class CacheRepository:
                                 )
                                 for price_row in price_rows
                             ),
+                            closed_time=_datetime(market_row["closed_time"]),
                             history_complete=bool(market_row["history_complete"]),
                             trades=tuple(
                                 TradePoint(

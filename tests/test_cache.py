@@ -13,6 +13,7 @@ from polymarket_dashboard.cache import (
 from polymarket_dashboard.models import PricePoint, TradePoint
 
 KICKOFF = datetime(2026, 7, 5, 20, tzinfo=UTC)
+CLOSED_TIME = KICKOFF + timedelta(hours=3)
 
 
 def competition() -> CachedCompetition:
@@ -50,6 +51,7 @@ def cached_market(score: str, settlement: float) -> CachedMarket:
         token_id=f"token-{score}",
         settlement_value=settlement,
         closed=True,
+        closed_time=CLOSED_TIME,
     )
 
 
@@ -82,7 +84,7 @@ def test_cache_persists_normalized_backtest_data_and_deduplicates_prices(tmp_pat
     ]
     assert repository.upsert_trade_points("token-1-0", trades) == 1
     assert repository.upsert_trade_points("token-1-0", trades) == 0
-    repository.mark_history_complete("token-1-0")
+    repository.mark_history_scanned("token-1-0", CLOSED_TIME, complete=True)
     repository.mark_trades_scanned("token-1-0", KICKOFF, complete=True)
 
     reopened = CacheRepository(path)
@@ -95,6 +97,7 @@ def test_cache_persists_normalized_backtest_data_and_deduplicates_prices(tmp_pat
     zero_one = next(item for item in loaded[0].markets if item.score == "0-1")
     assert one_zero.prices == tuple(prices)
     assert one_zero.trades == tuple(trades)
+    assert one_zero.closed_time == CLOSED_TIME
     assert one_zero.history_complete
     assert one_zero.trades_complete
     assert not zero_one.history_complete
@@ -102,9 +105,10 @@ def test_cache_persists_normalized_backtest_data_and_deduplicates_prices(tmp_pat
     assert reopened.last_price_timestamp("token-1-0") == prices[-1].timestamp_utc
     assert reopened.last_trade_timestamp("token-1-0") == trades[-1].timestamp_utc
     assert reopened.trade_scanned_through("token-1-0") == KICKOFF
+    assert reopened.history_scanned_through("token-1-0") == CLOSED_TIME
 
     with sqlite3.connect(path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 5
         assert connection.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
 
 
@@ -120,13 +124,19 @@ def test_cache_freezes_only_after_all_seventeen_markets_are_complete(tmp_path):
     )
 
     for score in EXACT_SCORE_KEYS[:-1]:
-        repository.mark_history_complete(f"token-{score}")
+        repository.mark_history_scanned(
+            f"token-{score}", CLOSED_TIME, complete=True
+        )
         repository.mark_trades_complete(f"token-{score}")
     assert not repository.freeze_match_if_complete("636329")
     assert not repository.is_match_frozen("636329")
 
     repository.mark_history_complete("token-other")
     repository.mark_trades_complete("token-other")
+    assert not repository.freeze_match_if_complete("636329")
+    assert not repository.is_match_frozen("636329")
+
+    repository.mark_history_scanned("token-other", CLOSED_TIME, complete=True)
     assert repository.freeze_match_if_complete("636329")
     assert repository.is_match_frozen("636329")
 
@@ -139,10 +149,16 @@ def test_cache_exposes_per_token_history_completion(tmp_path):
 
     assert not repository.is_history_complete("token-other")
     assert not repository.is_trades_complete("token-other")
-    repository.mark_history_complete("token-other")
+    repository.mark_history_scanned("token-other", CLOSED_TIME, complete=True)
     repository.mark_trades_complete("token-other")
     assert repository.is_history_complete("token-other")
     assert repository.is_trades_complete("token-other")
+    assert repository.history_scanned_through("token-other") == CLOSED_TIME
+
+    repository.mark_history_scanned(
+        "token-other", CLOSED_TIME - timedelta(minutes=1)
+    )
+    assert repository.history_scanned_through("token-other") == CLOSED_TIME
 
 
 def test_cache_migrates_v1_markets_and_prices_without_data_loss(tmp_path):
@@ -201,13 +217,64 @@ def test_cache_migrates_v1_markets_and_prices_without_data_loss(tmp_path):
     repository.upsert_markets([cached_market("other", 0.0)])
 
     with sqlite3.connect(path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 5
         assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         assert connection.execute("SELECT COUNT(*) FROM markets").fetchone()[0] == 2
         assert connection.execute("SELECT COUNT(*) FROM price_points").fetchone()[0] == 1
-    assert repository.is_history_complete("token-1-0")
+    assert not repository.is_history_complete("token-1-0")
+    assert repository.history_scanned_through("token-1-0") is None
     assert not repository.is_trades_complete("token-1-0")
     assert not repository.is_match_frozen("636329")
+
+
+def test_cache_migrates_v4_by_reopening_incomplete_history_without_losing_prices(
+    tmp_path,
+):
+    path = tmp_path / "cache.sqlite3"
+    with sqlite3.connect(path) as connection:
+        connection.executescript(
+            """
+            CREATE TABLE matches (
+                match_id TEXT PRIMARY KEY,
+                frozen INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE markets (
+                market_id TEXT PRIMARY KEY,
+                match_id TEXT NOT NULL REFERENCES matches(match_id) ON DELETE CASCADE,
+                score TEXT NOT NULL,
+                token_id TEXT NOT NULL UNIQUE,
+                settlement_value REAL,
+                closed INTEGER NOT NULL,
+                history_complete INTEGER NOT NULL DEFAULT 0,
+                trades_complete INTEGER NOT NULL DEFAULT 0,
+                trades_scanned_through INTEGER,
+                UNIQUE (match_id, score)
+            );
+            CREATE TABLE price_points (
+                token_id TEXT NOT NULL REFERENCES markets(token_id) ON DELETE CASCADE,
+                timestamp INTEGER NOT NULL,
+                price REAL NOT NULL,
+                PRIMARY KEY (token_id, timestamp)
+            );
+            INSERT INTO matches VALUES ('636329', 1);
+            INSERT INTO markets VALUES (
+                'market-1-0', '636329', '1-0', 'token-1-0', 1.0, 1, 1, 1,
+                1783288800
+            );
+            INSERT INTO price_points VALUES ('token-1-0', 1783280400, 0.1);
+            PRAGMA user_version = 4;
+            """
+        )
+
+    CacheRepository(path)
+
+    with sqlite3.connect(path) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert connection.execute(
+            "SELECT history_complete, history_scanned_through, closed_time FROM markets"
+        ).fetchone() == (0, None, None)
+        assert connection.execute("SELECT frozen FROM matches").fetchone()[0] == 0
+        assert connection.execute("SELECT COUNT(*) FROM price_points").fetchone()[0] == 1
 
 
 def test_cache_reports_counts_and_persists_sync_state(tmp_path):
