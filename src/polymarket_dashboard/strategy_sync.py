@@ -141,6 +141,19 @@ def _effective_finished_time(
     return min(inferred, now)
 
 
+def _history_target(
+    market: MarketInfo,
+    *,
+    ended: bool,
+    now: datetime,
+) -> tuple[datetime, bool] | None:
+    if ended and market.closed:
+        if market.closed_time is None:
+            return None
+        return market.closed_time, True
+    return now, False
+
+
 class StrategyDataService:
     """Keep the competition catalog and selected match histories in SQLite."""
 
@@ -341,6 +354,7 @@ class StrategyDataService:
                     token_id=market.token_ids[0],
                     settlement_value=_settlement_value(market),
                     closed=market.closed,
+                    closed_time=market.closed_time,
                 )
                 for score, market in typed_markets.items()
             ]
@@ -362,15 +376,25 @@ class StrategyDataService:
                     outcome_label="Yes",
                     token_id=market.token_ids[0],
                     condition_id=market.condition_id,
+                    closed_time=market.closed_time,
                 )
                 for score, market in typed_markets.items()
             ]
-            needed_history_series = [
-                item
-                for item in series
-                if not ended
-                or not self.repository.is_history_complete(item.token_id)
-            ]
+            markets_by_token = {
+                market.token_ids[0]: market for market in typed_markets.values()
+            }
+            needed_history_series: list[MarketSeries] = []
+            for item in series:
+                market = markets_by_token[item.token_id]
+                scanned = self.repository.history_scanned_through(item.token_id)
+                if (
+                    not ended
+                    or not self.repository.is_history_complete(item.token_id)
+                    or market.closed_time is None
+                    or scanned is None
+                    or scanned < market.closed_time
+                ):
+                    needed_history_series.append(item)
             needed_trade_series = [
                 item
                 for item in series
@@ -384,51 +408,87 @@ class StrategyDataService:
                 continue
 
             window_start = root.start_time - timedelta(minutes=60)
-            history_end = finished_time if ended else now
-            if history_end is None or history_end <= window_start:
-                continue
+            trade_end = finished_time if ended else now
             updated_matches += 1
 
             if needed_history_series:
-                history_starts = []
+                requested_history_series: list[MarketSeries] = []
+                history_starts: list[datetime] = []
+                history_targets: dict[str, tuple[datetime, bool]] = {}
                 for item in needed_history_series:
-                    last_timestamp = self.repository.last_price_timestamp(item.token_id)
+                    target_result = _history_target(
+                        markets_by_token[item.token_id],
+                        ended=ended,
+                        now=now,
+                    )
+                    if target_result is None:
+                        failed_tokens += 1
+                        continue
+                    target, complete = target_result
+                    if target <= window_start:
+                        failed_tokens += 1
+                        continue
+                    scanned = self.repository.history_scanned_through(item.token_id)
+                    if scanned is not None and scanned >= target:
+                        self.repository.mark_history_scanned(
+                            item.token_id,
+                            scanned,
+                            complete=complete,
+                        )
+                        continue
+                    last_point = self.repository.last_price_timestamp(item.token_id)
+                    anchor = scanned or last_point
                     history_starts.append(
-                        max(window_start, last_timestamp - timedelta(minutes=1))
-                        if last_timestamp
+                        max(window_start, anchor - timedelta(minutes=1))
+                        if anchor
                         else window_start
                     )
-                try:
-                    result = self.history_loader(
-                        needed_history_series,
-                        int(min(history_starts).timestamp()),
-                        int(history_end.timestamp()),
-                        ended,
+                    requested_history_series.append(item)
+                    history_targets[item.token_id] = target_result
+                if requested_history_series:
+                    history_end = max(
+                        target for target, _complete in history_targets.values()
                     )
-                except Exception as error:  # noqa: BLE001 - isolate one match and retry it
-                    message = str(error) or error.__class__.__name__
-                    result = HistoryFetchResult(
-                        histories={},
-                        failures={
-                            item.token_id: message for item in needed_history_series
-                        },
-                        failed_batches=1,
+                    try:
+                        result = self.history_loader(
+                            requested_history_series,
+                            int(min(history_starts).timestamp()),
+                            int(history_end.timestamp()),
+                            ended,
+                        )
+                    except Exception as error:  # noqa: BLE001 - isolate match retries
+                        message = str(error) or error.__class__.__name__
+                        result = HistoryFetchResult(
+                            histories={},
+                            failures={
+                                item.token_id: message
+                                for item in requested_history_series
+                            },
+                            failed_batches=1,
+                        )
+                    downloaded_price_points += sum(
+                        len(points) for points in result.histories.values()
                     )
-                downloaded_price_points += sum(
-                    len(points) for points in result.histories.values()
-                )
-                failed_tokens += len(result.failures)
-                failed_batches += result.failed_batches
-                for item in needed_history_series:
-                    if item.token_id in result.failures:
-                        continue
-                    new_price_points += self.repository.upsert_price_points(
-                        item.token_id, result.histories.get(item.token_id, ())
-                    )
-                    if ended:
-                        self.repository.mark_history_complete(item.token_id)
+                    failed_tokens += len(result.failures)
+                    failed_batches += result.failed_batches
+                    for item in requested_history_series:
+                        if item.token_id in result.failures:
+                            continue
+                        new_price_points += self.repository.upsert_price_points(
+                            item.token_id, result.histories.get(item.token_id, ())
+                        )
+                        target, complete = history_targets[item.token_id]
+                        self.repository.mark_history_scanned(
+                            item.token_id,
+                            target,
+                            complete=complete,
+                        )
 
-            if needed_trade_series:
+            if (
+                needed_trade_series
+                and trade_end is not None
+                and trade_end > window_start
+            ):
                 trade_starts = []
                 for item in needed_trade_series:
                     last_timestamp = self.repository.trade_scanned_through(item.token_id)
@@ -440,7 +500,7 @@ class StrategyDataService:
                 trade_result = self.trade_loader(
                     tuple(needed_trade_series),
                     int(min(trade_starts).timestamp()),
-                    int(history_end.timestamp()),
+                    int(trade_end.timestamp()),
                     ended,
                 )
                 failed_trade_events += int(bool(trade_result.failures))
@@ -456,7 +516,7 @@ class StrategyDataService:
                     )
                     self.repository.mark_trades_scanned(
                         item.token_id,
-                        history_end,
+                        trade_end,
                         complete=ended,
                     )
             if ended and self.repository.freeze_match_if_complete(root.id):

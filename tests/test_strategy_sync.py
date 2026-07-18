@@ -114,7 +114,7 @@ def event_payloads(*, ended=True, closed=True):
         ],
     }
     exact_markets = []
-    for score in EXACT_SCORE_KEYS:
+    for index, score in enumerate(EXACT_SCORE_KEYS):
         settlement = 1 if score == "1-0" else 0
         label = "Exact Score: Any Other Score" if score == "other" else score
         exact_markets.append(
@@ -128,6 +128,11 @@ def event_payloads(*, ended=True, closed=True):
                 "clobTokenIds": f'["token-{score}", "no-{score}"]',
                 "outcomePrices": f'["{settlement}", "{1 - settlement}"]',
                 "closed": closed,
+                "closedTime": (
+                    (KICKOFF + timedelta(hours=3, minutes=index)).isoformat()
+                    if closed
+                    else None
+                ),
                 "enableOrderBook": True,
             }
         )
@@ -250,6 +255,52 @@ def test_sync_reuses_completed_selected_tokens_without_global_freeze(tmp_path):
     _, start_time, end_time = gamma.event_calls[0]
     assert start_time == datetime(2026, 6, 30, 16, tzinfo=UTC)
     assert end_time == datetime(2026, 7, 31, 15, 59, 59, tzinfo=UTC)
+
+
+def test_ended_price_history_runs_to_each_market_close(tmp_path):
+    repository, _gamma, history, trades, service = make_service(tmp_path)
+    selected = BacktestConfig(competition_ids=("10188",), date_mode="season")
+
+    service.sync(selected, now=NOW)
+
+    one_zero_close = KICKOFF + timedelta(
+        hours=3, minutes=EXACT_SCORE_KEYS.index("1-0")
+    )
+    zero_one_close = KICKOFF + timedelta(
+        hours=3, minutes=EXACT_SCORE_KEYS.index("0-1")
+    )
+    latest_selected_close = max(one_zero_close, zero_one_close)
+    assert history.calls[0][2] == int(latest_selected_close.timestamp())
+    assert trades.calls[0][2] == int((KICKOFF + timedelta(hours=2)).timestamp())
+    assert repository.history_scanned_through("token-1-0") == one_zero_close
+    assert repository.history_scanned_through("token-0-1") == zero_one_close
+    loaded = repository.load_backtest_matches(("10188",))[0]
+    assert {market.score: market.closed_time for market in loaded.markets} == {
+        "1-0": one_zero_close,
+        "0-1": zero_one_close,
+    }
+
+
+def test_closed_market_without_close_time_fails_only_its_price_history(tmp_path):
+    events = event_payloads()
+    missing_close = next(
+        market
+        for market in events[1]["markets"]
+        if market["groupItemTitle"] == "0-1"
+    )
+    missing_close["closedTime"] = None
+    repository, _gamma, history, _trades, service = make_service(
+        tmp_path, events=events
+    )
+    selected = BacktestConfig(competition_ids=("10188",), date_mode="season")
+
+    report = service.sync(selected, now=NOW)
+
+    assert report.failed_tokens == 1
+    assert [item.token_id for item in history.calls[0][0]] == ["token-1-0"]
+    assert repository.is_history_complete("token-1-0")
+    assert not repository.is_history_complete("token-0-1")
+    assert repository.history_scanned_through("token-0-1") is None
 
 
 def test_expanding_score_selection_downloads_only_new_tokens_and_parses_other(tmp_path):
@@ -404,11 +455,41 @@ def test_sync_updates_open_matches_from_one_minute_before_last_cached_point(tmp_
     assert len(history.calls) == 2
     assert len(trades.calls) == 2
     assert history.calls[0][3] is False
-    assert history.calls[1][1] == int(
-        (KICKOFF - timedelta(minutes=31)).timestamp()
-    )
+    assert history.calls[1][1] == int((NOW - timedelta(minutes=1)).timestamp())
     assert trades.calls[1][1] == int((NOW - timedelta(minutes=1)).timestamp())
     assert repository.load_backtest_matches(("10188",)) == []
+
+
+class EmptyRecordingHistoryLoader:
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, series, start_ts, end_ts, closed):
+        token_ids = tuple(item.token_id for item in series)
+        self.calls.append((token_ids, start_ts, end_ts, closed))
+        return HistoryFetchResult(
+            histories={token_id: () for token_id in token_ids}, failures={}
+        )
+
+
+def test_open_empty_price_history_advances_persistent_scan_watermark(tmp_path):
+    history = EmptyRecordingHistoryLoader()
+    repository, _gamma, _loader, _trades, service = make_service(
+        tmp_path,
+        events=event_payloads(ended=False, closed=False),
+        history=history,
+    )
+    selected = BacktestConfig(competition_ids=("10188",), date_mode="season")
+
+    service.sync(selected, now=NOW)
+    service.sync(selected, now=NOW + timedelta(minutes=1))
+
+    assert history.calls[0][1] == int((KICKOFF - timedelta(minutes=60)).timestamp())
+    assert history.calls[1][1] == int((NOW - timedelta(minutes=1)).timestamp())
+    assert repository.history_scanned_through("token-1-0") == NOW + timedelta(
+        minutes=1
+    )
+    assert not repository.is_history_complete("token-1-0")
 
 
 class EmptyRecordingTradeLoader:
@@ -525,6 +606,10 @@ def test_unexpected_history_loader_error_does_not_block_later_matches(tmp_path):
         market["id"] = f"second-market-{score}"
         market["conditionId"] = f"second-condition-{score}"
         market["clobTokenIds"] = f'["second-token-{score}", "second-no-{score}"]'
+        market["closedTime"] = (
+            second_kickoff
+            + timedelta(hours=3, minutes=EXACT_SCORE_KEYS.index(score))
+        ).isoformat()
 
     history = RaiseOnceHistoryLoader()
     repository, _gamma, _loader, _trades, service = make_service(
@@ -564,7 +649,7 @@ def test_ended_match_without_finished_timestamp_uses_bounded_close_fallback(tmp_
 
     expected_finished = KICKOFF + timedelta(hours=3)
     assert report.updated_matches == 1
-    assert history.calls[0][2] == int(expected_finished.timestamp())
+    assert history.calls[0][2] == int((KICKOFF + timedelta(hours=6)).timestamp())
     assert repository.load_backtest_matches(("10188",))[0].finished_time == expected_finished
 
 
