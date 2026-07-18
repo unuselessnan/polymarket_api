@@ -288,7 +288,6 @@ class CacheRepository:
                     for item in competitions
                 ],
             )
-
     def list_competitions(self) -> list[CachedCompetition]:
         with self._connection() as connection:
             rows = connection.execute(
@@ -354,7 +353,7 @@ class CacheRepository:
                     token_id=excluded.token_id,
                     settlement_value=excluded.settlement_value,
                     closed=excluded.closed,
-                    closed_time=excluded.closed_time
+                    closed_time=COALESCE(excluded.closed_time, markets.closed_time)
                 """,
                 [
                     (
@@ -369,6 +368,37 @@ class CacheRepository:
                     for item in markets
                 ],
             )
+            for match_id in {item.match_id for item in markets}:
+                connection.execute(
+                    """
+                    UPDATE matches SET frozen = 0
+                    WHERE match_id = ?
+                      AND frozen = 1
+                      AND (
+                        (
+                            SELECT COUNT(*) FROM markets
+                            WHERE match_id = ?
+                        ) <> ?
+                        OR EXISTS (
+                            SELECT 1 FROM markets AS market
+                            WHERE market.match_id = ?
+                              AND (
+                                market.closed <> 1
+                                OR market.history_complete <> 1
+                                OR market.closed_time IS NULL
+                                OR market.history_scanned_through IS NULL
+                                OR market.history_scanned_through < CAST(
+                                    strftime('%s', market.closed_time) AS INTEGER
+                                )
+                                OR market.trades_complete <> 1
+                                OR market.settlement_value IS NULL
+                                OR market.settlement_value NOT IN (0.0, 1.0)
+                              )
+                        )
+                      )
+                    """,
+                    (match_id, match_id, len(EXACT_SCORE_KEYS), match_id),
+                )
 
     def upsert_price_points(
         self, token_id: str, points: list[PricePoint] | tuple[PricePoint, ...]

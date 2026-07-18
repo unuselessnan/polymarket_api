@@ -161,6 +161,19 @@ def test_cache_exposes_per_token_history_completion(tmp_path):
     assert repository.history_scanned_through("token-other") == CLOSED_TIME
 
 
+def test_cache_does_not_erase_a_known_close_time_when_metadata_omits_it(tmp_path):
+    repository = CacheRepository(tmp_path / "cache.sqlite3")
+    repository.upsert_competitions([competition()])
+    repository.upsert_match(cached_match())
+    market = cached_market("1-0", 1.0)
+    repository.upsert_markets([market])
+
+    repository.upsert_markets([replace(market, closed_time=None)])
+
+    loaded = repository.load_backtest_matches(("11433",))[0]
+    assert loaded.markets[0].closed_time == CLOSED_TIME
+
+
 def test_cache_migrates_v1_markets_and_prices_without_data_loss(tmp_path):
     path = tmp_path / "cache.sqlite3"
     with sqlite3.connect(path) as connection:

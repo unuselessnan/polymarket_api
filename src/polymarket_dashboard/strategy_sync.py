@@ -429,7 +429,15 @@ class StrategyDataService:
                         failed_tokens += 1
                         continue
                     scanned = self.repository.history_scanned_through(item.token_id)
-                    if scanned is not None and scanned >= target:
+                    force_closed_refresh = (
+                        complete
+                        and not self.repository.is_history_complete(item.token_id)
+                    )
+                    if (
+                        scanned is not None
+                        and scanned >= target
+                        and not force_closed_refresh
+                    ):
                         self.repository.mark_history_scanned(
                             item.token_id,
                             scanned,
@@ -437,7 +445,18 @@ class StrategyDataService:
                         )
                         continue
                     last_point = self.repository.last_price_timestamp(item.token_id)
-                    anchor = scanned or last_point
+                    if (
+                        force_closed_refresh
+                        and scanned is not None
+                        and scanned >= target
+                    ):
+                        anchor = (
+                            last_point
+                            if last_point is not None and last_point <= target
+                            else None
+                        )
+                    else:
+                        anchor = scanned or last_point
                     history_starts.append(
                         max(window_start, anchor - timedelta(minutes=1))
                         if anchor
