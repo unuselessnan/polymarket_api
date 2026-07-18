@@ -1,4 +1,5 @@
 import pickle
+import tomllib
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -10,6 +11,16 @@ from polymarket_dashboard.history import HistoryFetchResult
 from polymarket_dashboard.models import EventGroup, PricePoint
 
 APP_PATH = Path(__file__).parents[1] / "src" / "polymarket_dashboard" / "app.py"
+PROJECT_PATH = Path(__file__).parents[1] / "pyproject.toml"
+
+
+def test_streamlit_minimum_supports_configurable_dialog_dismissal():
+    project = tomllib.loads(PROJECT_PATH.read_text(encoding="utf-8"))
+    streamlit_requirement = next(
+        item for item in project["project"]["dependencies"] if item.startswith("streamlit")
+    )
+
+    assert streamlit_requirement == "streamlit>=1.48,<2.0"
 
 
 def test_format_time_explicitly_uses_asia_shanghai():

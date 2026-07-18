@@ -18,17 +18,25 @@ from .backtest import (
     BacktestConfig,
     BacktestReport,
     ExcludedMatch,
+    LegResult,
     MatchBacktestData,
+    MatchResult,
     run_backtest,
 )
 from .cache import CachedCompetition, CacheStats
 from .chart import SHANGHAI
 from .competition_names import competition_display_name
+from .strategy_detail_chart import build_score_chart
 from .strategy_sync import StrategyDataService, SyncReport, sync_scope_key
 
 SCORE_ENABLED_KEY = "strategy_score_enabled::"
 TAKE_PROFIT_KEY = "strategy_take_profit::"
 CENT = Decimal("0.01")
+DETAIL_PAGE_SIZE = 4
+DETAIL_MATCH_KEY = "strategy_detail_match_id"
+DETAIL_PAGE_KEY = "strategy_detail_page"
+DETAIL_SCORE_KEY = "strategy_detail_score"
+DETAIL_STATE_KEYS = (DETAIL_MATCH_KEY, DETAIL_PAGE_KEY, DETAIL_SCORE_KEY)
 
 
 class StrategyRepository(Protocol):
@@ -229,6 +237,184 @@ def _match_detail_frame(report: BacktestReport) -> pd.DataFrame:
             for leg in result.legs
         ]
     )
+
+
+def _match_summary_frame(report: BacktestReport) -> pd.DataFrame:
+    return pd.DataFrame(
+        [
+            {
+                "开赛时间": _format_time(result.kickoff),
+                "赛事": result.competition_title,
+                "比赛": result.title,
+                "最终比分": result.final_score or "—",
+                "资金策略": (
+                    "等量投入"
+                    if result.strategy_mode == "equal_stake"
+                    else "等预期投入"
+                ),
+                "已买入比分": "、".join(_score_label(leg.score) for leg in result.legs),
+                "整场投入": _money_for_display(result.invested),
+                "整场盈亏": _money_for_display(result.pnl),
+                "整场 ROI": result.roi * 100,
+            }
+            for result in report.matches
+        ]
+    )
+
+
+def _match_leg_frame(result: MatchResult) -> pd.DataFrame:
+    return pd.DataFrame(
+        [
+            {
+                "比分": _score_label(leg.score),
+                "实际投入": _money_for_display(leg.stake),
+                "购买时间": _format_time(leg.entry_time),
+                "购买单价": _price_for_display(leg.entry_price),
+                "预期卖出单价": _price_for_display(leg.target_price),
+                "退出方式": "止盈" if leg.exit_type == "take_profit" else "结算",
+                "退出时间": _format_time(leg.exit_time),
+                "实际退出单价": _price_for_display(leg.exit_price),
+                "分腿盈亏": _money_for_display(leg.pnl),
+                "等预期结算金额": _money_for_display(result.equal_payout_amount),
+            }
+            for leg in result.legs
+        ]
+    )
+
+
+def _paginated_legs(
+    legs: tuple[LegResult, ...], page: int
+) -> tuple[tuple[LegResult, ...], int, int]:
+    page_count = max(1, (len(legs) + DETAIL_PAGE_SIZE - 1) // DETAIL_PAGE_SIZE)
+    current_page = min(max(page, 0), page_count - 1)
+    start = current_page * DETAIL_PAGE_SIZE
+    return legs[start : start + DETAIL_PAGE_SIZE], current_page, page_count
+
+
+def _render_match_detail_content(
+    result: MatchResult,
+    source: MatchBacktestData,
+) -> None:
+    st.markdown(f"### {result.title}")
+    st.caption(
+        f"{result.competition_title} · {_format_time(result.kickoff)} · "
+        f"最终比分 {result.final_score or '—'}"
+    )
+
+    if source.finished_time is None:
+        st.warning("缺少可靠的完场时间，无法绘制完整的买入至完场走势。")
+    else:
+        markets_by_score = {market.score: market for market in source.markets}
+        selected_score = st.session_state.get(DETAIL_SCORE_KEY)
+        selected_leg = next(
+            (leg for leg in result.legs if leg.score == selected_score), None
+        )
+        selected_market = (
+            markets_by_score.get(selected_leg.score) if selected_leg is not None else None
+        )
+        if selected_leg is not None and selected_market is not None:
+            st.button(
+                "返回总览",
+                key=f"strategy_detail_back::{result.match_id}",
+                on_click=st.session_state.pop,
+                args=(DETAIL_SCORE_KEY,),
+            )
+            view = build_score_chart(
+                selected_market,
+                selected_leg,
+                kickoff=source.kickoff,
+                finished=source.finished_time,
+                compact=False,
+            )
+            st.plotly_chart(
+                view.figure,
+                width="stretch",
+                config={"displaylogo": False, "scrollZoom": True},
+                key=f"strategy_detail_large::{result.match_id}::{selected_leg.score}",
+            )
+            if view.status_code in {"sell_hit", "immediate"}:
+                st.success(view.status_label)
+            elif view.status_code in {"curve_only", "unreachable"}:
+                st.warning(view.status_label)
+            else:
+                st.info(view.status_label)
+        else:
+            if selected_score is not None:
+                st.session_state.pop(DETAIL_SCORE_KEY, None)
+            requested_page = int(st.session_state.get(DETAIL_PAGE_KEY, 0))
+            visible_legs, current_page, page_count = _paginated_legs(
+                result.legs, requested_page
+            )
+            st.session_state[DETAIL_PAGE_KEY] = current_page
+            for row_start in range(0, len(visible_legs), 2):
+                columns = st.columns(2)
+                for column, leg in zip(
+                    columns, visible_legs[row_start : row_start + 2], strict=False
+                ):
+                    with column:
+                        st.markdown(f"##### {_score_label(leg.score)}")
+                        market = markets_by_score.get(leg.score)
+                        if market is None:
+                            st.warning("缓存中缺少该比分盘口，无法绘图。")
+                        else:
+                            view = build_score_chart(
+                                market,
+                                leg,
+                                kickoff=source.kickoff,
+                                finished=source.finished_time,
+                                compact=True,
+                            )
+                            st.plotly_chart(
+                                view.figure,
+                                width="stretch",
+                                config={"displayModeBar": False},
+                                key=(
+                                    f"strategy_detail_chart::{result.match_id}::"
+                                    f"{leg.score}"
+                                ),
+                            )
+                            st.caption(view.status_label)
+                        st.button(
+                            f"放大 {_score_label(leg.score)}",
+                            key=f"strategy_detail_zoom::{result.match_id}::{leg.score}",
+                            disabled=market is None,
+                            on_click=st.session_state.__setitem__,
+                            args=(DETAIL_SCORE_KEY, leg.score),
+                        )
+
+            previous_column, page_column, next_column = st.columns([1, 2, 1])
+            previous_column.button(
+                "上一页",
+                key=f"strategy_detail_previous::{result.match_id}",
+                disabled=current_page == 0,
+                width="stretch",
+                on_click=st.session_state.__setitem__,
+                args=(DETAIL_PAGE_KEY, current_page - 1),
+            )
+            page_column.markdown(
+                f"<div style='text-align:center'>第 {current_page + 1} / "
+                f"{page_count} 页</div>",
+                unsafe_allow_html=True,
+            )
+            next_column.button(
+                "下一页",
+                key=f"strategy_detail_next::{result.match_id}",
+                disabled=current_page >= page_count - 1,
+                width="stretch",
+                on_click=st.session_state.__setitem__,
+                args=(DETAIL_PAGE_KEY, current_page + 1),
+            )
+
+    st.markdown("#### 分腿回测明细")
+    st.dataframe(_match_leg_frame(result), hide_index=True, width="stretch")
+
+
+@st.dialog("比赛回测明细", width="large", on_dismiss="rerun")
+def _render_match_detail_dialog(
+    result: MatchResult,
+    source: MatchBacktestData,
+) -> None:
+    _render_match_detail_content(result, source)
 
 
 def _partition_exclusions(
@@ -503,7 +689,34 @@ def render_strategy_page(
     st.dataframe(_score_frame(report), hide_index=True, width="stretch")
     st.plotly_chart(_cumulative_figure(report), width="stretch")
     st.markdown("#### 逐场明细")
-    st.dataframe(_match_detail_frame(report), hide_index=True, width="stretch")
+    for state_key in DETAIL_STATE_KEYS:
+        st.session_state.pop(state_key, None)
+    match_selection = st.dataframe(
+        _match_summary_frame(report),
+        hide_index=True,
+        width="stretch",
+        key="strategy_match_summary",
+        on_select="rerun",
+        selection_mode="single-row",
+    )
+    selected_rows = match_selection.selection.rows
+    selected_index = selected_rows[0] if selected_rows else None
+    selected_result = (
+        report.matches[selected_index]
+        if selected_index is not None and 0 <= selected_index < len(report.matches)
+        else None
+    )
+    if st.button("查看明细", disabled=selected_result is None):
+        assert selected_result is not None
+        source_by_id = {match.match_id: match for match in localized_matches}
+        selected_source = source_by_id.get(selected_result.match_id)
+        if selected_source is None:
+            st.warning("当前回测结果对应的缓存比赛已变化，请重新运行回测。")
+        else:
+            st.session_state[DETAIL_MATCH_KEY] = selected_result.match_id
+            st.session_state[DETAIL_PAGE_KEY] = 0
+            st.session_state.pop(DETAIL_SCORE_KEY, None)
+            _render_match_detail_dialog(selected_result, selected_source)
     unavailable, data_failures = _partition_exclusions(report.exclusions)
     if data_failures:
         st.markdown("#### 数据同步异常与其他排除场次")

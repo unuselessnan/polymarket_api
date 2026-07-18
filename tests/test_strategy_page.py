@@ -22,11 +22,143 @@ def _sync_report(*, price_failures=0, trade_failures=0):
     )
 
 
+def _detail_content_script() -> str:
+    return r'''
+from datetime import UTC, datetime, timedelta
+
+from polymarket_dashboard.backtest import (
+    LegResult, MarketBacktestData, MatchBacktestData, MatchResult,
+)
+from polymarket_dashboard.models import PricePoint, TradePoint
+from polymarket_dashboard.strategy_page import _render_match_detail_content
+
+kickoff = datetime(2026, 7, 5, 20, tzinfo=UTC)
+entry = kickoff - timedelta(hours=1)
+finished = kickoff + timedelta(hours=2)
+scores = ("0-0", "0-1", "1-0", "1-1", "2-0")
+markets = tuple(
+    MarketBacktestData(
+        market_id=f"market-{score}", score=score, token_id=f"token-{score}",
+        settlement_value=float(index == 2),
+        prices=(PricePoint(entry, 0.1 + index * 0.01),
+                PricePoint(kickoff + timedelta(minutes=20), 0.2 + index * 0.01)),
+        trades=(TradePoint(kickoff + timedelta(minutes=30), 0.31,
+                           "SELL", 10.0, f"trade-{score}"),),
+    )
+    for index, score in enumerate(scores)
+)
+legs = tuple(
+    LegResult(
+        score=score, stake=10.0, entry_time=entry,
+        entry_price=0.1 + index * 0.01, shares=100.0,
+        target_price=0.3 + index * 0.01, exit_type="settlement",
+        exit_time=finished, exit_price=float(index == 2),
+        proceeds=100.0 if index == 2 else 0.0,
+        pnl=90.0 if index == 2 else -10.0,
+    )
+    for index, score in enumerate(scores)
+)
+source = MatchBacktestData(
+    match_id="match-1", competition_id="11433", competition_title="FIFA World Cup",
+    title="Brazil vs. Norway", kickoff=kickoff, finished_time=finished,
+    final_score="1-0", ended=True, markets=markets,
+)
+result = MatchResult(
+    match_id="match-1", competition_id="11433", competition_title="世界杯（FIFA World Cup）",
+    title="Brazil vs. Norway", kickoff=kickoff, final_score="1-0",
+    strategy_mode="equal_stake", equal_payout_amount=None, legs=legs,
+    invested=50.0, pnl=50.0, roi=1.0,
+)
+
+_render_match_detail_content(result, source)
+'''
+
+
 def test_auto_retry_stays_active_for_ended_sync_failures():
     assert _needs_auto_retry(_sync_report(price_failures=1), open_matches=0)
     assert _needs_auto_retry(_sync_report(trade_failures=1), open_matches=0)
     assert _needs_auto_retry(_sync_report(), open_matches=1)
     assert not _needs_auto_retry(_sync_report(), open_matches=0)
+
+
+def test_match_detail_content_renders_four_overview_charts_and_full_leg_table():
+    app = AppTest.from_string(_detail_content_script(), default_timeout=10).run()
+
+    assert not app.exception
+    assert len(app.get("plotly_chart")) == 4
+    assert len([button for button in app.button if button.label.startswith("放大 ")]) == 4
+    assert _by_label(app.button, "上一页").disabled
+    assert not _by_label(app.button, "下一页").disabled
+    assert len(app.dataframe) == 1
+    assert len(app.dataframe[0].value) == 5
+    assert "预期卖出单价" in app.dataframe[0].value.columns
+
+
+def test_match_detail_content_pages_to_remaining_score_and_updates_controls():
+    app = AppTest.from_string(_detail_content_script(), default_timeout=10).run()
+
+    _by_label(app.button, "下一页").click()
+    app.run()
+
+    assert not app.exception
+    assert len(app.get("plotly_chart")) == 1
+    assert not _by_label(app.button, "上一页").disabled
+    assert _by_label(app.button, "下一页").disabled
+    assert any("第 2 / 2 页" in item.value for item in app.markdown)
+
+
+def test_match_detail_content_opens_one_enlarged_score_and_returns_to_overview():
+    app = AppTest.from_string(_detail_content_script(), default_timeout=10).run()
+
+    _by_label(app.button, "放大 0-0").click()
+    app.run()
+
+    assert not app.exception
+    assert len(app.get("plotly_chart")) == 1
+    assert _by_label(app.button, "返回总览")
+    assert not any(button.label == "下一页" for button in app.button)
+    assert len(app.dataframe[0].value) == 5
+
+    _by_label(app.button, "返回总览").click()
+    app.run()
+    assert len(app.get("plotly_chart")) == 4
+    assert _by_label(app.button, "下一页")
+
+
+def test_match_detail_content_returns_to_the_same_page_after_zooming_page_two():
+    app = AppTest.from_string(_detail_content_script(), default_timeout=10).run()
+
+    _by_label(app.button, "下一页").click()
+    app.run()
+    _by_label(app.button, "放大 2-0").click()
+    app.run()
+
+    assert not app.exception
+    assert len(app.get("plotly_chart")) == 1
+    assert _by_label(app.button, "返回总览")
+
+    _by_label(app.button, "返回总览").click()
+    app.run()
+
+    assert not app.exception
+    assert len(app.get("plotly_chart")) == 1
+    assert any("第 2 / 2 页" in item.value for item in app.markdown)
+    assert not _by_label(app.button, "上一页").disabled
+    assert _by_label(app.button, "下一页").disabled
+
+
+def test_match_detail_content_keeps_leg_table_when_finished_time_is_missing():
+    script = _detail_content_script().replace(
+        "title=\"Brazil vs. Norway\", kickoff=kickoff, finished_time=finished,",
+        "title=\"Brazil vs. Norway\", kickoff=kickoff, finished_time=None,",
+    )
+
+    app = AppTest.from_string(script, default_timeout=10).run()
+
+    assert not app.exception
+    assert not app.get("plotly_chart")
+    assert any("缺少可靠的完场时间" in warning.value for warning in app.warning)
+    assert len(app.dataframe[0].value) == 5
 
 
 def test_strategy_page_arms_auto_retry_when_sync_raises():
@@ -190,10 +322,11 @@ render_strategy_page(FakeService(), FakeRepository(), now_provider=lambda: now)
     assert any("世界杯（FIFA World Cup）" in str(item.options) for item in app.multiselect)
     assert len(app.metric) == 8
     assert len(app.dataframe) >= 3
-    detail_columns = tuple(app.dataframe[2].value.columns)
-    assert "购买单价" in detail_columns
-    assert "预期卖出单价" in detail_columns
-    assert "整场盈亏" in detail_columns
+    match_columns = tuple(app.dataframe[2].value.columns)
+    assert "已买入比分" in match_columns
+    assert "购买单价" not in match_columns
+    assert "整场盈亏" in match_columns
+    assert _by_label(app.button, "查看明细").disabled
 
     _by_label(app.button, "同步并回测").click()
     app.run()

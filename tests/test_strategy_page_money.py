@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import UTC, datetime
 
 from polymarket_dashboard import strategy_page
@@ -111,6 +112,87 @@ def test_user_facing_frames_and_curve_hide_floating_point_tail():
     assert detail.iloc[0]["购买单价"] == 0.1
     assert detail.iloc[0]["预期卖出单价"] == 0.3
     assert tuple(figure.data[0].y) == (0.0,)
+
+
+def test_match_summary_frame_keeps_one_row_per_match_with_all_bought_scores():
+    report = tiny_pnl_report()
+    first_leg = report.matches[0].legs[0]
+    second_leg = replace(first_leg, score="0-0", stake=5.0, pnl=-1.0)
+    result = replace(
+        report.matches[0],
+        legs=(first_leg, second_leg),
+        invested=15.004,
+        pnl=-1.0,
+        roi=-1.0 / 15.004,
+    )
+    report = replace(report, matches=(result,))
+
+    frame = strategy_page._match_summary_frame(report)
+
+    assert len(frame) == 1
+    assert frame.iloc[0]["比赛"] == "Côte d'Ivoire vs. Norway"
+    assert frame.iloc[0]["已买入比分"] == "1-1、0-0"
+    assert frame.iloc[0]["整场投入"] == 15.0
+    assert frame.iloc[0]["整场盈亏"] == -1.0
+    assert tuple(frame.columns) == (
+        "开赛时间",
+        "赛事",
+        "比赛",
+        "最终比分",
+        "资金策略",
+        "已买入比分",
+        "整场投入",
+        "整场盈亏",
+        "整场 ROI",
+    )
+
+
+def test_match_leg_frame_preserves_per_score_purchase_exit_and_pnl_fields():
+    result = tiny_pnl_report().matches[0]
+
+    frame = strategy_page._match_leg_frame(result)
+
+    assert len(frame) == 1
+    assert frame.iloc[0]["比分"] == "1-1"
+    assert frame.iloc[0]["实际投入"] == 10.0
+    assert frame.iloc[0]["购买单价"] == 0.1
+    assert frame.iloc[0]["预期卖出单价"] == 0.3
+    assert frame.iloc[0]["实际退出单价"] == 0.1
+    assert frame.iloc[0]["分腿盈亏"] == 0.0
+    assert tuple(frame.columns) == (
+        "比分",
+        "实际投入",
+        "购买时间",
+        "购买单价",
+        "预期卖出单价",
+        "退出方式",
+        "退出时间",
+        "实际退出单价",
+        "分腿盈亏",
+        "等预期结算金额",
+    )
+
+
+def test_paginated_legs_returns_four_score_charts_per_overview_page():
+    template = tiny_pnl_report().matches[0].legs[0]
+    legs = tuple(replace(template, score=f"{index}-0") for index in range(5))
+
+    visible, current_page, page_count = strategy_page._paginated_legs(legs, 0)
+
+    assert [leg.score for leg in visible] == ["0-0", "1-0", "2-0", "3-0"]
+    assert current_page == 0
+    assert page_count == 2
+
+
+def test_paginated_legs_clamps_stale_page_to_last_available_page():
+    template = tiny_pnl_report().matches[0].legs[0]
+    legs = tuple(replace(template, score=f"{index}-0") for index in range(5))
+
+    visible, current_page, page_count = strategy_page._paginated_legs(legs, 99)
+
+    assert [leg.score for leg in visible] == ["4-0"]
+    assert current_page == 1
+    assert page_count == 2
 
 
 def test_exclusions_separate_official_market_limits_from_data_failures():
