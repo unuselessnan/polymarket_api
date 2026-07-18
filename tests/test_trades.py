@@ -1,7 +1,10 @@
 from datetime import UTC, datetime
 
-from polymarket_dashboard.models import MarketSeries
-from polymarket_dashboard.trades import fetch_trade_histories
+from polymarket_dashboard.models import MarketSeries, TradePoint
+from polymarket_dashboard.trades import (
+    aggregate_executed_minutes,
+    fetch_trade_histories,
+)
 
 
 class FakeTradeClient:
@@ -77,7 +80,7 @@ def score_series(score):
     )
 
 
-def test_fetch_trade_histories_filters_selected_tokens_and_normalizes_executions():
+def test_fetch_trade_histories_preserves_selected_buy_and_sell_executions_in_api_order():
     result = fetch_trade_histories(
         (score_series("1-0"), score_series("0-1")),
         start_ts=1783278000,
@@ -86,13 +89,50 @@ def test_fetch_trade_histories_filters_selected_tokens_and_normalizes_executions
     )
 
     assert result.failures == {}
+    assert result.rejected_neutral_points == 3
     assert set(result.trades) == {"token-1-0", "token-0-1"}
-    assert [point.side for point in result.trades["token-1-0"]] == ["SELL"]
-    assert [point.price for point in result.trades["token-1-0"]] == [0.31]
+    assert [point.side for point in result.trades["token-1-0"]] == ["SELL", "BUY"]
+    assert [point.price for point in result.trades["token-1-0"]] == [0.31, 0.10]
     assert result.trades["token-1-0"][0].timestamp_utc == datetime(
         2026, 7, 5, 19, 55, tzinfo=UTC
     )
     assert result.trades["token-0-1"] == ()
+
+
+def test_fetch_trade_histories_marks_a_selected_token_invalid_when_its_row_is_malformed():
+    class MalformedSelectedTokenClient:
+        def get_market_trades(self, condition_id, *, start_ts, end_ts):
+            return [
+                {
+                    "asset": "token-1-0",
+                    "timestamp": "not-a-timestamp",
+                    "price": 0.31,
+                    "side": "BUY",
+                    "size": 100,
+                    "transactionHash": "0xmalformed",
+                }
+            ]
+
+    result = fetch_trade_histories(
+        (score_series("1-0"),),
+        start_ts=1783278000,
+        end_ts=1783285200,
+        client=MalformedSelectedTokenClient(),
+    )
+
+    assert result.trades == {}
+    assert "token-1-0" in result.failures
+
+
+def test_aggregate_executed_minutes_uses_last_api_row_when_execution_timestamps_tie():
+    timestamp = datetime(2026, 7, 5, 19, 55, 10, tzinfo=UTC)
+    points = (
+        TradePoint(timestamp, 0.20, "BUY", 10.0, "first"),
+        TradePoint(timestamp, 0.30, "SELL", 20.0, "last"),
+        TradePoint(timestamp.replace(second=50), 0.40, "BUY", 30.0, "latest"),
+    )
+
+    assert aggregate_executed_minutes(points) == (points[-1],)
 
 
 def test_fetch_trade_histories_preserves_market_failure_for_retry():

@@ -45,7 +45,7 @@ def market(
     *,
     settlement: float | None = 0.0,
     history_complete: bool = True,
-    trades: tuple[TradePoint, ...] = (),
+    trades: tuple[TradePoint, ...] | None = None,
     trades_complete: bool = True,
 ) -> MarketBacktestData:
     return MarketBacktestData(
@@ -55,7 +55,17 @@ def market(
         settlement_value=settlement,
         prices=prices,
         history_complete=history_complete,
-        trades=trades,
+        trades=(
+            tuple(
+                trade(
+                    int((item.timestamp_utc - KICKOFF).total_seconds() // 60),
+                    item.probability,
+                    side="BUY",
+                )
+                for item in prices
+            )
+            + (() if trades is None else trades)
+        ),
         trades_complete=trades_complete,
     )
 
@@ -118,7 +128,7 @@ def test_incomplete_selected_history_excludes_match_even_when_prices_exist():
     assert "1-0" in report.exclusions[0].reason
 
 
-def test_late_market_is_skipped_when_another_selected_score_is_buyable():
+def test_missing_entry_execution_for_one_selected_score_excludes_the_match():
     selected = match(
         market(
             "1-0",
@@ -130,10 +140,9 @@ def test_late_market_is_skipped_when_another_selected_score_is_buyable():
 
     report = run_backtest([selected], config())
 
-    assert report.summary.valid_matches == 1
-    assert report.summary.excluded_matches == 0
-    assert [leg.score for leg in report.matches[0].legs] == ["0-1"]
-    assert report.matches[0].invested == pytest.approx(10)
+    assert report.summary.valid_matches == 0
+    assert report.summary.excluded_matches == 1
+    assert "1-0" in report.exclusions[0].reason
 
 
 def test_match_is_excluded_when_no_selected_score_has_a_pregame_price():
@@ -145,9 +154,7 @@ def test_match_is_excluded_when_no_selected_score_has_a_pregame_price():
     report = run_backtest([selected], config())
 
     assert report.summary.valid_matches == 0
-    assert report.exclusions[0].reason == (
-        "1-0, 0-1 官方盘口开盘晚于开赛，无法按赛前策略买入"
-    )
+    assert "missing valid entry execution" in report.exclusions[0].reason
 
 
 @pytest.mark.parametrize("neutral_price", [0.4995, 0.5, 0.5005])
@@ -167,7 +174,7 @@ def test_neutral_or_missing_entry_minute_is_not_backfilled(neutral_price):
 
     assert report.summary.valid_matches == 0
     assert report.summary.excluded_matches == 1
-    assert report.exclusions[0].reason == "1-0 进场分钟缺少有效价格"
+    assert "missing valid entry execution" in report.exclusions[0].reason
 
 
 def test_entry_uses_utc_minute_bucket_when_kickoff_has_seconds():
@@ -193,6 +200,58 @@ def test_entry_uses_utc_minute_bucket_when_kickoff_has_seconds():
 
     assert report.summary.valid_matches == 1
     assert report.matches[0].legs[0].entry_price == pytest.approx(0.1)
+
+
+def test_entry_uses_last_execution_in_the_configured_minute_not_clob_price():
+    selected = match(
+        market(
+            "1-0",
+            (point(-60, 0.99),),
+            settlement=1.0,
+            trades=(trade(-60, 0.11, side="BUY"), trade(-60, 0.12, side="SELL")),
+        )
+    )
+
+    report = run_backtest(
+        [selected],
+        config(selected_scores=("1-0",), total_match_stake=10),
+    )
+
+    assert report.matches[0].legs[0].entry_price == pytest.approx(0.12)
+    assert report.matches[0].legs[0].entry_time == KICKOFF - timedelta(minutes=60)
+
+
+def test_missing_selected_market_excludes_the_entire_match():
+    selected = match(market("1-0", (point(-60, 0.10),), settlement=1.0))
+
+    report = run_backtest([selected], config())
+
+    assert report.summary.valid_matches == 0
+    assert report.summary.excluded_matches == 1
+    assert "0-1" in report.exclusions[0].reason
+
+
+def test_incomplete_selected_trade_history_excludes_even_an_immediate_target():
+    selected = match(
+        market(
+            "1-0",
+            (point(-60, 0.10),),
+            settlement=0.0,
+            trades_complete=False,
+        )
+    )
+
+    report = run_backtest(
+        [selected],
+        config(
+            selected_scores=("1-0",),
+            total_match_stake=10,
+            take_profit_percentages=targets(**{"1-0": 100}),
+        ),
+    )
+
+    assert report.summary.valid_matches == 0
+    assert report.summary.excluded_matches == 1
 
 
 def test_equal_stake_sells_each_leg_on_its_own_verified_sell_trade():
@@ -309,22 +368,21 @@ def test_unselected_markets_are_ignored_but_missing_selected_market_excludes_mat
 
     assert included.summary.valid_matches == 1
     assert [leg.score for leg in included.matches[0].legs] == ["1-0"]
-    assert excluded.summary.valid_matches == 1
-    assert excluded.summary.excluded_matches == 0
-    assert [leg.score for leg in excluded.matches[0].legs] == ["1-0"]
+    assert excluded.summary.valid_matches == 0
+    assert excluded.summary.excluded_matches == 1
+    assert "0-1" in excluded.exclusions[0].reason
 
 
-def test_missing_selected_market_buys_the_other_available_score_only():
+def test_missing_selected_market_never_creates_a_partial_portfolio():
     selected = match(
         market("1-0", (point(-60, 0.10),), settlement=1.0),
     )
 
     report = run_backtest([selected], config())
 
-    assert report.summary.valid_matches == 1
-    assert report.summary.excluded_matches == 0
-    assert [leg.score for leg in report.matches[0].legs] == ["1-0"]
-    assert report.matches[0].invested == pytest.approx(10)
+    assert report.summary.valid_matches == 0
+    assert report.summary.excluded_matches == 1
+    assert "0-1" in report.exclusions[0].reason
 
 
 def test_match_is_excluded_when_none_of_the_selected_markets_exist():
@@ -335,12 +393,10 @@ def test_match_is_excluded_when_none_of_the_selected_markets_exist():
     report = run_backtest([selected], config())
 
     assert report.summary.valid_matches == 0
-    assert report.exclusions[0].reason == (
-        "官方未提供独立比分盘口：1-0, 0-1（不能用“其他比分”替代）"
-    )
+    assert "missing selected score markets" in report.exclusions[0].reason
 
 
-def test_equal_payout_keeps_full_match_budget_when_only_one_score_is_available():
+def test_equal_payout_rejects_a_match_with_a_missing_selected_score():
     selected = match(
         market("1-0", (point(-60, 0.10),), settlement=1.0),
     )
@@ -349,11 +405,8 @@ def test_equal_payout_keeps_full_match_budget_when_only_one_score_is_available()
         [selected], config(strategy_mode="equal_payout", total_match_stake=20)
     )
 
-    result = report.matches[0]
-    assert [leg.score for leg in result.legs] == ["1-0"]
-    assert result.invested == pytest.approx(20)
-    assert result.legs[0].stake == pytest.approx(20)
-    assert result.equal_payout_amount == pytest.approx(200)
+    assert report.summary.valid_matches == 0
+    assert report.summary.excluded_matches == 1
 
 
 def test_other_score_is_a_regular_selectable_settlement_leg():
@@ -434,19 +487,19 @@ def test_target_above_one_is_held_to_official_settlement():
     ]
 
 
-def test_one_hundred_percent_target_exits_every_leg_immediately():
+def test_one_hundred_percent_target_exits_every_leg_immediately_when_trade_history_is_complete():
     selected = match(
         market(
             "1-0",
             (point(-60, 0.10),),
             settlement=0.0,
-            trades_complete=False,
+            trades_complete=True,
         ),
         market(
             "0-1",
             (point(-60, 0.20),),
             settlement=0.0,
-            trades_complete=False,
+            trades_complete=True,
         ),
     )
 

@@ -10,6 +10,8 @@ import plotly.graph_objects as go
 
 from .backtest import LegResult, MarketBacktestData
 from .chart import SHANGHAI, is_neutral_price, minute_trace_values
+from .models import TradePoint
+from .trades import aggregate_executed_minutes
 
 ChartStatusCode = Literal[
     "immediate",
@@ -27,6 +29,32 @@ class ScoreChartView:
     status_label: str
 
 
+def _execution_trace_values(
+    points: tuple[TradePoint, ...],
+    *,
+    token_id: str,
+) -> tuple[list[datetime | None], list[float | None], list[list[object] | None]]:
+    """Build aligned minute gaps and execution hover rows."""
+    x_values, y_values = minute_trace_values(points, scale=1)
+    customdata: list[list[object] | None] = []
+    previous_minute: int | None = None
+    for point in points:
+        minute = int(point.timestamp_utc.timestamp()) // 60
+        if previous_minute is not None and minute > previous_minute + 1:
+            customdata.append(None)
+        customdata.append(
+            [
+                point.price * 100,
+                point.side,
+                point.size,
+                point.transaction_hash,
+                token_id,
+            ]
+        )
+        previous_minute = minute
+    return x_values, y_values, customdata
+
+
 def _status(
     market: MarketBacktestData,
     leg: LegResult,
@@ -41,9 +69,8 @@ def _status(
         return "sell_hit", "真实 SELL 已触发"
     crossed = any(
         leg.entry_time <= point.timestamp_utc <= finished
-        and not is_neutral_price(point.probability)
-        and point.probability + 1e-12 >= leg.target_price
-        for point in market.prices
+        and point.price + 1e-12 >= leg.target_price
+        for point in aggregate_executed_minutes(market.trades)
     )
     if crossed:
         return "curve_only", "价格曲线曾越线，但无真实 SELL 触发"
@@ -59,16 +86,11 @@ def build_score_chart(
     compact: bool,
 ) -> ScoreChartView:
     """Build one score's official price, target, and verified SELL chart."""
-    chart_end = (
-        max(finished, market.closed_time)
-        if market.closed_time is not None
-        else finished
-    )
+    chart_end = finished
     prices = tuple(
         point
-        for point in market.prices
+        for point in aggregate_executed_minutes(market.trades)
         if leg.entry_time <= point.timestamp_utc <= chart_end
-        and not is_neutral_price(point.probability)
     )
     sells = tuple(
         trade
@@ -89,20 +111,24 @@ def build_score_chart(
 
     figure = go.Figure()
     if prices:
-        price_x, price_y = minute_trace_values(prices, scale=1)
+        price_x, price_y, price_customdata = _execution_trace_values(
+            prices, token_id=market.token_id
+        )
         figure.add_trace(
             go.Scattergl(
                 x=price_x,
                 y=price_y,
-                customdata=[value * 100 if value is not None else None for value in price_y],
+                customdata=price_customdata,
                 mode="lines+markers",
                 name=f"{leg.score} 价格",
                 line={"color": "#0f766e", "width": 2},
                 marker={"color": "#0f766e", "size": 4},
                 connectgaps=False,
                 hovertemplate=(
-                    "%{x|%Y-%m-%d %H:%M}<br>单价 $%{y:.4f}<br>概率 %{customdata:.1f}%"
-                    f"<br>token {market.token_id}<br>来源 {market.history_source}"
+                    "%{x|%Y-%m-%d %H:%M}<br>execution $%{y:.4f}"
+                    "<br>side %{customdata[1]}<br>size %{customdata[2]:,.2f}"
+                    "<br>transaction hash %{customdata[3]}"
+                    "<br>token %{customdata[4]}<br>source Polymarket Data API"
                     "<extra></extra>"
                 ),
             )
@@ -112,13 +138,24 @@ def build_score_chart(
             go.Scatter(
                 x=[trade.timestamp_utc.astimezone(SHANGHAI) for trade in sells],
                 y=[trade.price for trade in sells],
-                customdata=[[trade.price * 100, trade.size] for trade in sells],
+                customdata=[
+                    [
+                        trade.price * 100,
+                        trade.side,
+                        trade.size,
+                        trade.transaction_hash,
+                        market.token_id,
+                    ]
+                    for trade in sells
+                ],
                 mode="markers",
                 name="真实 SELL",
                 marker={"color": "#2563eb", "size": 7, "opacity": 0.72},
                 hovertemplate=(
-                    "%{x|%Y-%m-%d %H:%M}<br>成交价 $%{y:.4f}<br>"
-                    "概率 %{customdata[0]:.1f}%<br>成交量 %{customdata[1]:,.2f}"
+                    "%{x|%Y-%m-%d %H:%M}<br>execution $%{y:.4f}<br>"
+                    "side %{customdata[1]}<br>size %{customdata[2]:,.2f}"
+                    "<br>transaction hash %{customdata[3]}"
+                    "<br>token %{customdata[4]}<br>source Polymarket Data API"
                     "<extra></extra>"
                 ),
             )
@@ -189,21 +226,8 @@ def build_score_chart(
             annotation_text="终场",
             annotation_position="top",
         )
-    if (
-        market.closed_time is not None
-        and leg.entry_time <= market.closed_time <= chart_end
-    ):
-        figure.add_vline(
-            x=market.closed_time.astimezone(SHANGHAI).timestamp() * 1000,
-            line_color="#7c3aed",
-            line_dash="dash",
-            line_width=1,
-            annotation_text="盘口关闭",
-            annotation_position="top right",
-        )
-
     values = [leg.entry_price, leg.target_price, leg.exit_price]
-    values.extend(point.probability for point in prices)
+    values.extend(point.price for point in prices)
     values.extend(trade.price for trade in sells)
     y_max = max(max(values, default=0.0) * 1.12, 0.05)
     figure.update_layout(

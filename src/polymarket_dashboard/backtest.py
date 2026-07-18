@@ -9,6 +9,7 @@ from typing import Literal
 
 from .history import NEUTRAL_PRICES
 from .models import PricePoint, TradePoint
+from .trades import aggregate_executed_minutes
 
 EXACT_SCORE_KEYS = tuple(
     [f"{home}-{away}" for home in range(4) for away in range(4)] + ["other"]
@@ -199,31 +200,24 @@ def _valid_entry_prices(
     market: MarketBacktestData,
     match: MatchBacktestData,
     config: BacktestConfig,
-) -> tuple[PricePoint, ...]:
+) -> tuple[TradePoint, ...]:
     entry_at = match.kickoff - timedelta(minutes=config.entry_minutes_before_kickoff)
     entry_minute = int(entry_at.timestamp()) // 60
     points = tuple(
-        sorted(
-            (
-                point
-                for point in market.prices
-                if int(point.timestamp_utc.timestamp()) // 60 == entry_minute
-                and point.probability > 0
-                and Decimal(str(point.probability)) not in NEUTRAL_PRICES
-            ),
-            key=lambda point: point.timestamp_utc,
-        )
+        point
+        for point in aggregate_executed_minutes(market.trades)
+        if int(point.timestamp_utc.timestamp()) // 60 == entry_minute
     )
     return points[-1:]
 
 
 def _portfolio_entries(
-    candidates: dict[str, tuple[PricePoint, ...]],
+    candidates: dict[str, tuple[TradePoint, ...]],
     config: BacktestConfig,
 ) -> dict[str, tuple[datetime, float]]:
     if config.strategy_mode == "equal_stake":
         return {
-            score: (points[0].timestamp_utc, points[0].probability)
+            score: (points[0].timestamp_utc, points[0].price)
             for score, points in candidates.items()
         }
 
@@ -232,7 +226,7 @@ def _portfolio_entries(
         score: (
             decision_time,
             next(
-                point.probability
+                point.price
                 for point in reversed(points)
                 if point.timestamp_utc <= decision_time
             ),
@@ -336,60 +330,42 @@ def _backtest_match(
     match: MatchBacktestData, config: BacktestConfig
 ) -> MatchResult:
     markets = {market.score: market for market in match.markets}
-    available_scores = tuple(
-        score for score in config.selected_scores if score in markets
-    )
-    if not available_scores:
+    missing_markets = [
+        score for score in config.selected_scores if score not in markets
+    ]
+    if missing_markets:
         raise ValueError(
-            "官方未提供独立比分盘口："
-            f"{', '.join(config.selected_scores)}（不能用“其他比分”替代）"
+            "missing selected score markets: " + ", ".join(missing_markets)
         )
     incomplete = [
-        score for score in available_scores if not markets[score].history_complete
+        score for score in config.selected_scores if not markets[score].history_complete
     ]
     if incomplete:
         raise ValueError(f"历史数据尚未完整：{', '.join(incomplete)}")
 
+    incomplete_selected_trades = [
+        score
+        for score in config.selected_scores
+        if not markets[score].trades_complete
+    ]
+    if incomplete_selected_trades:
+        raise ValueError(
+            "incomplete execution history: "
+            + ", ".join(incomplete_selected_trades)
+        )
+
     candidates = {
         score: _valid_entry_prices(markets[score], match, config)
-        for score in available_scores
+        for score in config.selected_scores
     }
-    buyable_scores = tuple(score for score in available_scores if candidates[score])
-    if not buyable_scores:
-        late_scores = [
-            score
-            for score in available_scores
-            if any(
-                point.probability > 0 and point.timestamp_utc >= match.kickoff
-                for point in markets[score].prices
-            )
-        ]
-        if len(late_scores) == len(available_scores):
-            raise ValueError(
-                f"{', '.join(late_scores)} 官方盘口开盘晚于开赛，"
-                "无法按赛前策略买入"
-            )
-        pregame_scores = [
-            score
-            for score in available_scores
-            if any(point.timestamp_utc < match.kickoff for point in markets[score].prices)
-        ]
-        if len(pregame_scores) == len(available_scores):
-            raise ValueError(f"{', '.join(available_scores)} 进场分钟缺少有效价格")
-        raise ValueError(f"{', '.join(available_scores)} 缺少赛前买入价")
-
-    incomplete_trades = [
-        score
-        for score in buyable_scores
-        if _target_percent(config, score) > 100
-        and not markets[score].trades_complete
-    ]
-    if incomplete_trades:
-        raise ValueError(f"成交历史尚未完整：{', '.join(incomplete_trades)}")
-
-    buyable_candidates = {score: candidates[score] for score in buyable_scores}
-    entries = _portfolio_entries(buyable_candidates, config)
-    stakes, equal_payout = _stakes(entries, config, buyable_scores)
+    missing_entries = [score for score, points in candidates.items() if not points]
+    if missing_entries:
+        raise ValueError(
+            "missing valid entry execution in configured UTC minute: "
+            + ", ".join(missing_entries)
+        )
+    entries = _portfolio_entries(candidates, config)
+    stakes, equal_payout = _stakes(entries, config, config.selected_scores)
     take_profit_times = {
         score: _take_profit_hit_time(
             markets[score],
@@ -398,7 +374,7 @@ def _backtest_match(
             entry_time=entries[score][0],
             entry_price=entries[score][1],
         )
-        for score in buyable_scores
+        for score in config.selected_scores
     }
     legs = tuple(
         _backtest_leg(
@@ -410,7 +386,7 @@ def _backtest_match(
             stake=stakes[score],
             take_profit_time=take_profit_times[score],
         )
-        for score in buyable_scores
+        for score in config.selected_scores
     )
     invested = sum(leg.stake for leg in legs)
     pnl = sum(leg.pnl for leg in legs)

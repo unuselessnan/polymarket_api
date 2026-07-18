@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 import plotly.graph_objects as go
 
 from .history import NEUTRAL_PRICES, HistoryFetchResult
-from .models import MarketSeries, PricePoint
+from .models import MarketSeries, PricePoint, TradePoint
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 SCORE_LABEL_PATTERN = re.compile(r"\b(\d+)\s*-\s*(\d+)\b")
@@ -41,20 +41,21 @@ def is_neutral_price(price: float) -> bool:
 
 
 def minute_trace_values(
-    points: tuple[PricePoint, ...], *, scale: float
+    points: tuple[PricePoint | TradePoint, ...], *, scale: float
 ) -> tuple[list[datetime | None], list[float | None]]:
     x_values: list[datetime | None] = []
     y_values: list[float | None] = []
     previous_minute: int | None = None
     for point in points:
-        if is_neutral_price(point.probability):
+        price = point.probability if isinstance(point, PricePoint) else point.price
+        if is_neutral_price(price):
             continue
         minute = int(point.timestamp_utc.timestamp()) // 60
         if previous_minute is not None and minute > previous_minute + 1:
             x_values.append(None)
             y_values.append(None)
         x_values.append(point.timestamp_utc.astimezone(SHANGHAI))
-        y_values.append(point.probability * scale)
+        y_values.append(price * scale)
         previous_minute = minute
     return x_values, y_values
 

@@ -439,6 +439,7 @@ class StrategyDataService:
                 quality.rejected_neutral_points
                 for quality in history_result.quality.values()
             )
+            rejected_neutral_points += trade_result.rejected_neutral_points
             expected_minutes += sum(
                 quality.expected_minutes for quality in history_result.quality.values()
             )
