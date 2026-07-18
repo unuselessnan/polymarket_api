@@ -267,8 +267,8 @@ render_strategy_page(FailingService(), FakeRepository(), now_provider=lambda: no
     assert app.session_state["strategy_last_auto_sync"] is not None
 
 
-def test_strategy_page_exposes_seventeen_scores_linked_budgets_and_long_results():
-    script = r'''
+def _strategy_results_script() -> str:
+    return r'''
 from datetime import UTC, datetime, timedelta
 
 import streamlit as st
@@ -284,36 +284,42 @@ kickoff = datetime(2026, 7, 5, 20, tzinfo=UTC)
 if "fake_sync_calls" not in st.session_state:
     st.session_state["fake_sync_calls"] = 0
 
+def make_match(match_id, title, match_kickoff):
+    return MatchBacktestData(
+        match_id=match_id,
+        competition_id="11433",
+        competition_title="FIFA World Cup",
+        title=title,
+        kickoff=match_kickoff,
+        finished_time=match_kickoff + timedelta(hours=2),
+        final_score="1-1",
+        ended=True,
+        markets=(
+            MarketBacktestData(
+                market_id=f"{match_id}-market-1-1", score="1-1",
+                token_id=f"{match_id}-token-1-1", settlement_value=1.0,
+                prices=(PricePoint(match_kickoff - timedelta(minutes=60), 0.1),
+                        PricePoint(match_kickoff - timedelta(minutes=30), 0.3)),
+                trades=(TradePoint(match_kickoff - timedelta(minutes=30), 0.3,
+                                   "SELL", 100.0, f"{match_id}-trade"),),
+            ),
+            MarketBacktestData(
+                market_id=f"{match_id}-market-0-0", score="0-0",
+                token_id=f"{match_id}-token-0-0", settlement_value=0.0,
+                prices=(PricePoint(match_kickoff - timedelta(minutes=60), 0.2),),
+            ),
+        ),
+    )
+
 class FakeRepository:
     def cache_stats(self):
-        return CacheStats(competitions=1, matches=1, frozen_matches=0, price_points=4)
+        return CacheStats(competitions=1, matches=2, frozen_matches=0, price_points=8)
 
     def load_backtest_matches(self, competition_ids, *, start_time=None, end_time=None):
-        return [MatchBacktestData(
-            match_id="match-1",
-            competition_id="11433",
-            competition_title="FIFA World Cup",
-            title="Brazil vs. Norway",
-            kickoff=kickoff,
-            finished_time=kickoff + timedelta(hours=2),
-            final_score="1-1",
-            ended=True,
-            markets=(
-                MarketBacktestData(
-                    market_id="market-1-1", score="1-1", token_id="token-1-1",
-                    settlement_value=1.0,
-                    prices=(PricePoint(kickoff - timedelta(minutes=60), 0.1),
-                            PricePoint(kickoff - timedelta(minutes=30), 0.3)),
-                    trades=(TradePoint(kickoff - timedelta(minutes=30), 0.3,
-                                       "SELL", 100.0, "0xtrade"),),
-                ),
-                MarketBacktestData(
-                    market_id="market-0-0", score="0-0", token_id="token-0-0",
-                    settlement_value=0.0,
-                    prices=(PricePoint(kickoff - timedelta(minutes=60), 0.2),),
-                ),
-            ),
-        )]
+        return [
+            make_match("match-1", "Brazil vs. Norway", kickoff),
+            make_match("match-2", "France vs. Spain", kickoff + timedelta(days=1)),
+        ]
 
     def count_open_matches(self, competition_ids, *, start_time=None, end_time=None):
         return 0
@@ -339,7 +345,10 @@ class FakeService:
 
 render_strategy_page(FakeService(), FakeRepository(), now_provider=lambda: now)
 '''
-    app = AppTest.from_string(script, default_timeout=10).run()
+
+
+def test_strategy_page_exposes_seventeen_scores_linked_budgets_and_long_results():
+    app = AppTest.from_string(_strategy_results_script(), default_timeout=10).run()
 
     assert not app.exception
     assert [item.label for item in app.multiselect] == ["赛事"]
@@ -383,12 +392,14 @@ render_strategy_page(FakeService(), FakeRepository(), now_provider=lambda: now)
     assert not app.exception
     assert any("世界杯（FIFA World Cup）" in str(item.options) for item in app.multiselect)
     assert len(app.metric) == 8
-    assert len(app.dataframe) >= 3
-    match_columns = tuple(app.dataframe[2].value.columns)
-    assert "已买入比分" in match_columns
-    assert "购买单价" not in match_columns
-    assert "整场盈亏" in match_columns
-    assert _by_label(app.button, "查看明细").disabled
+    assert len(app.dataframe) == 2
+    detail_buttons = [button for button in app.button if button.label == "查看明细"]
+    assert len(detail_buttons) == 2
+    assert all(not button.disabled for button in detail_buttons)
+    assert {button.key for button in detail_buttons} == {
+        "strategy_match_detail::match-1",
+        "strategy_match_detail::match-2",
+    }
 
     _by_label(app.button, "同步并回测").click()
     app.run()
@@ -409,3 +420,21 @@ render_strategy_page(FakeService(), FakeRepository(), now_provider=lambda: now)
     _by_label(app.number_input, "本场总投入（$）").set_value(0.0)
     app.run()
     assert not app.exception
+
+
+def test_strategy_page_opens_the_match_owned_by_the_inline_detail_button():
+    app = AppTest.from_string(_strategy_results_script(), default_timeout=10).run()
+    app.multiselect[0].set_value(["世界杯（FIFA World Cup）"])
+    app.run()
+
+    second_detail = next(
+        button
+        for button in app.button
+        if button.key == "strategy_match_detail::match-2"
+    )
+    second_detail.click()
+    app.run()
+
+    assert not app.exception
+    assert app.session_state["strategy_detail_match_id"] == "match-2"
+    assert any("France vs. Spain" in item.value for item in app.markdown)

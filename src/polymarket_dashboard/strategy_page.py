@@ -41,6 +41,19 @@ DETAIL_MATCH_KEY = "strategy_detail_match_id"
 DETAIL_PAGE_KEY = "strategy_detail_page"
 DETAIL_SCORE_KEY = "strategy_detail_score"
 DETAIL_STATE_KEYS = (DETAIL_MATCH_KEY, DETAIL_PAGE_KEY, DETAIL_SCORE_KEY)
+MATCH_SUMMARY_HEADERS = (
+    "操作",
+    "开赛时间",
+    "赛事",
+    "比赛",
+    "最终比分",
+    "资金策略",
+    "已买入比分",
+    "整场投入",
+    "整场盈亏",
+    "整场 ROI",
+)
+MATCH_SUMMARY_WIDTHS = (1.0, 1.6, 1.7, 2.2, 1.0, 1.2, 1.5, 1.0, 1.0, 1.0)
 
 
 class StrategyRepository(Protocol):
@@ -243,27 +256,51 @@ def _match_detail_frame(report: BacktestReport) -> pd.DataFrame:
     )
 
 
+def _match_summary_record(result: MatchResult) -> dict[str, str | float]:
+    return {
+        "开赛时间": _format_time(result.kickoff),
+        "赛事": result.competition_title,
+        "比赛": result.title,
+        "最终比分": result.final_score or "—",
+        "资金策略": (
+            "等量投入" if result.strategy_mode == "equal_stake" else "等预期投入"
+        ),
+        "已买入比分": "、".join(_score_label(leg.score) for leg in result.legs),
+        "整场投入": _money_for_display(result.invested) or 0.0,
+        "整场盈亏": _money_for_display(result.pnl) or 0.0,
+        "整场 ROI": result.roi * 100,
+    }
+
+
 def _match_summary_frame(report: BacktestReport) -> pd.DataFrame:
-    return pd.DataFrame(
-        [
-            {
-                "开赛时间": _format_time(result.kickoff),
-                "赛事": result.competition_title,
-                "比赛": result.title,
-                "最终比分": result.final_score or "—",
-                "资金策略": (
-                    "等量投入"
-                    if result.strategy_mode == "equal_stake"
-                    else "等预期投入"
-                ),
-                "已买入比分": "、".join(_score_label(leg.score) for leg in result.legs),
-                "整场投入": _money_for_display(result.invested),
-                "整场盈亏": _money_for_display(result.pnl),
-                "整场 ROI": result.roi * 100,
-            }
-            for result in report.matches
-        ]
-    )
+    return pd.DataFrame([_match_summary_record(result) for result in report.matches])
+
+
+def _render_match_summary_rows(report: BacktestReport) -> MatchResult | None:
+    header = st.columns(MATCH_SUMMARY_WIDTHS)
+    for column, label in zip(header, MATCH_SUMMARY_HEADERS, strict=True):
+        column.markdown(f"**{label}**")
+
+    requested: MatchResult | None = None
+    for result in report.matches:
+        values = _match_summary_record(result)
+        row = st.container(border=True).columns(MATCH_SUMMARY_WIDTHS)
+        if row[0].button(
+            "查看明细",
+            key=f"strategy_match_detail::{result.match_id}",
+            use_container_width=True,
+        ):
+            requested = result
+        row[1].write(values["开赛时间"])
+        row[2].write(values["赛事"])
+        row[3].write(values["比赛"])
+        row[4].write(values["最终比分"])
+        row[5].write(values["资金策略"])
+        row[6].write(values["已买入比分"])
+        row[7].write(f"${float(values['整场投入']):,.2f}")
+        row[8].write(f"${float(values['整场盈亏']):,.2f}")
+        row[9].write(f"{float(values['整场 ROI']):.2f}%")
+    return requested
 
 
 def _match_leg_frame(result: MatchResult) -> pd.DataFrame:
@@ -706,23 +743,8 @@ def render_strategy_page(
     st.markdown("#### 逐场明细")
     for state_key in DETAIL_STATE_KEYS:
         st.session_state.pop(state_key, None)
-    match_selection = st.dataframe(
-        _match_summary_frame(report),
-        hide_index=True,
-        width="stretch",
-        key="strategy_match_summary",
-        on_select="rerun",
-        selection_mode="single-row",
-    )
-    selected_rows = match_selection.selection.rows
-    selected_index = selected_rows[0] if selected_rows else None
-    selected_result = (
-        report.matches[selected_index]
-        if selected_index is not None and 0 <= selected_index < len(report.matches)
-        else None
-    )
-    if st.button("查看明细", disabled=selected_result is None):
-        assert selected_result is not None
+    selected_result = _render_match_summary_rows(report)
+    if selected_result is not None:
         source_by_id = {match.match_id: match for match in localized_matches}
         selected_source = source_by_id.get(selected_result.match_id)
         if selected_source is None:
