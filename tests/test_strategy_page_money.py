@@ -5,6 +5,7 @@ from polymarket_dashboard.backtest import (
     BacktestReport,
     BacktestSummary,
     CompetitionSummary,
+    ExcludedMatch,
     LegResult,
     MatchResult,
     ScoreSummary,
@@ -21,7 +22,7 @@ def tiny_pnl_report() -> BacktestReport:
         entry_time=KICKOFF,
         entry_price=0.1,
         shares=100.04,
-        target_price=0.3,
+        target_price=0.30000000000000004,
         exit_type="settlement",
         exit_time=KICKOFF,
         exit_price=0.1,
@@ -96,16 +97,51 @@ def test_user_facing_frames_and_curve_hide_floating_point_tail():
 
     competition = strategy_page._competition_frame(report)
     score = strategy_page._score_frame(report)
-    match = strategy_page._match_frame(report)
-    leg = strategy_page._leg_frame(report)
+    detail = strategy_page._match_detail_frame(report)
     figure = strategy_page._cumulative_figure(report)
 
     assert competition.iloc[0, 5] == 0.0
     assert competition.iloc[0, 6] == 0.0
     assert score.iloc[0, 5] == 0.0
     assert score.iloc[0, 6] == 0.0
-    assert match.iloc[0, 6] == 10.0
-    assert match.iloc[0, 7] == 0.0
-    assert leg.iloc[0, 4] == 10.0
-    assert leg.iloc[0, 11] == 0.0
+    assert detail.iloc[0]["实际投入"] == 10.0
+    assert detail.iloc[0]["分腿盈亏"] == 0.0
+    assert detail.iloc[0]["整场投入"] == 10.0
+    assert detail.iloc[0]["整场盈亏"] == 0.0
+    assert detail.iloc[0]["购买单价"] == 0.1
+    assert detail.iloc[0]["预期卖出单价"] == 0.3
     assert tuple(figure.data[0].y) == (0.0,)
+
+
+def test_exclusions_separate_official_market_limits_from_data_failures():
+    official = ExcludedMatch(
+        match_id="official",
+        competition_id="10188",
+        competition_title="英超",
+        title="Home vs. Away",
+        kickoff=KICKOFF,
+        reason="官方未提供独立比分盘口：0-1（不能用“其他比分”替代）",
+    )
+    late = ExcludedMatch(
+        match_id="late",
+        competition_id="10188",
+        competition_title="英超",
+        title="Late vs. Market",
+        kickoff=KICKOFF,
+        reason="0-1 官方盘口开盘晚于开赛，无法按赛前策略买入",
+    )
+    failure = ExcludedMatch(
+        match_id="failure",
+        competition_id="10188",
+        competition_title="英超",
+        title="Retry vs. Later",
+        kickoff=KICKOFF,
+        reason="成交历史尚未完整：0-1",
+    )
+
+    unavailable, data_failures = strategy_page._partition_exclusions(
+        (official, failure, late)
+    )
+
+    assert unavailable == (official, late)
+    assert data_failures == (failure,)

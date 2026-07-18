@@ -17,6 +17,7 @@ from .backtest import (
     EXACT_SCORE_KEYS,
     BacktestConfig,
     BacktestReport,
+    ExcludedMatch,
     MatchBacktestData,
     run_backtest,
 )
@@ -59,6 +60,10 @@ def _money_for_display(value: float | None) -> float | None:
         return None
     rounded = float(Decimal(str(value)).quantize(CENT, rounding=ROUND_HALF_UP))
     return 0.0 if rounded == 0 else rounded
+
+
+def _price_for_display(value: float) -> float:
+    return round(value, 6)
 
 
 def _selected_scores_from_state() -> tuple[str, ...]:
@@ -193,7 +198,7 @@ def _format_time(value: datetime) -> str:
     return value.astimezone(SHANGHAI).strftime("%Y-%m-%d %H:%M")
 
 
-def _match_frame(report: BacktestReport) -> pd.DataFrame:
+def _match_detail_frame(report: BacktestReport) -> pd.DataFrame:
     return pd.DataFrame(
         [
             {
@@ -206,32 +211,19 @@ def _match_frame(report: BacktestReport) -> pd.DataFrame:
                     if result.strategy_mode == "equal_stake"
                     else "等预期投入"
                 ),
+                "比分": _score_label(leg.score),
+                "实际投入": _money_for_display(leg.stake),
+                "购买时间": _format_time(leg.entry_time),
+                "购买单价": _price_for_display(leg.entry_price),
+                "预期卖出单价": _price_for_display(leg.target_price),
+                "退出方式": "止盈" if leg.exit_type == "take_profit" else "结算",
+                "退出时间": _format_time(leg.exit_time),
+                "实际退出单价": _price_for_display(leg.exit_price),
+                "分腿盈亏": _money_for_display(leg.pnl),
                 "等预期结算金额": _money_for_display(result.equal_payout_amount),
                 "整场投入": _money_for_display(result.invested),
                 "整场盈亏": _money_for_display(result.pnl),
-                "ROI": result.roi * 100,
-            }
-            for result in report.matches
-        ]
-    )
-
-
-def _leg_frame(report: BacktestReport) -> pd.DataFrame:
-    return pd.DataFrame(
-        [
-            {
-                "开赛时间": _format_time(result.kickoff),
-                "赛事": result.competition_title,
-                "比赛": result.title,
-                "比分": _score_label(leg.score),
-                "实际投入": _money_for_display(leg.stake),
-                "买入时间": _format_time(leg.entry_time),
-                "买入价": leg.entry_price,
-                "目标价": leg.target_price,
-                "退出方式": "止盈" if leg.exit_type == "take_profit" else "结算",
-                "退出时间": _format_time(leg.exit_time),
-                "退出价": leg.exit_price,
-                "分腿盈亏": _money_for_display(leg.pnl),
+                "整场 ROI": result.roi * 100,
             }
             for result in report.matches
             for leg in result.legs
@@ -239,7 +231,22 @@ def _leg_frame(report: BacktestReport) -> pd.DataFrame:
     )
 
 
-def _exclusion_frame(report: BacktestReport) -> pd.DataFrame:
+def _partition_exclusions(
+    exclusions: tuple[ExcludedMatch, ...],
+) -> tuple[tuple[ExcludedMatch, ...], tuple[ExcludedMatch, ...]]:
+    unavailable: list[ExcludedMatch] = []
+    data_failures: list[ExcludedMatch] = []
+    for item in exclusions:
+        if item.reason.startswith("官方未提供独立比分盘口") or (
+            "官方盘口开盘晚于开赛" in item.reason
+        ):
+            unavailable.append(item)
+        else:
+            data_failures.append(item)
+    return tuple(unavailable), tuple(data_failures)
+
+
+def _exclusion_frame(exclusions: tuple[ExcludedMatch, ...]) -> pd.DataFrame:
     return pd.DataFrame(
         [
             {
@@ -248,21 +255,23 @@ def _exclusion_frame(report: BacktestReport) -> pd.DataFrame:
                 "比赛": item.title,
                 "排除原因": item.reason,
             }
-            for item in report.exclusions
+            for item in exclusions
         ]
     )
 
 
 def _render_summary(report: BacktestReport) -> None:
     summary = report.summary
+    unavailable, data_failures = _partition_exclusions(report.exclusions)
     total_invested = _money_for_display(summary.total_invested) or 0.0
     total_pnl = _money_for_display(summary.total_pnl) or 0.0
     average_pnl = _money_for_display(summary.average_pnl) or 0.0
-    first_row = st.columns(4)
+    first_row = st.columns(5)
     first_row[0].metric("有效比赛", f"{summary.valid_matches:,}")
-    first_row[1].metric("排除比赛", f"{summary.excluded_matches:,}")
-    first_row[2].metric("总投入", f"${total_invested:,.2f}")
-    first_row[3].metric("总盈亏", f"${total_pnl:,.2f}")
+    first_row[1].metric("官方盘口不适用", f"{len(unavailable):,}")
+    first_row[2].metric("数据异常排除", f"{len(data_failures):,}")
+    first_row[3].metric("总投入", f"${total_invested:,.2f}")
+    first_row[4].metric("总盈亏", f"${total_pnl:,.2f}")
     second_row = st.columns(3)
     second_row[0].metric("每场平均盈亏", f"${average_pnl:,.2f}")
     second_row[1].metric("平均 ROI", f"{summary.average_roi:.1%}")
@@ -278,9 +287,13 @@ def render_strategy_page(
     """Render controls, cache state, and locally recomputed portfolio results."""
     st.subheader("多赛事精确比分策略回测")
     st.caption(
-        "从 17 个精确比分盘口中自由选择；各腿独立止盈。高于 100% 的目标必须有"
+        "从 17 个比分配置项中自由选择；各腿独立止盈。高于 100% 的目标必须有"
         "实际 Yes 卖出成交验证，100% 在买入点即时退出。买入仍使用 CLOB 参考价，"
         "结果不含手续费、点差和滑点。"
+    )
+    st.caption(
+        "Polymarket 的逐场精确比分选项并不固定：只有官方单独创建的比分盘口才能回测；"
+        "被归入“其他比分”的具体比分不能当作独立盘口替代。"
     )
     _initialize_strategy_state()
     now = now_provider()
@@ -324,17 +337,22 @@ def render_strategy_page(
     st.caption(
         "勾选参与策略的比分；多个比分可各自止盈，高于 100% 时 CLOB 中间价"
         "跳点不会被当成成交。未选比分保留止盈参数但不参与同步或回测。"
-        "未选比分保留止盈参数但不参与同步或回测。"
     )
     for score in EXACT_SCORE_KEYS:
         label = _score_label(score)
-        enabled_column, target_column = st.columns([1, 3])
-        enabled_column.checkbox(
+        score_row = st.container(
+            key=f"strategy_score_row::{score}",
+            horizontal=True,
+            vertical_alignment="bottom",
+            gap="medium",
+        )
+        score_row.checkbox(
             label,
             key=f"{SCORE_ENABLED_KEY}{score}",
             on_change=_score_selection_changed,
+            width=110,
         )
-        target_column.number_input(
+        score_row.number_input(
             f"{label} 止盈（%）",
             min_value=100.0,
             step=10.0,
@@ -484,10 +502,22 @@ def render_strategy_page(
     st.markdown("#### 赛事 × 比分止盈明细")
     st.dataframe(_score_frame(report), hide_index=True, width="stretch")
     st.plotly_chart(_cumulative_figure(report), width="stretch")
-    st.markdown("#### 逐场汇总")
-    st.dataframe(_match_frame(report), hide_index=True, width="stretch")
-    st.markdown("#### 逐场分腿明细")
-    st.dataframe(_leg_frame(report), hide_index=True, width="stretch")
-    if report.exclusions:
-        st.markdown("#### 数据不足与排除场次")
-        st.dataframe(_exclusion_frame(report), hide_index=True, width="stretch")
+    st.markdown("#### 逐场明细")
+    st.dataframe(_match_detail_frame(report), hide_index=True, width="stretch")
+    unavailable, data_failures = _partition_exclusions(report.exclusions)
+    if data_failures:
+        st.markdown("#### 数据同步异常与其他排除场次")
+        st.dataframe(
+            _exclusion_frame(data_failures), hide_index=True, width="stretch"
+        )
+    if unavailable:
+        with st.expander(
+            f"官方盘口不适用（{len(unavailable):,} 场，不属于同步失败）"
+        ):
+            st.caption(
+                "这些比赛没有用户所选比分的独立赛前盘口；系统不会伪造价格，"
+                "也不会用覆盖多个结果的“其他比分”冒充单一比分。"
+            )
+            st.dataframe(
+                _exclusion_frame(unavailable), hide_index=True, width="stretch"
+            )

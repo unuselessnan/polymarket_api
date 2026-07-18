@@ -206,17 +206,9 @@ def _valid_entry_prices(
 
 
 def _portfolio_entries(
-    markets: dict[str, MarketBacktestData],
-    match: MatchBacktestData,
+    candidates: dict[str, tuple[PricePoint, ...]],
     config: BacktestConfig,
 ) -> dict[str, tuple[datetime, float]]:
-    candidates: dict[str, tuple[PricePoint, ...]] = {}
-    for score in config.selected_scores:
-        score_candidates = _valid_entry_prices(markets[score], match, config)
-        if not score_candidates:
-            raise ValueError(f"{score} 缺少赛前买入价")
-        candidates[score] = score_candidates
-
     if config.strategy_mode == "equal_stake":
         return {
             score: (points[0].timestamp_utc, points[0].probability)
@@ -238,11 +230,13 @@ def _portfolio_entries(
 
 
 def _stakes(
-    entries: dict[str, tuple[datetime, float]], config: BacktestConfig
+    entries: dict[str, tuple[datetime, float]],
+    config: BacktestConfig,
+    scores: tuple[str, ...],
 ) -> tuple[dict[str, float], float | None]:
     if config.strategy_mode == "equal_stake":
         return (
-            {score: config.average_stake for score in config.selected_scores},
+            {score: config.average_stake for score in scores},
             None,
         )
     price_sum = sum(price for _time, price in entries.values())
@@ -250,7 +244,7 @@ def _stakes(
     return (
         {
             score: equal_payout * entries[score][1]
-            for score in config.selected_scores
+            for score in scores
         },
         equal_payout,
     )
@@ -329,25 +323,53 @@ def _backtest_match(
     match: MatchBacktestData, config: BacktestConfig
 ) -> MatchResult:
     markets = {market.score: market for market in match.markets}
-    missing = [score for score in config.selected_scores if score not in markets]
-    if missing:
-        raise ValueError(f"缺少比分盘口：{', '.join(missing)}")
+    available_scores = tuple(
+        score for score in config.selected_scores if score in markets
+    )
+    if not available_scores:
+        raise ValueError(
+            "官方未提供独立比分盘口："
+            f"{', '.join(config.selected_scores)}（不能用“其他比分”替代）"
+        )
     incomplete = [
-        score for score in config.selected_scores if not markets[score].history_complete
+        score for score in available_scores if not markets[score].history_complete
     ]
     if incomplete:
         raise ValueError(f"历史数据尚未完整：{', '.join(incomplete)}")
+
+    candidates = {
+        score: _valid_entry_prices(markets[score], match, config)
+        for score in available_scores
+    }
+    buyable_scores = tuple(score for score in available_scores if candidates[score])
+    if not buyable_scores:
+        late_scores = [
+            score
+            for score in available_scores
+            if any(
+                point.probability > 0 and point.timestamp_utc >= match.kickoff
+                for point in markets[score].prices
+            )
+        ]
+        if len(late_scores) == len(available_scores):
+            raise ValueError(
+                f"{', '.join(late_scores)} 官方盘口开盘晚于开赛，"
+                "无法按赛前策略买入"
+            )
+        raise ValueError(f"{', '.join(available_scores)} 缺少赛前买入价")
+
     incomplete_trades = [
         score
-        for score in config.selected_scores
+        for score in buyable_scores
         if _target_percent(config, score) > 100
         and not markets[score].trades_complete
     ]
     if incomplete_trades:
         raise ValueError(f"成交历史尚未完整：{', '.join(incomplete_trades)}")
 
-    entries = _portfolio_entries(markets, match, config)
-    stakes, equal_payout = _stakes(entries, config)
+    buyable_candidates = {score: candidates[score] for score in buyable_scores}
+    entries = _portfolio_entries(buyable_candidates, config)
+    stakes, equal_payout = _stakes(entries, config, buyable_scores)
     take_profit_times = {
         score: _take_profit_hit_time(
             markets[score],
@@ -356,7 +378,7 @@ def _backtest_match(
             entry_time=entries[score][0],
             entry_price=entries[score][1],
         )
-        for score in config.selected_scores
+        for score in buyable_scores
     }
     legs = tuple(
         _backtest_leg(
@@ -368,7 +390,7 @@ def _backtest_match(
             stake=stakes[score],
             take_profit_time=take_profit_times[score],
         )
-        for score in config.selected_scores
+        for score in buyable_scores
     )
     invested = sum(leg.stake for leg in legs)
     pnl = sum(leg.pnl for leg in legs)

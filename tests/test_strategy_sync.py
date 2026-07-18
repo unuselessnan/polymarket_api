@@ -16,6 +16,8 @@ class FakeGammaClient:
     def __init__(self):
         self.metadata_calls = 0
         self.event_calls = []
+        self.event_detail_calls = []
+        self.event_details = {}
         self.events = []
 
     def get_tag_by_slug(self, slug):
@@ -47,6 +49,19 @@ class FakeGammaClient:
     def list_events_by_series(self, series_ids, *, start_time_min, start_time_max):
         self.event_calls.append((series_ids, start_time_min, start_time_max))
         return self.events
+
+    def get_event_by_id(self, event_id):
+        self.event_detail_calls.append(event_id)
+        if event_id in self.event_details:
+            return deepcopy(self.event_details[event_id])
+        return next(
+            (
+                deepcopy(event)
+                for event in self.events
+                if str(event["id"]) == str(event_id)
+            ),
+            None,
+        )
 
 
 def empty_history(_series, _start_ts, _end_ts, _closed):
@@ -279,6 +294,80 @@ def test_sync_persists_match_when_a_selected_market_is_missing(tmp_path):
     loaded = repository.load_backtest_matches(("10188",))
     assert len(loaded) == 1
     assert loaded[0].markets == ()
+
+
+def test_missing_selected_market_does_not_block_other_available_leg(tmp_path):
+    events = event_payloads()
+    events[1]["markets"] = [
+        item
+        for item in events[1]["markets"]
+        if item["groupItemTitle"] != "0-1"
+    ]
+    repository, gamma, history, trades, service = make_service(
+        tmp_path, events=events
+    )
+    selected = BacktestConfig(competition_ids=("10188",), date_mode="season")
+
+    report = service.sync(selected, now=NOW)
+
+    assert report.discovered_matches == 1
+    assert gamma.event_detail_calls == ["636345"]
+    assert [item.token_id for item in history.calls[0][0]] == ["token-1-0"]
+    assert trades.calls[0][0] == ("token-1-0",)
+    assert repository.is_history_complete("token-1-0")
+    assert repository.is_trades_complete("token-1-0")
+    loaded = repository.load_backtest_matches(("10188",))
+    assert [market.score for market in loaded[0].markets] == ["1-0"]
+
+
+def test_incomplete_series_child_is_refreshed_from_event_detail(tmp_path):
+    complete_events = event_payloads()
+    nested_events = deepcopy(complete_events)
+    nested_events[1]["markets"] = [
+        item
+        for item in nested_events[1]["markets"]
+        if item["groupItemTitle"] != "0-1"
+    ]
+    repository, gamma, history, trades, service = make_service(
+        tmp_path, events=nested_events
+    )
+    gamma.event_details["636345"] = complete_events[1]
+    selected = BacktestConfig(competition_ids=("10188",), date_mode="season")
+
+    service.sync(selected, now=NOW)
+
+    assert gamma.event_detail_calls == ["636345"]
+    assert [item.token_id for item in history.calls[0][0]] == [
+        "token-1-0",
+        "token-0-1",
+    ]
+    assert trades.calls[0][0] == ("token-1-0", "token-0-1")
+    assert repository.is_history_complete("token-0-1")
+
+
+def test_event_detail_failure_still_syncs_available_market(tmp_path):
+    events = event_payloads()
+    events[1]["markets"] = [
+        item
+        for item in events[1]["markets"]
+        if item["groupItemTitle"] != "0-1"
+    ]
+    repository, gamma, history, trades, service = make_service(
+        tmp_path, events=events
+    )
+
+    def fail_detail(_event_id):
+        raise RuntimeError("temporary event detail failure")
+
+    gamma.get_event_by_id = fail_detail
+    selected = BacktestConfig(competition_ids=("10188",), date_mode="season")
+
+    report = service.sync(selected, now=NOW)
+
+    assert report.failed_tokens == 0
+    assert [item.token_id for item in history.calls[0][0]] == ["token-1-0"]
+    assert trades.calls[0][0] == ("token-1-0",)
+    assert repository.is_history_complete("token-1-0")
 
 
 def test_sync_all_seventeen_tokens_freezes_match_and_second_run_is_cached(tmp_path):

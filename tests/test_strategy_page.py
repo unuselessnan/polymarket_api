@@ -151,6 +151,13 @@ render_strategy_page(FakeService(), FakeRepository(), now_provider=lambda: now)
     assert [item.label for item in app.multiselect] == ["赛事"]
     assert [item.label for item in app.radio] == ["资金策略", "日期范围"]
     assert len(app.checkbox) == 17
+    score_rows = [
+        item
+        for item in app.get("flex_container")
+        if [child.type for child in item.children.values()]
+        == ["checkbox", "number_input"]
+    ]
+    assert len(score_rows) == 17
     assert {item.label for item in app.checkbox if item.value} == {"1-0", "0-1"}
     assert _by_label(app.checkbox, "其他比分")
     assert any(
@@ -181,8 +188,12 @@ render_strategy_page(FakeService(), FakeRepository(), now_provider=lambda: now)
     app.run()
     assert not app.exception
     assert any("世界杯（FIFA World Cup）" in str(item.options) for item in app.multiselect)
-    assert len(app.metric) == 7
-    assert len(app.dataframe) >= 4
+    assert len(app.metric) == 8
+    assert len(app.dataframe) >= 3
+    detail_columns = tuple(app.dataframe[2].value.columns)
+    assert "购买单价" in detail_columns
+    assert "预期卖出单价" in detail_columns
+    assert "整场盈亏" in detail_columns
 
     _by_label(app.button, "同步并回测").click()
     app.run()

@@ -118,6 +118,38 @@ def test_incomplete_selected_history_excludes_match_even_when_prices_exist():
     assert "1-0" in report.exclusions[0].reason
 
 
+def test_late_market_is_skipped_when_another_selected_score_is_buyable():
+    selected = match(
+        market(
+            "1-0",
+            (point(20, 0.10), point(30, 0.20)),
+            settlement=0.0,
+        ),
+        market("0-1", (point(-50, 0.20),), settlement=1.0),
+    )
+
+    report = run_backtest([selected], config())
+
+    assert report.summary.valid_matches == 1
+    assert report.summary.excluded_matches == 0
+    assert [leg.score for leg in report.matches[0].legs] == ["0-1"]
+    assert report.matches[0].invested == pytest.approx(10)
+
+
+def test_match_is_excluded_when_no_selected_score_has_a_pregame_price():
+    selected = match(
+        market("1-0", (point(20, 0.10),), settlement=0.0),
+        market("0-1", (point(30, 0.20),), settlement=1.0),
+    )
+
+    report = run_backtest([selected], config())
+
+    assert report.summary.valid_matches == 0
+    assert report.exclusions[0].reason == (
+        "1-0, 0-1 官方盘口开盘晚于开赛，无法按赛前策略买入"
+    )
+
+
 def test_equal_stake_sells_each_leg_on_its_own_verified_sell_trade():
     selected = match(
         market(
@@ -209,9 +241,51 @@ def test_unselected_markets_are_ignored_but_missing_selected_market_excludes_mat
 
     assert included.summary.valid_matches == 1
     assert [leg.score for leg in included.matches[0].legs] == ["1-0"]
-    assert excluded.summary.valid_matches == 0
-    assert excluded.summary.excluded_matches == 1
-    assert "0-1" in excluded.exclusions[0].reason
+    assert excluded.summary.valid_matches == 1
+    assert excluded.summary.excluded_matches == 0
+    assert [leg.score for leg in excluded.matches[0].legs] == ["1-0"]
+
+
+def test_missing_selected_market_buys_the_other_available_score_only():
+    selected = match(
+        market("1-0", (point(-60, 0.10),), settlement=1.0),
+    )
+
+    report = run_backtest([selected], config())
+
+    assert report.summary.valid_matches == 1
+    assert report.summary.excluded_matches == 0
+    assert [leg.score for leg in report.matches[0].legs] == ["1-0"]
+    assert report.matches[0].invested == pytest.approx(10)
+
+
+def test_match_is_excluded_when_none_of_the_selected_markets_exist():
+    selected = match(
+        market("2-2", (point(-60, 0.10),), settlement=1.0),
+    )
+
+    report = run_backtest([selected], config())
+
+    assert report.summary.valid_matches == 0
+    assert report.exclusions[0].reason == (
+        "官方未提供独立比分盘口：1-0, 0-1（不能用“其他比分”替代）"
+    )
+
+
+def test_equal_payout_keeps_full_match_budget_when_only_one_score_is_available():
+    selected = match(
+        market("1-0", (point(-60, 0.10),), settlement=1.0),
+    )
+
+    report = run_backtest(
+        [selected], config(strategy_mode="equal_payout", total_match_stake=20)
+    )
+
+    result = report.matches[0]
+    assert [leg.score for leg in result.legs] == ["1-0"]
+    assert result.invested == pytest.approx(20)
+    assert result.legs[0].stake == pytest.approx(20)
+    assert result.equal_payout_amount == pytest.approx(200)
 
 
 def test_other_score_is_a_regular_selectable_settlement_leg():

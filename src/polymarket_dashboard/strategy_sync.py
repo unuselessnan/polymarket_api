@@ -33,6 +33,8 @@ TradeLoader = Callable[[tuple[MarketSeries, ...], int, int, bool], TradeFetchRes
 
 
 class StrategyGammaClient(Protocol):
+    def get_event_by_id(self, event_id: str) -> dict[str, Any] | None: ...
+
     def get_tag_by_slug(self, slug: str) -> dict[str, Any]: ...
 
     def get_sports_metadata(self) -> list[dict[str, Any]]: ...
@@ -155,6 +157,35 @@ class StrategyDataService:
         self.gamma_client = gamma_client
         self.history_loader = history_loader
         self.trade_loader = trade_loader
+        self._exact_event_details: dict[str, EventGroup] = {}
+
+    def _complete_exact_group(
+        self,
+        exact: EventGroup,
+        selected_scores: tuple[str, ...],
+    ) -> EventGroup:
+        """Refresh a possibly abbreviated child event once per service lifetime."""
+        selected = {
+            score: _score_market(exact.markets, score) for score in selected_scores
+        }
+        if all(
+            market is not None and market.available_outcome_indexes
+            for market in selected.values()
+        ):
+            return exact
+
+        cached = self._exact_event_details.get(exact.id)
+        if cached is not None:
+            return cached
+        try:
+            payload = self.gamma_client.get_event_by_id(exact.id)
+            refreshed = EventGroup.from_api(payload) if payload is not None else exact
+        except Exception:  # noqa: BLE001 - keep syncing markets from the series payload
+            return exact
+        if not refreshed.has_market_type("soccer_exact_score"):
+            refreshed = exact
+        self._exact_event_details[exact.id] = refreshed
+        return refreshed
 
     def load_competitions(
         self, *, now: datetime, force: bool = False
@@ -256,6 +287,7 @@ class StrategyDataService:
             if exact is None or root.start_time is None:
                 continue
             used_exact_ids.add(exact.id)
+            exact = self._complete_exact_group(exact, config.selected_scores)
             game_id = root.game_id or root.id
             competition = next(
                 (
@@ -313,7 +345,7 @@ class StrategyDataService:
                 for score, market in typed_markets.items()
             ]
             self.repository.upsert_markets(cached_markets)
-            if len(cached_markets) != len(config.selected_scores):
+            if not cached_markets:
                 continue
             if self.repository.is_match_frozen(root.id):
                 cached_matches += 1
@@ -331,8 +363,7 @@ class StrategyDataService:
                     token_id=market.token_ids[0],
                     condition_id=market.condition_id,
                 )
-                for score in config.selected_scores
-                for market in (typed_markets[score],)
+                for score, market in typed_markets.items()
             ]
             needed_history_series = [
                 item
