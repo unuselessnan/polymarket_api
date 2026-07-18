@@ -58,10 +58,15 @@ def build_score_chart(
     compact: bool,
 ) -> ScoreChartView:
     """Build one score's cached price, target, and verified SELL chart."""
+    chart_end = (
+        max(finished, market.closed_time)
+        if market.closed_time is not None
+        else finished
+    )
     prices = tuple(
         point
         for point in market.prices
-        if leg.entry_time <= point.timestamp_utc <= finished
+        if leg.entry_time <= point.timestamp_utc <= chart_end
     )
     sells = tuple(
         trade
@@ -159,7 +164,7 @@ def build_score_chart(
         ),
         annotation_position="top left",
     )
-    if leg.entry_time <= kickoff <= finished:
+    if leg.entry_time <= kickoff <= chart_end:
         figure.add_vline(
             x=kickoff.astimezone(SHANGHAI).timestamp() * 1000,
             line_color="#64748b",
@@ -167,6 +172,27 @@ def build_score_chart(
             line_width=1,
             annotation_text="开赛",
             annotation_position="top",
+        )
+    if leg.entry_time <= finished <= chart_end:
+        figure.add_vline(
+            x=finished.astimezone(SHANGHAI).timestamp() * 1000,
+            line_color="#b45309",
+            line_dash="dot",
+            line_width=1,
+            annotation_text="终场",
+            annotation_position="top",
+        )
+    if (
+        market.closed_time is not None
+        and leg.entry_time <= market.closed_time <= chart_end
+    ):
+        figure.add_vline(
+            x=market.closed_time.astimezone(SHANGHAI).timestamp() * 1000,
+            line_color="#7c3aed",
+            line_dash="dash",
+            line_width=1,
+            annotation_text="盘口关闭",
+            annotation_position="top right",
         )
 
     values = [leg.entry_price, leg.target_price, leg.exit_price]
@@ -190,7 +216,7 @@ def build_score_chart(
             "title": None if compact else "时间（Asia/Shanghai）",
             "range": [
                 leg.entry_time.astimezone(SHANGHAI),
-                finished.astimezone(SHANGHAI),
+                chart_end.astimezone(SHANGHAI),
             ],
             "gridcolor": "#f1f5f9",
         },

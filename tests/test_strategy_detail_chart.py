@@ -1,12 +1,69 @@
 from datetime import UTC, datetime, timedelta
 
 from polymarket_dashboard.backtest import LegResult, MarketBacktestData
+from polymarket_dashboard.chart import SHANGHAI
 from polymarket_dashboard.models import PricePoint, TradePoint
 from polymarket_dashboard.strategy_detail_chart import build_score_chart
 
 KICKOFF = datetime(2026, 7, 1, 12, tzinfo=UTC)
 ENTRY = KICKOFF - timedelta(hours=1)
 FINISHED = KICKOFF + timedelta(hours=2)
+CLOSED_TIME = FINISHED + timedelta(hours=1)
+
+
+def test_score_chart_keeps_post_final_prices_through_market_close():
+    market = MarketBacktestData(
+        market_id="market-1-1",
+        score="1-1",
+        token_id="token-1-1",
+        settlement_value=1.0,
+        prices=(
+            PricePoint(ENTRY, 0.10),
+            PricePoint(FINISHED, 0.50),
+            PricePoint(FINISHED + timedelta(minutes=2), 0.995),
+            PricePoint(CLOSED_TIME, 0.9995),
+            PricePoint(CLOSED_TIME + timedelta(minutes=1), 1.0),
+        ),
+        closed_time=CLOSED_TIME,
+        trades=(
+            TradePoint(
+                FINISHED + timedelta(minutes=2),
+                0.90,
+                "SELL",
+                10.0,
+                "post-final",
+            ),
+        ),
+    )
+    leg = LegResult(
+        score="1-1",
+        stake=10.0,
+        entry_time=ENTRY,
+        entry_price=0.10,
+        shares=100.0,
+        target_price=0.80,
+        exit_type="settlement",
+        exit_time=FINISHED,
+        exit_price=1.0,
+        proceeds=100.0,
+        pnl=90.0,
+    )
+
+    view = build_score_chart(
+        market,
+        leg,
+        kickoff=KICKOFF,
+        finished=FINISHED,
+        compact=False,
+    )
+
+    traces = {trace.name: trace for trace in view.figure.data}
+    assert tuple(traces["1-1 价格"].y) == (0.10, 0.50, 0.995, 0.9995)
+    assert "真实 SELL" not in traces
+    assert view.status_code == "not_hit"
+    assert view.figure.layout.xaxis.range[1] == CLOSED_TIME.astimezone(SHANGHAI)
+    annotations = {item.text for item in view.figure.layout.annotations}
+    assert {"开赛", "终场", "盘口关闭"} <= annotations
 
 
 def test_score_chart_filters_to_backtest_window_and_marks_verified_sell_hit():
