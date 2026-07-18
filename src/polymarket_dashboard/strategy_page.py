@@ -53,7 +53,7 @@ MATCH_SUMMARY_HEADERS = (
     "整场盈亏",
     "整场 ROI",
 )
-MATCH_SUMMARY_WIDTHS = (1.0, 1.6, 1.7, 2.2, 1.0, 1.2, 1.5, 1.0, 1.0, 1.0)
+MATCH_SUMMARY_WIDTHS = (1.5, 1.6, 1.7, 2.2, 1.0, 1.2, 1.5, 1.0, 1.0, 1.0)
 
 
 class StrategyRepository(Protocol):
