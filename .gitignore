@@ -6,4 +6,5 @@ __pycache__/
 *.egg-info/
 .streamlit/secrets.toml
 .superpowers/
+.worktrees/
 data/*.sqlite3*
