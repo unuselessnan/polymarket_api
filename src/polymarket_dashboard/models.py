@@ -41,6 +41,7 @@ class MarketSeries:
     outcome_label: str
     token_id: str
     condition_id: str = ""
+    closed_time: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,6 +129,7 @@ class MarketInfo:
             outcome_label=outcome_label,
             token_id=self.token_ids[outcome_index],
             condition_id=self.condition_id,
+            closed_time=self.closed_time,
         )
 
 

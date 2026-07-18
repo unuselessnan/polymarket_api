@@ -1,3 +1,5 @@
+from datetime import UTC, datetime
+
 from polymarket_dashboard.models import MarketInfo
 
 
@@ -31,6 +33,7 @@ def test_market_info_maps_primary_and_reverse_outcomes_to_matching_tokens():
     assert primary.outcome_label == "Yes"
     assert primary.label == "Brazil 0 - 0 Norway"
     assert primary.condition_id == "0xcondition"
+    assert primary.closed_time == datetime(2026, 7, 5, 22, 15, 43, tzinfo=UTC)
     assert market.condition_id == "0xcondition"
     assert reverse.token_id == "no-token"
     assert reverse.outcome_label == "No"
