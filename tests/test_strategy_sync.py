@@ -471,6 +471,63 @@ def test_frozen_match_refetches_a_market_when_its_close_time_is_extended(tmp_pat
     assert repository.is_match_frozen("636329")
 
 
+class FailSecondHistoryLoader(RecordingHistoryLoader):
+    def __call__(self, series, start_ts, end_ts, closed):
+        self.calls.append((series, start_ts, end_ts, closed))
+        if len(self.calls) == 2:
+            return HistoryFetchResult(
+                histories={},
+                failures={item.token_id: "temporary" for item in series},
+                failed_batches=1,
+            )
+        return HistoryFetchResult(
+            histories={
+                item.token_id: (
+                    PricePoint(KICKOFF - timedelta(minutes=60), 0.1),
+                )
+                for item in series
+            },
+            failures={},
+        )
+
+
+def test_extended_close_time_stays_incomplete_until_refetch_succeeds(tmp_path):
+    history = FailSecondHistoryLoader()
+    repository, gamma, _loader, _trades, service = make_service(
+        tmp_path, history=history
+    )
+    selected = BacktestConfig(
+        competition_ids=("10188",),
+        date_mode="season",
+        selected_scores=EXACT_SCORE_KEYS,
+        total_match_stake=170,
+    )
+    service.sync(selected, now=NOW)
+
+    updated_events = event_payloads()
+    one_zero = next(
+        market
+        for market in updated_events[1]["markets"]
+        if market["groupItemTitle"] == "1-0"
+    )
+    extended_close = KICKOFF + timedelta(hours=5)
+    one_zero["closedTime"] = extended_close.isoformat()
+    gamma.events = updated_events
+
+    failed = service.sync(selected, now=NOW + timedelta(minutes=1))
+
+    assert failed.failed_tokens == 1
+    assert not repository.is_history_complete("token-1-0")
+    assert not repository.is_match_frozen("636329")
+
+    recovered = service.sync(selected, now=NOW + timedelta(minutes=2))
+
+    assert recovered.failed_tokens == 0
+    assert len(history.calls) == 3
+    assert repository.is_history_complete("token-1-0")
+    assert repository.history_scanned_through("token-1-0") == extended_close
+    assert repository.is_match_frozen("636329")
+
 def test_sync_updates_open_matches_from_one_minute_before_last_cached_point(tmp_path):
     repository, _gamma, history, trades, service = make_service(
         tmp_path, events=event_payloads(ended=False, closed=False)

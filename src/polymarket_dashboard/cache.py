@@ -353,6 +353,17 @@ class CacheRepository:
                     token_id=excluded.token_id,
                     settlement_value=excluded.settlement_value,
                     closed=excluded.closed,
+                    history_complete=CASE
+                        WHEN excluded.closed_time IS NOT NULL
+                             AND (
+                                markets.history_scanned_through IS NULL
+                                OR markets.history_scanned_through < CAST(
+                                    strftime('%s', excluded.closed_time) AS INTEGER
+                                )
+                             )
+                        THEN 0
+                        ELSE markets.history_complete
+                    END,
                     closed_time=COALESCE(excluded.closed_time, markets.closed_time)
                 """,
                 [
