@@ -34,7 +34,7 @@ def fetch_trade_histories(
     end_ts: int,
     client: MarketTradeClient,
 ) -> TradeFetchResult:
-    """Return selected Yes SELL executions without coupling score failures."""
+    """Return selected-outcome SELL executions without coupling score failures."""
     trades: dict[str, tuple[TradePoint, ...]] = {}
     failures: dict[str, str] = {}
     for item in series:
