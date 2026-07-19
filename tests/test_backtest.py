@@ -101,6 +101,44 @@ def test_exact_score_pool_contains_grid_and_other_score():
     assert DEFAULT_SELECTED_SCORES == ("1-0", "0-1")
 
 
+def test_selected_outcomes_default_to_yes_and_allow_explicit_no():
+    default = config(selected_scores=("1-0",), total_match_stake=10)
+    selected_no = config(
+        selected_scores=("1-0",),
+        selected_outcomes=(("1-0", "No"),),
+        total_match_stake=10,
+    )
+
+    assert default.outcome_for_score("1-0") == "Yes"
+    assert selected_no.outcome_for_score("1-0") == "No"
+
+
+def test_no_outcome_flows_through_settlement_leg_and_score_summary():
+    selected_market = MarketBacktestData(
+        market_id="market-1-0",
+        score="1-0",
+        outcome_label="No",
+        token_id="no-token-1-0",
+        settlement_value=1.0,
+        prices=(point(-60, 0.20),),
+    )
+
+    report = run_backtest(
+        [match(selected_market)],
+        config(
+            selected_scores=("1-0",),
+            selected_outcomes=(("1-0", "No"),),
+            total_match_stake=10,
+        ),
+    )
+
+    leg = report.matches[0].legs[0]
+    assert leg.outcome_label == "No"
+    assert leg.exit_type == "settlement"
+    assert leg.pnl == 40.0
+    assert report.score_summaries[0].outcome_label == "No"
+
+
 def test_incomplete_selected_history_excludes_match_even_when_prices_exist():
     selected = match(
         market(
@@ -399,6 +437,27 @@ def test_competition_and_score_summaries_are_generic():
         ({"selected_scores": ()}, "至少选择一个比分"),
         ({"selected_scores": ("4-4",)}, "不支持的比分"),
         ({"selected_scores": ("1-0", "1-0")}, "不能重复"),
+        (
+            {
+                "selected_scores": ("1-0",),
+                "selected_outcomes": (("1-0", "No"), ("1-0", "Yes")),
+            },
+            "方向比分不能重复",
+        ),
+        (
+            {
+                "selected_scores": ("1-0",),
+                "selected_outcomes": (("0-1", "No"),),
+            },
+            "方向只能配置已选比分",
+        ),
+        (
+            {
+                "selected_scores": ("1-0",),
+                "selected_outcomes": (("1-0", "Maybe"),),
+            },
+            "方向必须是 Yes 或 No",
+        ),
         ({"strategy_mode": "unknown"}, "资金策略"),
         (
             {"take_profit_percentages": targets(**{"1-0": 99})},
