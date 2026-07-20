@@ -18,6 +18,7 @@ def market_payload(**overrides):
         "startDate": "2026-07-01T10:03:40Z",
         "closedTime": "2026-07-05T22:15:43Z",
         "outcomePrices": '["0", "1"]',
+        "orderPriceMinTickSize": 0.001,
     }
     payload.update(overrides)
     return payload
@@ -34,7 +35,9 @@ def test_market_info_maps_primary_and_reverse_outcomes_to_matching_tokens():
     assert primary.label == "Brazil 0 - 0 Norway"
     assert primary.condition_id == "0xcondition"
     assert primary.closed_time == datetime(2026, 7, 5, 22, 15, 43, tzinfo=UTC)
+    assert primary.min_tick_size == 0.001
     assert market.condition_id == "0xcondition"
+    assert market.min_tick_size == 0.001
     assert reverse.token_id == "no-token"
     assert reverse.outcome_label == "No"
 
@@ -58,3 +61,9 @@ def test_market_info_marks_disabled_order_book_unavailable():
 
     assert market.unavailable_reason == "订单簿未启用"
     assert market.available_outcome_indexes == ()
+
+
+def test_market_info_rejects_missing_or_invalid_tick_size():
+    assert MarketInfo.from_api(market_payload(orderPriceMinTickSize=None)).min_tick_size is None
+    assert MarketInfo.from_api(market_payload(orderPriceMinTickSize=0)).min_tick_size is None
+    assert MarketInfo.from_api(market_payload(orderPriceMinTickSize="invalid")).min_tick_size is None

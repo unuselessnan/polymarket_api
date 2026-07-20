@@ -14,6 +14,38 @@ class FakeTradeClient:
         return [
             {
                 "asset": "token-1-0",
+                "timestamp": 1783281200,
+                "price": 0.10,
+                "side": "BUY",
+                "size": 50,
+                "transactionHash": "0xbuy-a",
+            },
+            {
+                "asset": "token-1-0",
+                "timestamp": 1783281301,
+                "price": 0.4995,
+                "side": "BUY",
+                "size": 1,
+                "transactionHash": "0xneutral-a",
+            },
+            {
+                "asset": "token-1-0",
+                "timestamp": 1783281302,
+                "price": 0.5,
+                "side": "BUY",
+                "size": 1,
+                "transactionHash": "0xneutral-b",
+            },
+            {
+                "asset": "token-1-0",
+                "timestamp": 1783281303,
+                "price": 0.5005,
+                "side": "BUY",
+                "size": 1,
+                "transactionHash": "0xneutral-c",
+            },
+            {
+                "asset": "token-1-0",
                 "timestamp": 1783281300,
                 "price": 0.31,
                 "side": "SELL",
@@ -22,41 +54,17 @@ class FakeTradeClient:
             },
             {
                 "asset": "token-1-0",
-                "timestamp": 1783281301,
-                "price": 0.4995,
-                "side": "SELL",
-                "size": 1,
-                "transactionHash": "0xneutral-a",
-            },
-            {
-                "asset": "token-1-0",
-                "timestamp": 1783281302,
-                "price": 0.5,
-                "side": "SELL",
-                "size": 1,
-                "transactionHash": "0xneutral-b",
-            },
-            {
-                "asset": "token-1-0",
-                "timestamp": 1783281303,
-                "price": 0.5005,
-                "side": "SELL",
-                "size": 1,
-                "transactionHash": "0xneutral-c",
-            },
-            {
-                "asset": "token-1-0",
-                "timestamp": 1783281200,
-                "price": 0.10,
+                "timestamp": 1783281304,
+                "price": 0.12,
                 "side": "BUY",
-                "size": 50,
-                "transactionHash": "0xbuy",
+                "size": 25,
+                "transactionHash": "0xbuy-b",
             },
             {
                 "asset": "unselected-token",
                 "timestamp": 1783281300,
                 "price": 0.50,
-                "side": "SELL",
+                "side": "BUY",
                 "size": 1,
                 "transactionHash": "0xignored",
             },
@@ -87,12 +95,20 @@ def test_fetch_trade_histories_filters_selected_tokens_and_normalizes_executions
 
     assert result.failures == {}
     assert set(result.trades) == {"token-1-0", "token-0-1"}
-    assert [point.side for point in result.trades["token-1-0"]] == ["SELL"]
-    assert [point.price for point in result.trades["token-1-0"]] == [0.31]
+    assert [point.side for point in result.trades["token-1-0"]] == ["BUY", "BUY"]
+    assert [point.price for point in result.trades["token-1-0"]] == [0.10, 0.12]
     assert result.trades["token-1-0"][0].timestamp_utc == datetime(
-        2026, 7, 5, 19, 55, tzinfo=UTC
+        2026, 7, 5, 19, 53, 20, tzinfo=UTC
     )
     assert result.trades["token-0-1"] == ()
+    quality = result.quality["token-1-0"]
+    assert quality.raw_market_rows == 7
+    assert quality.selected_token_rows == 6
+    assert quality.accepted_buy_rows == 2
+    assert quality.ignored_sell_rows == 1
+    assert quality.ignored_other_token_rows == 1
+    assert quality.rejected_neutral_rows == 3
+    assert result.quality["token-0-1"].raw_market_rows == 0
 
 
 def test_fetch_trade_histories_preserves_market_failure_for_retry():
@@ -123,7 +139,7 @@ def test_fetch_trade_histories_preserves_success_when_another_score_fails():
                     "asset": "token-1-0",
                     "timestamp": 1783281300,
                     "price": 0.31,
-                    "side": "SELL",
+                    "side": "BUY",
                     "size": 100,
                     "transactionHash": "0xsell",
                 }
@@ -162,5 +178,7 @@ def test_fetch_trade_histories_preserves_success_when_another_score_fails():
     )
 
     assert set(result.trades) == {"token-1-0"}
-    assert result.trades["token-1-0"][0].side == "SELL"
+    assert result.trades["token-1-0"][0].side == "BUY"
+    assert result.quality["token-1-0"].accepted_buy_rows == 1
+    assert "token-0-1" not in result.quality
     assert result.failures == {"token-0-1": "temporary"}

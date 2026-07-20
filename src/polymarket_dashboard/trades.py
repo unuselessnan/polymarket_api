@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any, Protocol
@@ -22,9 +22,20 @@ class MarketTradeClient(Protocol):
 
 
 @dataclass(frozen=True, slots=True)
+class TradeQuality:
+    raw_market_rows: int
+    selected_token_rows: int
+    accepted_buy_rows: int
+    ignored_sell_rows: int
+    ignored_other_token_rows: int
+    rejected_neutral_rows: int
+
+
+@dataclass(frozen=True, slots=True)
 class TradeFetchResult:
     trades: dict[str, tuple[TradePoint, ...]]
     failures: dict[str, str]
+    quality: dict[str, TradeQuality] = field(default_factory=dict)
 
 
 def fetch_trade_histories(
@@ -34,9 +45,10 @@ def fetch_trade_histories(
     end_ts: int,
     client: MarketTradeClient,
 ) -> TradeFetchResult:
-    """Return selected-outcome SELL executions without coupling score failures."""
+    """Return selected-token BUY taker executions without coupling score failures."""
     trades: dict[str, tuple[TradePoint, ...]] = {}
     failures: dict[str, str] = {}
+    quality: dict[str, TradeQuality] = {}
     for item in series:
         if not item.condition_id:
             failures[item.token_id] = "缺少 conditionId"
@@ -51,23 +63,42 @@ def fetch_trade_histories(
             failures[item.token_id] = str(error) or error.__class__.__name__
             continue
 
+        selected_rows = [
+            row for row in rows if str(row.get("asset") or "") == item.token_id
+        ]
+        buy_rows = [
+            row for row in selected_rows if str(row.get("side") or "").upper() == "BUY"
+        ]
+        accepted_rows = [
+            row
+            for row in buy_rows
+            if Decimal(str(row.get("price"))) not in NEUTRAL_PRICES
+        ]
         points = [
             TradePoint(
                 timestamp_utc=datetime.fromtimestamp(int(row["timestamp"]), tz=UTC),
                 price=float(row["price"]),
-                side="SELL",
+                side="BUY",
                 size=float(row.get("size") or 0),
                 transaction_hash=str(row.get("transactionHash") or ""),
             )
-            for row in rows
-            if str(row.get("asset") or "") == item.token_id
-            and str(row.get("side") or "").upper() == "SELL"
-            and Decimal(str(row.get("price"))) not in NEUTRAL_PRICES
+            for row in accepted_rows
         ]
         trades[item.token_id] = tuple(
             sorted(points, key=lambda point: point.timestamp_utc)
         )
+        quality[item.token_id] = TradeQuality(
+            raw_market_rows=len(rows),
+            selected_token_rows=len(selected_rows),
+            accepted_buy_rows=len(accepted_rows),
+            ignored_sell_rows=sum(
+                str(row.get("side") or "").upper() == "SELL" for row in selected_rows
+            ),
+            ignored_other_token_rows=len(rows) - len(selected_rows),
+            rejected_neutral_rows=len(buy_rows) - len(accepted_rows),
+        )
     return TradeFetchResult(
         trades=trades,
         failures=failures,
+        quality=quality,
     )

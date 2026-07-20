@@ -66,6 +66,11 @@ class SyncReport:
     failed_batches: int
     downloaded_trade_points: int = 0
     failed_trade_events: int = 0
+    raw_trade_rows: int = 0
+    selected_token_trade_rows: int = 0
+    ignored_sell_trade_rows: int = 0
+    ignored_other_token_trade_rows: int = 0
+    rejected_neutral_trade_points: int = 0
     rejected_neutral_points: int = 0
     expected_minutes: int = 0
     missing_minutes: int = 0
@@ -309,6 +314,11 @@ class StrategyDataService:
         failed_batches = 0
         downloaded_trade_points = 0
         failed_trade_events = 0
+        raw_trade_rows = 0
+        selected_token_trade_rows = 0
+        ignored_sell_trade_rows = 0
+        ignored_other_token_trade_rows = 0
+        rejected_neutral_trade_points = 0
         rejected_neutral_points = 0
         expected_minutes = 0
         missing_minutes = 0
@@ -379,6 +389,7 @@ class StrategyDataService:
                     token_id=market.token_ids[outcome_indexes[score]],
                     condition_id=market.condition_id,
                     closed_time=market.closed_time,
+                    min_tick_size=market.min_tick_size,
                 )
                 for score, market in typed_markets.items()
             ]
@@ -445,6 +456,22 @@ class StrategyDataService:
             downloaded_trade_points += sum(
                 len(points) for points in trade_result.trades.values()
             )
+            raw_trade_rows += sum(
+                quality.raw_market_rows for quality in trade_result.quality.values()
+            )
+            selected_token_trade_rows += sum(
+                quality.selected_token_rows for quality in trade_result.quality.values()
+            )
+            ignored_sell_trade_rows += sum(
+                quality.ignored_sell_rows for quality in trade_result.quality.values()
+            )
+            ignored_other_token_trade_rows += sum(
+                quality.ignored_other_token_rows
+                for quality in trade_result.quality.values()
+            )
+            rejected_neutral_trade_points += sum(
+                quality.rejected_neutral_rows for quality in trade_result.quality.values()
+            )
             rejected_neutral_points += sum(
                 quality.rejected_neutral_points
                 for quality in history_result.quality.values()
@@ -465,6 +492,7 @@ class StrategyDataService:
             for item in series:
                 market = typed_markets[item.label]
                 quality = history_result.quality.get(item.token_id)
+                trade_quality = trade_result.quality.get(item.token_id)
                 history_ok = (
                     item.token_id not in invalid_history_tokens
                     and item.token_id not in history_result.failures
@@ -481,9 +509,28 @@ class StrategyDataService:
                         prices=history_result.histories.get(item.token_id, ()),
                         outcome_label=item.outcome_label,
                         closed_time=market.closed_time,
+                        min_tick_size=market.min_tick_size,
                         history_complete=history_ok and (not ended or market.closed),
                         trades=trade_result.trades.get(item.token_id, ()),
                         trades_complete=trade_ok and ended,
+                        trade_raw_market_rows=(
+                            trade_quality.raw_market_rows if trade_quality else 0
+                        ),
+                        trade_selected_token_rows=(
+                            trade_quality.selected_token_rows if trade_quality else 0
+                        ),
+                        trade_accepted_buy_rows=(
+                            trade_quality.accepted_buy_rows if trade_quality else 0
+                        ),
+                        trade_ignored_sell_rows=(
+                            trade_quality.ignored_sell_rows if trade_quality else 0
+                        ),
+                        trade_ignored_other_token_rows=(
+                            trade_quality.ignored_other_token_rows if trade_quality else 0
+                        ),
+                        trade_rejected_neutral_rows=(
+                            trade_quality.rejected_neutral_rows if trade_quality else 0
+                        ),
                         history_source=(
                             quality.source
                             if quality is not None
@@ -527,6 +574,11 @@ class StrategyDataService:
             failed_batches=failed_batches,
             downloaded_trade_points=downloaded_trade_points,
             failed_trade_events=failed_trade_events,
+            raw_trade_rows=raw_trade_rows,
+            selected_token_trade_rows=selected_token_trade_rows,
+            ignored_sell_trade_rows=ignored_sell_trade_rows,
+            ignored_other_token_trade_rows=ignored_other_token_trade_rows,
+            rejected_neutral_trade_points=rejected_neutral_trade_points,
             rejected_neutral_points=rejected_neutral_points,
             expected_minutes=expected_minutes,
             missing_minutes=missing_minutes,

@@ -322,14 +322,16 @@ def make_match(match_id, title, match_kickoff):
             MarketBacktestData(
                 market_id=f"{match_id}-market-1-1", score="1-1",
                 token_id=f"{match_id}-token-1-1", settlement_value=1.0,
+                min_tick_size=0.001,
                 prices=(PricePoint(match_kickoff - timedelta(minutes=60), 0.1),
                         PricePoint(match_kickoff - timedelta(minutes=30), 0.3)),
                 trades=(TradePoint(match_kickoff - timedelta(minutes=30), 0.3,
-                                   "SELL", 100.0, f"{match_id}-trade"),),
+                                   "BUY", 100.0, f"{match_id}-trade"),),
             ),
             MarketBacktestData(
                 market_id=f"{match_id}-market-0-0", score="0-0",
                 token_id=f"{match_id}-token-0-0", settlement_value=0.0,
+                min_tick_size=0.001,
                 prices=(PricePoint(match_kickoff - timedelta(minutes=60), 0.2),),
             ),
         ),
