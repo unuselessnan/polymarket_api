@@ -3,17 +3,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Literal
 
 import plotly.graph_objects as go
 
 from .backtest import LegResult, MarketBacktestData
 from .chart import SHANGHAI, is_neutral_price, minute_trace_values
+from .models import TradePoint
 
 ChartStatusCode = Literal[
-    "immediate",
-    "sell_hit",
+    "limit_filled",
     "curve_only",
     "not_hit",
     "unreachable",
@@ -27,6 +27,63 @@ class ScoreChartView:
     status_label: str
 
 
+@dataclass(frozen=True, slots=True)
+class MinuteExecutionRange:
+    timestamp_utc: datetime
+    low_price: float
+    high_price: float
+    trade_count: int
+    total_size: float
+
+
+def minute_execution_ranges(
+    trades: tuple[TradePoint, ...],
+    *,
+    start: datetime,
+    end: datetime,
+) -> tuple[MinuteExecutionRange, ...]:
+    """Aggregate accepted BUY taker executions into UTC-minute ranges."""
+    buckets: dict[datetime, list[TradePoint]] = {}
+    for trade in trades:
+        if (
+            trade.side != "BUY"
+            or is_neutral_price(trade.price)
+            or not start <= trade.timestamp_utc <= end
+        ):
+            continue
+        minute = datetime.fromtimestamp(
+            (int(trade.timestamp_utc.timestamp()) // 60) * 60,
+            tz=UTC,
+        )
+        buckets.setdefault(minute, []).append(trade)
+    return tuple(
+        MinuteExecutionRange(
+            timestamp_utc=minute,
+            low_price=min(trade.price for trade in bucket),
+            high_price=max(trade.price for trade in bucket),
+            trade_count=len(bucket),
+            total_size=sum(trade.size for trade in bucket),
+        )
+        for minute, bucket in sorted(buckets.items())
+    )
+
+
+def _contiguous_range_runs(
+    ranges: tuple[MinuteExecutionRange, ...],
+) -> tuple[tuple[MinuteExecutionRange, ...], ...]:
+    runs: list[list[MinuteExecutionRange]] = []
+    for item in ranges:
+        if (
+            not runs
+            or item.timestamp_utc - runs[-1][-1].timestamp_utc
+            != timedelta(minutes=1)
+        ):
+            runs.append([item])
+        else:
+            runs[-1].append(item)
+    return tuple(tuple(run) for run in runs)
+
+
 def _status(
     market: MarketBacktestData,
     leg: LegResult,
@@ -35,10 +92,8 @@ def _status(
 ) -> tuple[ChartStatusCode, str]:
     if leg.target_price > 1 + 1e-12:
         return "unreachable", "目标高于 $1，无法成交"
-    if leg.target_price <= leg.entry_price + 1e-12:
-        return "immediate", "买入即达到目标"
     if leg.exit_type == "take_profit":
-        return "sell_hit", "真实 SELL 已触发"
+        return "limit_filled", "BUY taker 已触发 maker SELL 限价"
     crossed = any(
         leg.entry_time <= point.timestamp_utc <= finished
         and not is_neutral_price(point.probability)
@@ -46,8 +101,8 @@ def _status(
         for point in market.prices
     )
     if crossed:
-        return "curve_only", "价格曲线曾越线，但无真实 SELL 触发"
-    return "not_hit", "未越过止盈线"
+        return "curve_only", "CLOB 参考价曾越线，但无达标 BUY taker"
+    return "not_hit", "未出现达标 BUY taker"
 
 
 def build_score_chart(
@@ -58,7 +113,7 @@ def build_score_chart(
     finished: datetime,
     compact: bool,
 ) -> ScoreChartView:
-    """Build one score's official price, target, and verified SELL chart."""
+    """Build one outcome's CLOB reference and executable BUY taker ranges."""
     series_label = f"{leg.score} {leg.outcome_label}"
     chart_end = (
         max(finished, market.closed_time)
@@ -71,18 +126,23 @@ def build_score_chart(
         if leg.entry_time <= point.timestamp_utc <= chart_end
         and not is_neutral_price(point.probability)
     )
-    sells = tuple(
+    buys = tuple(
         trade
         for trade in market.trades
-        if trade.side == "SELL"
+        if trade.side == "BUY"
         and not is_neutral_price(trade.price)
         and leg.entry_time <= trade.timestamp_utc <= finished
     )
+    execution_ranges = minute_execution_ranges(
+        market.trades,
+        start=leg.entry_time,
+        end=finished,
+    )
     status_code, status_label = _status(market, leg, finished=finished)
-    qualifying_sell = next(
+    qualifying_buy = next(
         (
             trade
-            for trade in sorted(sells, key=lambda item: item.timestamp_utc)
+            for trade in sorted(buys, key=lambda item: item.timestamp_utc)
             if trade.price + 1e-12 >= leg.target_price
         ),
         None,
@@ -97,9 +157,9 @@ def build_score_chart(
                 y=price_y,
                 customdata=[value * 100 if value is not None else None for value in price_y],
                 mode="lines+markers",
-                name=f"{series_label} 价格",
-                line={"color": "#0f766e", "width": 2},
-                marker={"color": "#0f766e", "size": 4},
+                name=f"{series_label} CLOB 参考价",
+                line={"color": "#64748b", "width": 2},
+                marker={"color": "#64748b", "size": 4},
                 connectgaps=False,
                 hovertemplate=(
                     "%{x|%Y-%m-%d %H:%M}<br>单价 $%{y:.4f}<br>概率 %{customdata:.1f}%"
@@ -108,20 +168,47 @@ def build_score_chart(
                 ),
             )
         )
-    if sells:
+    range_hover = (
+        "%{x|%Y-%m-%d %H:%M}<br>最低可卖 $%{customdata[0]:.4f}<br>"
+        "最高可卖 $%{customdata[1]:.4f}<br>成交数 %{customdata[2]}<br>"
+        "总成交量 %{customdata[3]:,.2f}<extra></extra>"
+    )
+    for run_index, run in enumerate(_contiguous_range_runs(execution_ranges)):
+        range_x = [item.timestamp_utc.astimezone(SHANGHAI) for item in run]
+        range_customdata = [
+            [item.low_price, item.high_price, item.trade_count, item.total_size]
+            for item in run
+        ]
         figure.add_trace(
             go.Scatter(
-                x=[trade.timestamp_utc.astimezone(SHANGHAI) for trade in sells],
-                y=[trade.price for trade in sells],
-                customdata=[[trade.price * 100, trade.size] for trade in sells],
-                mode="markers",
-                name="真实 SELL",
-                marker={"color": "#2563eb", "size": 7, "opacity": 0.72},
-                hovertemplate=(
-                    "%{x|%Y-%m-%d %H:%M}<br>成交价 $%{y:.4f}<br>"
-                    "概率 %{customdata[0]:.1f}%<br>成交量 %{customdata[1]:,.2f}"
-                    "<extra></extra>"
-                ),
+                x=range_x,
+                y=[item.low_price for item in run],
+                customdata=range_customdata,
+                mode="lines+markers",
+                name="BUY taker 分钟最低价",
+                legendgroup="buy-taker-minute-range",
+                showlegend=False,
+                line={"color": "#60a5fa", "width": 1},
+                marker={"color": "#60a5fa", "size": 5},
+                connectgaps=False,
+                hovertemplate=range_hover,
+            )
+        )
+        figure.add_trace(
+            go.Scatter(
+                x=range_x,
+                y=[item.high_price for item in run],
+                customdata=range_customdata,
+                mode="lines+markers",
+                name="BUY taker 每分钟可卖区间",
+                legendgroup="buy-taker-minute-range",
+                showlegend=run_index == 0,
+                line={"color": "#2563eb", "width": 1.5},
+                marker={"color": "#2563eb", "size": 5},
+                fill="tonexty",
+                fillcolor="rgba(37, 99, 235, 0.20)",
+                connectgaps=False,
+                hovertemplate=range_hover,
             )
         )
 
@@ -135,16 +222,16 @@ def build_score_chart(
             hovertemplate="买入<br>%{x|%Y-%m-%d %H:%M}<br>$%{y:.4f}<extra></extra>",
         )
     )
-    if status_code == "sell_hit" and qualifying_sell is not None:
+    if status_code == "limit_filled" and qualifying_buy is not None:
         figure.add_trace(
             go.Scatter(
-                x=[qualifying_sell.timestamp_utc.astimezone(SHANGHAI)],
-                y=[qualifying_sell.price],
+                x=[qualifying_buy.timestamp_utc.astimezone(SHANGHAI)],
+                y=[qualifying_buy.price],
                 mode="markers",
-                name="首个达标 SELL",
+                name="首个达标 BUY taker",
                 marker={"color": "#dc2626", "symbol": "star", "size": 14},
                 hovertemplate=(
-                    "首个达标 SELL<br>%{x|%Y-%m-%d %H:%M}<br>$%{y:.4f}"
+                    "首个达标 BUY taker<br>%{x|%Y-%m-%d %H:%M:%S}<br>$%{y:.4f}"
                     "<extra></extra>"
                 ),
             )
@@ -160,16 +247,24 @@ def build_score_chart(
         )
     )
 
+    requested_target = leg.requested_target_price
+    target_annotation = (
+        f"maker SELL 限价 ${leg.target_price:.4f}（超出盘口可成交上限）"
+        if leg.target_price > 1 + 1e-12
+        else (
+            f"maker SELL 限价 ${leg.target_price:.4f}"
+            f"（理论 ${requested_target:.4f}，按 tick 向上取整）"
+            if requested_target is not None
+            and abs(requested_target - leg.target_price) > 1e-12
+            else f"maker SELL 限价 ${leg.target_price:.4f}"
+        )
+    )
     figure.add_hline(
         y=leg.target_price,
         line_color="#0f766e",
         line_dash="dash",
         line_width=1.5,
-        annotation_text=(
-            f"止盈 ${leg.target_price:.4f}（超出盘口可成交上限）"
-            if leg.target_price > 1 + 1e-12
-            else f"止盈 ${leg.target_price:.4f}"
-        ),
+        annotation_text=target_annotation,
         annotation_position="top left",
     )
     if leg.entry_time <= kickoff <= chart_end:
@@ -205,7 +300,8 @@ def build_score_chart(
 
     values = [leg.entry_price, leg.target_price, leg.exit_price]
     values.extend(point.probability for point in prices)
-    values.extend(trade.price for trade in sells)
+    values.extend(item.low_price for item in execution_ranges)
+    values.extend(item.high_price for item in execution_ranges)
     y_max = max(max(values, default=0.0) * 1.12, 0.05)
     figure.update_layout(
         title_text=None if compact else f"{series_label} 盘口单价走势",

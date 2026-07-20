@@ -84,6 +84,14 @@ def _price_for_display(value: float) -> float:
     return round(value, 6)
 
 
+def _requested_target_price(leg: LegResult) -> float:
+    return (
+        leg.requested_target_price
+        if leg.requested_target_price is not None
+        else leg.target_price
+    )
+
+
 def _selected_scores_from_state() -> tuple[str, ...]:
     return tuple(
         score
@@ -166,9 +174,14 @@ def _sync_caption(report: SyncReport) -> str:
     )
     return (
         f"官方 API 直取 {report.discovered_matches} 场 · "
-        f"有效价格 {report.downloaded_price_points:,} 点 / "
-        f"真实成交 {report.downloaded_trade_points:,} 条 · "
-        f"过滤 50% 中性点 {report.rejected_neutral_points:,} 个 · "
+        f"有效价格 {report.downloaded_price_points:,} 点 · "
+        f"市场原始成交 {report.raw_trade_rows:,} · "
+        f"所选 token {report.selected_token_trade_rows:,} · "
+        f"有效 BUY {report.downloaded_trade_points:,} · "
+        f"忽略 SELL {report.ignored_sell_trade_rows:,} · "
+        f"其他 token {report.ignored_other_token_trade_rows:,} · "
+        f"成交中性点 {report.rejected_neutral_trade_points:,} · "
+        f"价格中性点 {report.rejected_neutral_points:,} · "
         f"分钟完整率 {coverage:.1%} · 失败批次 {report.failed_batches} 个"
         f"（{report.failed_tokens} 个 token，{report.failed_trade_events} 场成交历史）"
     )
@@ -274,7 +287,8 @@ def _match_detail_frame(report: BacktestReport) -> pd.DataFrame:
                 "实际投入": _money_for_display(leg.stake),
                 "购买时间": _format_time(leg.entry_time),
                 "购买单价": _price_for_display(leg.entry_price),
-                "预期卖出单价": _price_for_display(leg.target_price),
+                "理论止盈单价": _price_for_display(_requested_target_price(leg)),
+                "实际挂单限价": _price_for_display(leg.target_price),
                 "退出方式": "止盈" if leg.exit_type == "take_profit" else "结算",
                 "退出时间": _format_time(leg.exit_time),
                 "实际退出单价": _price_for_display(leg.exit_price),
@@ -348,7 +362,8 @@ def _match_leg_frame(result: MatchResult) -> pd.DataFrame:
                 "实际投入": _money_for_display(leg.stake),
                 "购买时间": _format_time(leg.entry_time),
                 "购买单价": _price_for_display(leg.entry_price),
-                "预期卖出单价": _price_for_display(leg.target_price),
+                "理论止盈单价": _price_for_display(_requested_target_price(leg)),
+                "实际挂单限价": _price_for_display(leg.target_price),
                 "退出方式": "止盈" if leg.exit_type == "take_profit" else "结算",
                 "退出时间": _format_time(leg.exit_time),
                 "实际退出单价": _price_for_display(leg.exit_price),
@@ -380,11 +395,25 @@ def _history_quality_caption(market: MarketBacktestData) -> str:
         if market.history_fetched_at is not None
         else "—"
     )
+    execution_minutes = len(
+        {
+            int(trade.timestamp_utc.timestamp()) // 60
+            for trade in market.trades
+            if trade.side == "BUY"
+        }
+    )
     return (
         f"token {market.token_id} · 来源 {market.history_source} · "
         f"有效点 {len(market.prices):,}/{expected} · "
         f"过滤 50% 点 {market.history_rejected_neutral_points:,} · "
-        f"缺失分钟 {market.history_missing_minutes:,} · 获取时间 {fetched}"
+        f"缺失分钟 {market.history_missing_minutes:,} · "
+        f"市场原始成交 {market.trade_raw_market_rows:,} · "
+        f"所选 token {market.trade_selected_token_rows:,} · "
+        f"有效 BUY {market.trade_accepted_buy_rows:,}"
+        f"（{execution_minutes:,} 个分钟） · "
+        f"忽略 SELL {market.trade_ignored_sell_rows:,} · "
+        f"其他 token {market.trade_ignored_other_token_rows:,} · "
+        f"成交中性点 {market.trade_rejected_neutral_rows:,} · 获取时间 {fetched}"
     )
 
 
@@ -433,7 +462,7 @@ def _render_match_detail_content(
                     f"{selected_leg.score}::{selected_leg.outcome_label}"
                 ),
             )
-            if view.status_code in {"sell_hit", "immediate"}:
+            if view.status_code == "limit_filled":
                 st.success(view.status_label)
             elif view.status_code in {"curve_only", "unreachable"}:
                 st.warning(view.status_label)
@@ -581,9 +610,9 @@ def render_strategy_page(
     st.subheader("多赛事精确比分策略回测")
     st.caption(
         "数据在点击同步时从 Polymarket 官方 API 直取，仅保留在当前页面会话；"
-        "从 17 个比分配置项中自由选择，各腿独立止盈。高于 100% 的目标必须有"
-        "所选 outcome 的实际 SELL 成交验证，100% 在买入点即时退出。买入仍使用 "
-        "CLOB 参考价，"
+        "从 17 个比分配置项中自由选择 Yes/No，各腿独立止盈。maker SELL 限价"
+        "按官方 tick 向上取整，包括 100% 在内都必须由所选 outcome token 的"
+        "实际 BUY taker 成交验证。买入仍使用 CLOB 参考价，"
         "结果不含手续费、点差和滑点。"
     )
     st.caption(
@@ -648,7 +677,8 @@ def render_strategy_page(
     st.markdown("#### 比分盘口与独立止盈")
     st.caption(
         "勾选参与策略的比分，并为每行选择官方 Yes 或 No token；多个比分可各自"
-        "止盈，高于 100% 时 CLOB 中间价跳点不会被当成成交。未选比分保留方向"
+        "止盈；CLOB 参考价越线不会被当成成交，必须出现达标 BUY taker。"
+        "未选比分保留方向"
         "与止盈参数，但不参与同步或回测。"
     )
     score_header = st.columns(
