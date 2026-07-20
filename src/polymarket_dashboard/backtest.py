@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from decimal import Decimal
+from decimal import ROUND_CEILING, Decimal
 from typing import Literal
 
 from .history import NEUTRAL_PRICES
@@ -124,6 +124,7 @@ class LegResult:
     exit_price: float
     proceeds: float
     pnl: float
+    requested_target_price: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,6 +203,27 @@ def _target_percent(config: BacktestConfig, score: str) -> float:
     return dict(config.take_profit_percentages)[score]
 
 
+def _limit_prices(
+    market: MarketBacktestData,
+    config: BacktestConfig,
+    entry_price: float,
+) -> tuple[float, float]:
+    if market.min_tick_size is None:
+        raise ValueError(f"{market.score} 缺少有效最小价格步长")
+    tick = Decimal(str(market.min_tick_size))
+    if not tick.is_finite() or tick <= 0:
+        raise ValueError(f"{market.score} 缺少有效最小价格步长")
+    requested = (
+        Decimal(str(entry_price))
+        * Decimal(str(_target_percent(config, market.score)))
+        / Decimal("100")
+    )
+    limit_price = (
+        (requested / tick).to_integral_value(rounding=ROUND_CEILING) * tick
+    )
+    return float(requested), float(limit_price)
+
+
 def _valid_entry_prices(
     market: MarketBacktestData,
     match: MatchBacktestData,
@@ -272,26 +294,22 @@ def _stakes(
 def _take_profit_hit_time(
     market: MarketBacktestData,
     match: MatchBacktestData,
-    config: BacktestConfig,
     *,
     entry_time: datetime,
-    entry_price: float,
+    target_price: float,
 ) -> datetime | None:
-    target = entry_price * (_target_percent(config, market.score) / 100)
     finished = match.finished_time or match.kickoff
 
-    if target <= entry_price + 1e-12:
-        return entry_time
-    if target > 1:
+    if target_price > 1:
         return None
     hit = next(
         (
             trade
             for trade in sorted(market.trades, key=lambda item: item.timestamp_utc)
-            if trade.side == "SELL"
+            if trade.side == "BUY"
             and Decimal(str(trade.price)) not in NEUTRAL_PRICES
             and entry_time <= trade.timestamp_utc <= finished
-            and trade.price + 1e-12 >= target
+            and Decimal(str(trade.price)) >= Decimal(str(target_price))
         ),
         None,
     )
@@ -306,16 +324,17 @@ def _backtest_leg(
     entry_time: datetime,
     entry_price: float,
     stake: float,
+    requested_target_price: float,
+    target_price: float,
     take_profit_time: datetime | None,
 ) -> LegResult:
     shares = stake / entry_price
-    target = entry_price * (_target_percent(config, market.score) / 100)
     finished = match.finished_time or match.kickoff
 
     if take_profit_time is not None:
         exit_type: ExitType = "take_profit"
         exit_time = take_profit_time
-        exit_price = target
+        exit_price = target_price
     else:
         if market.settlement_value not in (0.0, 1.0):
             raise ValueError(f"{market.score} 尚未完成结算")
@@ -330,12 +349,13 @@ def _backtest_leg(
         entry_time=entry_time,
         entry_price=entry_price,
         shares=shares,
-        target_price=target,
+        target_price=target_price,
         exit_type=exit_type,
         exit_time=exit_time,
         exit_price=exit_price,
         proceeds=proceeds,
         pnl=proceeds - stake,
+        requested_target_price=requested_target_price,
     )
 
 
@@ -388,8 +408,7 @@ def _backtest_match(
     incomplete_trades = [
         score
         for score in buyable_scores
-        if _target_percent(config, score) > 100
-        and not markets[score].trades_complete
+        if not markets[score].trades_complete
     ]
     if incomplete_trades:
         raise ValueError(f"成交历史尚未完整：{', '.join(incomplete_trades)}")
@@ -397,13 +416,16 @@ def _backtest_match(
     buyable_candidates = {score: candidates[score] for score in buyable_scores}
     entries = _portfolio_entries(buyable_candidates, config)
     stakes, equal_payout = _stakes(entries, config, buyable_scores)
+    target_prices = {
+        score: _limit_prices(markets[score], config, entries[score][1])
+        for score in buyable_scores
+    }
     take_profit_times = {
         score: _take_profit_hit_time(
             markets[score],
             match,
-            config,
             entry_time=entries[score][0],
-            entry_price=entries[score][1],
+            target_price=target_prices[score][1],
         )
         for score in buyable_scores
     }
@@ -415,6 +437,8 @@ def _backtest_match(
             entry_time=entries[score][0],
             entry_price=entries[score][1],
             stake=stakes[score],
+            requested_target_price=target_prices[score][0],
+            target_price=target_prices[score][1],
             take_profit_time=take_profit_times[score],
         )
         for score in buyable_scores

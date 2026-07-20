@@ -28,7 +28,7 @@ def trade(
     minutes_from_kickoff: int,
     price: float,
     *,
-    side: str = "SELL",
+    side: str = "BUY",
 ) -> TradePoint:
     return TradePoint(
         timestamp_utc=KICKOFF + timedelta(minutes=minutes_from_kickoff),
@@ -47,6 +47,7 @@ def market(
     history_complete: bool = True,
     trades: tuple[TradePoint, ...] = (),
     trades_complete: bool = True,
+    min_tick_size: float | None = 0.001,
 ) -> MarketBacktestData:
     return MarketBacktestData(
         market_id=f"market-{score}",
@@ -54,6 +55,7 @@ def market(
         token_id=f"token-{score}",
         settlement_value=settlement,
         prices=prices,
+        min_tick_size=min_tick_size,
         history_complete=history_complete,
         trades=trades,
         trades_complete=trades_complete,
@@ -195,7 +197,7 @@ def test_entry_uses_utc_minute_bucket_when_kickoff_has_seconds():
     assert report.matches[0].legs[0].entry_price == pytest.approx(0.1)
 
 
-def test_equal_stake_sells_each_leg_on_its_own_verified_sell_trade():
+def test_equal_stake_sells_each_leg_on_its_own_verified_buy_trade():
     selected = match(
         market(
             "1-0",
@@ -222,7 +224,7 @@ def test_equal_stake_sells_each_leg_on_its_own_verified_sell_trade():
     assert result.pnl == pytest.approx(40)
 
 
-def test_midpoint_spikes_without_sell_trades_do_not_trigger_take_profit():
+def test_midpoint_spikes_without_buy_trades_do_not_trigger_take_profit():
     selected = match(
         market("1-0", (point(-60, 0.085), point(-2, 0.495))),
         market("0-1", (point(-60, 0.085), point(0, 0.46))),
@@ -237,7 +239,7 @@ def test_midpoint_spikes_without_sell_trades_do_not_trigger_take_profit():
 
 
 @pytest.mark.parametrize("neutral_price", [0.4995, 0.5, 0.5005])
-def test_neutral_sell_trade_does_not_trigger_take_profit(neutral_price):
+def test_neutral_buy_trade_does_not_trigger_take_profit(neutral_price):
     selected = match(
         market(
             "1-0",
@@ -257,6 +259,52 @@ def test_neutral_sell_trade_does_not_trigger_take_profit(neutral_price):
     )
 
     assert report.matches[0].legs[0].exit_type == "settlement"
+
+
+def test_limit_sell_uses_first_qualifying_buy_at_tick_rounded_price():
+    selected = match(
+        market(
+            "1-0",
+            (point(-60, 0.095),),
+            trades=(
+                trade(-61, 0.11),
+                trade(-30, 0.50, side="SELL"),
+                trade(-20, 0.1049),
+                trade(-10, 0.105),
+                trade(121, 0.20),
+            ),
+        )
+    )
+
+    report = run_backtest(
+        [selected],
+        config(
+            selected_scores=("1-0",),
+            total_match_stake=9.5,
+            take_profit_percentages=targets(**{"1-0": 110}),
+        ),
+    )
+
+    leg = report.matches[0].legs[0]
+    assert leg.requested_target_price == pytest.approx(0.1045)
+    assert leg.target_price == pytest.approx(0.105)
+    assert leg.exit_time == KICKOFF - timedelta(minutes=10)
+    assert leg.exit_price == pytest.approx(0.105)
+    assert leg.pnl == pytest.approx(1.0)
+
+
+def test_missing_tick_size_excludes_limit_order_leg():
+    selected = match(
+        market("1-0", (point(-60, 0.10),), min_tick_size=None)
+    )
+
+    report = run_backtest(
+        [selected],
+        config(selected_scores=("1-0",), total_match_stake=10),
+    )
+
+    assert report.summary.valid_matches == 0
+    assert "最小价格步长" in report.exclusions[0].reason
 
 
 def test_equal_payout_uses_configured_entry_minute_and_equalizes_shares():
@@ -434,19 +482,18 @@ def test_target_above_one_is_held_to_official_settlement():
     ]
 
 
-def test_one_hundred_percent_target_exits_every_leg_immediately():
+def test_one_hundred_percent_target_waits_for_verified_buy():
     selected = match(
         market(
             "1-0",
             (point(-60, 0.10),),
             settlement=0.0,
-            trades_complete=False,
+            trades=(trade(-30, 0.10),),
         ),
         market(
             "0-1",
             (point(-60, 0.20),),
             settlement=0.0,
-            trades_complete=False,
         ),
     )
 
@@ -456,12 +503,32 @@ def test_one_hundred_percent_target_exits_every_leg_immediately():
     )
 
     result = report.matches[0]
-    assert [leg.exit_type for leg in result.legs] == ["take_profit", "take_profit"]
-    assert [leg.exit_time for leg in result.legs] == [
-        result.legs[0].entry_time,
-        result.legs[1].entry_time,
-    ]
-    assert result.pnl == pytest.approx(0)
+    assert [leg.exit_type for leg in result.legs] == ["take_profit", "settlement"]
+    assert result.legs[0].exit_time == KICKOFF - timedelta(minutes=30)
+    assert result.pnl == pytest.approx(-10)
+
+
+def test_one_hundred_percent_target_requires_complete_trade_history():
+    selected = match(
+        market(
+            "1-0",
+            (point(-60, 0.10),),
+            settlement=0.0,
+            trades_complete=False,
+        )
+    )
+
+    report = run_backtest(
+        [selected],
+        config(
+            selected_scores=("1-0",),
+            total_match_stake=10,
+            take_profit_percentages=targets(**{"1-0": 100}),
+        ),
+    )
+
+    assert report.summary.valid_matches == 0
+    assert "成交历史尚未完整" in report.exclusions[0].reason
 
 
 def test_entry_price_must_be_strictly_before_kickoff():
