@@ -7,7 +7,7 @@ from polymarket_dashboard.backtest import EXACT_SCORE_KEYS, BacktestConfig
 from polymarket_dashboard.history import HistoryFetchResult
 from polymarket_dashboard.models import PricePoint, TradePoint
 from polymarket_dashboard.strategy_sync import StrategyDataService, sync_scope_key
-from polymarket_dashboard.trades import TradeFetchResult
+from polymarket_dashboard.trades import TradeFetchResult, TradeQuality
 
 NOW = datetime(2026, 7, 17, 8, tzinfo=UTC)
 KICKOFF = datetime(2026, 7, 5, 20, tzinfo=UTC)
@@ -112,6 +112,7 @@ def event_payloads(*, ended=True, closed=True):
                 "outcomes": '["USA", "Bosnia"]',
                 "clobTokenIds": '["home", "away"]',
                 "enableOrderBook": True,
+                "orderPriceMinTickSize": 0.001,
             }
         ],
     }
@@ -136,6 +137,7 @@ def event_payloads(*, ended=True, closed=True):
                     else None
                 ),
                 "enableOrderBook": True,
+                "orderPriceMinTickSize": 0.001,
             }
         )
     exact = {
@@ -187,7 +189,7 @@ class RecordingTradeLoader:
                     TradePoint(
                         KICKOFF - timedelta(minutes=30),
                         0.3,
-                        "SELL",
+                        "BUY",
                         100.0,
                         f"trade-{token_id}",
                     ),
@@ -195,6 +197,17 @@ class RecordingTradeLoader:
                 for token_id in token_ids
             },
             failures={},
+            quality={
+                token_id: TradeQuality(
+                    raw_market_rows=5,
+                    selected_token_rows=4,
+                    accepted_buy_rows=1,
+                    ignored_sell_rows=2,
+                    ignored_other_token_rows=1,
+                    rejected_neutral_rows=1,
+                )
+                for token_id in token_ids
+            },
         )
 
 
@@ -231,9 +244,17 @@ def test_fetch_dataset_reads_everything_directly_without_a_repository():
     assert first.scope_key == sync_scope_key(selected)
     assert first.report.downloaded_price_points == 4
     assert first.report.downloaded_trade_points == 2
+    assert first.report.raw_trade_rows == 10
+    assert first.report.selected_token_trade_rows == 8
+    assert first.report.ignored_sell_trade_rows == 4
+    assert first.report.ignored_other_token_trade_rows == 2
+    assert first.report.rejected_neutral_trade_points == 2
     assert first.open_matches == 0
     assert len(first.matches) == 1
     assert {market.score for market in first.matches[0].markets} == {"1-0", "0-1"}
+    assert {market.min_tick_size for market in first.matches[0].markets} == {0.001}
+    assert {market.trade_raw_market_rows for market in first.matches[0].markets} == {5}
+    assert {market.trade_accepted_buy_rows for market in first.matches[0].markets} == {1}
     assert len(history.calls) == 2
     assert len(trades.calls) == 2
     assert gamma.event_detail_calls == ["636345", "636345"]

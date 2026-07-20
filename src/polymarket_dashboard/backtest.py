@@ -80,9 +80,16 @@ class MarketBacktestData:
     settlement_value: float | None
     prices: tuple[PricePoint, ...]
     closed_time: datetime | None = None
+    min_tick_size: float | None = None
     history_complete: bool = True
     trades: tuple[TradePoint, ...] = ()
     trades_complete: bool = True
+    trade_raw_market_rows: int = 0
+    trade_selected_token_rows: int = 0
+    trade_accepted_buy_rows: int = 0
+    trade_ignored_sell_rows: int = 0
+    trade_ignored_other_token_rows: int = 0
+    trade_rejected_neutral_rows: int = 0
     history_source: str = "Polymarket CLOB /batch-prices-history"
     history_fetched_at: datetime | None = None
     history_raw_points: int = 0
