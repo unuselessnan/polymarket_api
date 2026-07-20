@@ -3,7 +3,10 @@ from datetime import UTC, datetime, timedelta
 from polymarket_dashboard.backtest import LegResult, MarketBacktestData
 from polymarket_dashboard.chart import SHANGHAI
 from polymarket_dashboard.models import PricePoint, TradePoint
-from polymarket_dashboard.strategy_detail_chart import build_score_chart
+from polymarket_dashboard.strategy_detail_chart import (
+    build_score_chart,
+    minute_execution_ranges,
+)
 
 KICKOFF = datetime(2026, 7, 1, 12, tzinfo=UTC)
 ENTRY = KICKOFF - timedelta(hours=1)
@@ -29,7 +32,7 @@ def test_score_chart_keeps_post_final_prices_through_market_close():
             TradePoint(
                 FINISHED + timedelta(minutes=2),
                 0.90,
-                "SELL",
+                "BUY",
                 10.0,
                 "post-final",
             ),
@@ -58,15 +61,21 @@ def test_score_chart_keeps_post_final_prices_through_market_close():
     )
 
     traces = {trace.name: trace for trace in view.figure.data}
-    assert tuple(traces["1-1 Yes 价格"].y) == (0.10, None, 0.995, None, 0.9995)
-    assert "真实 SELL" not in traces
+    assert tuple(traces["1-1 Yes CLOB 参考价"].y) == (
+        0.10,
+        None,
+        0.995,
+        None,
+        0.9995,
+    )
+    assert "BUY taker 每分钟可卖区间" not in traces
     assert view.status_code == "not_hit"
     assert view.figure.layout.xaxis.range[1] == CLOSED_TIME.astimezone(SHANGHAI)
     annotations = {item.text for item in view.figure.layout.annotations}
     assert {"开赛", "终场", "盘口关闭"} <= annotations
 
 
-def test_score_chart_filters_to_backtest_window_and_marks_verified_sell_hit():
+def test_score_chart_filters_to_backtest_window_and_marks_verified_buy_hit():
     market = MarketBacktestData(
         market_id="market-1-0",
         score="1-0",
@@ -79,9 +88,9 @@ def test_score_chart_filters_to_backtest_window_and_marks_verified_sell_hit():
             PricePoint(FINISHED + timedelta(minutes=1), 0.90),
         ),
         trades=(
-            TradePoint(ENTRY - timedelta(minutes=1), 0.40, "SELL", 10.0, "before"),
-            TradePoint(KICKOFF + timedelta(minutes=40), 0.32, "SELL", 25.0, "hit"),
-            TradePoint(FINISHED + timedelta(minutes=1), 0.80, "SELL", 15.0, "after"),
+            TradePoint(ENTRY - timedelta(minutes=1), 0.40, "BUY", 10.0, "before"),
+            TradePoint(KICKOFF + timedelta(minutes=40), 0.32, "BUY", 25.0, "hit"),
+            TradePoint(FINISHED + timedelta(minutes=1), 0.80, "BUY", 15.0, "after"),
         ),
     )
     leg = LegResult(
@@ -96,6 +105,7 @@ def test_score_chart_filters_to_backtest_window_and_marks_verified_sell_hit():
         exit_price=0.30,
         proceeds=30.0,
         pnl=20.0,
+        requested_target_price=0.2995,
     )
 
     view = build_score_chart(
@@ -107,16 +117,100 @@ def test_score_chart_filters_to_backtest_window_and_marks_verified_sell_hit():
     )
 
     traces = {trace.name: trace for trace in view.figure.data}
-    assert tuple(traces["1-0 Yes 价格"].y) == (0.10, None, 0.35)
-    assert tuple(traces["真实 SELL"].y) == (0.32,)
-    assert tuple(traces["首个达标 SELL"].y) == (0.32,)
+    assert tuple(traces["1-0 Yes CLOB 参考价"].y) == (0.10, None, 0.35)
+    assert tuple(traces["BUY taker 分钟最低价"].y) == (0.32,)
+    assert tuple(traces["BUY taker 每分钟可卖区间"].y) == (0.32,)
+    assert tuple(traces["首个达标 BUY taker"].y) == (0.32,)
     assert tuple(traces["回测退出"].y) == (0.30,)
-    assert view.status_code == "sell_hit"
-    assert view.status_label == "真实 SELL 已触发"
+    assert view.status_code == "limit_filled"
+    assert view.status_label == "BUY taker 已触发 maker SELL 限价"
     assert view.figure.layout.height == 620
     assert view.figure.layout.yaxis.tickprefix == "$"
     assert any(shape.type == "line" and shape.y0 == 0.30 for shape in view.figure.layout.shapes)
     assert any(annotation.text == "开赛" for annotation in view.figure.layout.annotations)
+    assert any(
+        "理论 $0.2995" in annotation.text
+        for annotation in view.figure.layout.annotations
+    )
+
+
+def test_minute_execution_ranges_compute_low_high_counts_size_and_gaps():
+    trades = (
+        TradePoint(KICKOFF + timedelta(seconds=4), 0.11, "BUY", 5.0, "a"),
+        TradePoint(KICKOFF + timedelta(seconds=45), 0.105, "BUY", 7.0, "b"),
+        TradePoint(KICKOFF + timedelta(minutes=1), 0.12, "BUY", 3.0, "c"),
+        TradePoint(KICKOFF + timedelta(minutes=2), 0.50, "SELL", 99.0, "sell"),
+        TradePoint(KICKOFF + timedelta(minutes=3), 0.09, "BUY", 2.0, "d"),
+        TradePoint(KICKOFF + timedelta(minutes=4), 0.4995, "BUY", 4.0, "neutral"),
+    )
+
+    ranges = minute_execution_ranges(trades, start=ENTRY, end=FINISHED)
+
+    assert [item.timestamp_utc for item in ranges] == [
+        KICKOFF,
+        KICKOFF + timedelta(minutes=1),
+        KICKOFF + timedelta(minutes=3),
+    ]
+    assert [(item.low_price, item.high_price) for item in ranges] == [
+        (0.105, 0.11),
+        (0.12, 0.12),
+        (0.09, 0.09),
+    ]
+    assert [item.trade_count for item in ranges] == [2, 1, 1]
+    assert [item.total_size for item in ranges] == [12.0, 3.0, 2.0]
+
+
+def test_score_chart_splits_execution_band_at_missing_minutes():
+    market = MarketBacktestData(
+        market_id="market-1-1",
+        score="1-1",
+        token_id="token-1-1",
+        settlement_value=0.0,
+        prices=(PricePoint(ENTRY, 0.10),),
+        trades=(
+            TradePoint(KICKOFF, 0.11, "BUY", 5.0, "a"),
+            TradePoint(KICKOFF + timedelta(minutes=1), 0.12, "BUY", 3.0, "b"),
+            TradePoint(KICKOFF + timedelta(minutes=3), 0.09, "BUY", 2.0, "c"),
+        ),
+    )
+    leg = LegResult(
+        score="1-1",
+        stake=10.0,
+        entry_time=ENTRY,
+        entry_price=0.10,
+        shares=100.0,
+        target_price=0.30,
+        exit_type="settlement",
+        exit_time=FINISHED,
+        exit_price=0.0,
+        proceeds=0.0,
+        pnl=-10.0,
+    )
+
+    view = build_score_chart(
+        market,
+        leg,
+        kickoff=KICKOFF,
+        finished=FINISHED,
+        compact=False,
+    )
+
+    bands = [
+        trace
+        for trace in view.figure.data
+        if trace.legendgroup == "buy-taker-minute-range"
+    ]
+    assert len(bands) == 4
+    assert tuple(bands[0].x) == (
+        KICKOFF.astimezone(SHANGHAI),
+        (KICKOFF + timedelta(minutes=1)).astimezone(SHANGHAI),
+    )
+    assert tuple(bands[2].x) == (
+        (KICKOFF + timedelta(minutes=3)).astimezone(SHANGHAI),
+    )
+    assert bands[1].fill == "tonexty"
+    assert bands[3].fill == "tonexty"
+    assert [trace.showlegend for trace in bands] == [False, True, False, False]
 
 
 def test_score_chart_marks_minutes_and_breaks_at_neutral_or_missing_minutes():
@@ -156,7 +250,7 @@ def test_score_chart_marks_minutes_and_breaks_at_neutral_or_missing_minutes():
     )
 
     price_trace = next(
-        trace for trace in view.figure.data if trace.name == "1-1 Yes 价格"
+        trace for trace in view.figure.data if trace.name == "1-1 Yes CLOB 参考价"
     )
     assert price_trace.mode == "lines+markers"
     assert tuple(price_trace.y) == (0.20, None, 0.30, None, 0.40)
@@ -165,7 +259,7 @@ def test_score_chart_marks_minutes_and_breaks_at_neutral_or_missing_minutes():
     assert "Polymarket CLOB /batch-prices-history" in price_trace.hovertemplate
 
 
-def test_score_chart_does_not_render_neutral_sell_markers():
+def test_score_chart_aggregates_buy_ranges_and_rejects_neutral_trades():
     market = MarketBacktestData(
         market_id="market-1-1",
         score="1-1",
@@ -173,10 +267,10 @@ def test_score_chart_does_not_render_neutral_sell_markers():
         settlement_value=0.0,
         prices=(PricePoint(ENTRY, 0.20),),
         trades=(
-            TradePoint(KICKOFF, 0.4995, "SELL", 1.0, "neutral-a"),
-            TradePoint(KICKOFF, 0.5, "SELL", 1.0, "neutral-b"),
-            TradePoint(KICKOFF, 0.5005, "SELL", 1.0, "neutral-c"),
-            TradePoint(KICKOFF, 0.60, "SELL", 1.0, "valid"),
+            TradePoint(KICKOFF, 0.4995, "BUY", 1.0, "neutral-a"),
+            TradePoint(KICKOFF, 0.5, "BUY", 1.0, "neutral-b"),
+            TradePoint(KICKOFF, 0.5005, "BUY", 1.0, "neutral-c"),
+            TradePoint(KICKOFF, 0.60, "BUY", 1.0, "valid"),
         ),
     )
     leg = LegResult(
@@ -201,11 +295,15 @@ def test_score_chart_does_not_render_neutral_sell_markers():
         compact=False,
     )
 
-    trades = next(trace for trace in view.figure.data if trace.name == "真实 SELL")
-    assert tuple(trades.y) == (0.60,)
+    ranges = next(
+        trace
+        for trace in view.figure.data
+        if trace.name == "BUY taker 每分钟可卖区间"
+    )
+    assert tuple(ranges.y) == (0.60,)
 
 
-def test_score_chart_distinguishes_curve_crossing_without_verified_sell():
+def test_score_chart_distinguishes_curve_crossing_without_verified_buy():
     market = MarketBacktestData(
         market_id="market-0-1",
         score="0-1",
@@ -240,8 +338,8 @@ def test_score_chart_distinguishes_curve_crossing_without_verified_sell():
     )
 
     assert view.status_code == "curve_only"
-    assert view.status_label == "价格曲线曾越线，但无真实 SELL 触发"
-    assert "真实 SELL" not in {trace.name for trace in view.figure.data}
+    assert view.status_label == "CLOB 参考价曾越线，但无达标 BUY taker"
+    assert "首个达标 BUY taker" not in {trace.name for trace in view.figure.data}
 
 
 def test_score_chart_labels_price_that_never_crosses_target_as_not_hit():
@@ -255,7 +353,7 @@ def test_score_chart_labels_price_that_never_crosses_target_as_not_hit():
             PricePoint(KICKOFF + timedelta(minutes=20), 0.29),
         ),
         trades=(
-            TradePoint(KICKOFF + timedelta(minutes=30), 0.28, "SELL", 10.0, "low"),
+            TradePoint(KICKOFF + timedelta(minutes=30), 0.28, "BUY", 10.0, "low"),
         ),
     )
     leg = LegResult(
@@ -281,10 +379,10 @@ def test_score_chart_labels_price_that_never_crosses_target_as_not_hit():
     )
 
     assert view.status_code == "not_hit"
-    assert "首个达标 SELL" not in {trace.name for trace in view.figure.data}
+    assert "首个达标 BUY taker" not in {trace.name for trace in view.figure.data}
 
 
-def test_score_chart_labels_one_hundred_percent_target_as_immediate():
+def test_score_chart_one_hundred_percent_without_buy_is_not_immediate():
     market = MarketBacktestData(
         market_id="market-1-1",
         score="1-1",
@@ -299,11 +397,11 @@ def test_score_chart_labels_one_hundred_percent_target_as_immediate():
         entry_price=0.20,
         shares=50.0,
         target_price=0.20,
-        exit_type="take_profit",
-        exit_time=ENTRY,
-        exit_price=0.20,
-        proceeds=10.0,
-        pnl=0.0,
+        exit_type="settlement",
+        exit_time=FINISHED,
+        exit_price=0.0,
+        proceeds=0.0,
+        pnl=-10.0,
     )
 
     view = build_score_chart(
@@ -314,9 +412,9 @@ def test_score_chart_labels_one_hundred_percent_target_as_immediate():
         compact=False,
     )
 
-    assert view.status_code == "immediate"
-    assert view.status_label == "买入即达到目标"
-    assert "首个达标 SELL" not in {trace.name for trace in view.figure.data}
+    assert view.status_code == "curve_only"
+    assert view.status_label == "CLOB 参考价曾越线，但无达标 BUY taker"
+    assert "首个达标 BUY taker" not in {trace.name for trace in view.figure.data}
 
 
 def test_score_chart_keeps_unreachable_target_visible_above_one_dollar():
@@ -413,11 +511,11 @@ def test_score_chart_names_the_selected_no_outcome():
         entry_price=0.80,
         shares=12.5,
         target_price=0.80,
-        exit_type="take_profit",
-        exit_time=ENTRY,
-        exit_price=0.80,
-        proceeds=10.0,
-        pnl=0.0,
+        exit_type="settlement",
+        exit_time=FINISHED,
+        exit_price=1.0,
+        proceeds=12.5,
+        pnl=2.5,
     )
 
     view = build_score_chart(
@@ -428,5 +526,5 @@ def test_score_chart_names_the_selected_no_outcome():
         compact=False,
     )
 
-    assert view.figure.data[0].name == "1-1 No 价格"
+    assert view.figure.data[0].name == "1-1 No CLOB 参考价"
     assert view.figure.layout.title.text == "1-1 No 盘口单价走势"
