@@ -58,7 +58,7 @@ def test_score_chart_keeps_post_final_prices_through_market_close():
     )
 
     traces = {trace.name: trace for trace in view.figure.data}
-    assert tuple(traces["1-1 价格"].y) == (0.10, None, 0.995, None, 0.9995)
+    assert tuple(traces["1-1 Yes 价格"].y) == (0.10, None, 0.995, None, 0.9995)
     assert "真实 SELL" not in traces
     assert view.status_code == "not_hit"
     assert view.figure.layout.xaxis.range[1] == CLOSED_TIME.astimezone(SHANGHAI)
@@ -107,7 +107,7 @@ def test_score_chart_filters_to_backtest_window_and_marks_verified_sell_hit():
     )
 
     traces = {trace.name: trace for trace in view.figure.data}
-    assert tuple(traces["1-0 价格"].y) == (0.10, None, 0.35)
+    assert tuple(traces["1-0 Yes 价格"].y) == (0.10, None, 0.35)
     assert tuple(traces["真实 SELL"].y) == (0.32,)
     assert tuple(traces["首个达标 SELL"].y) == (0.32,)
     assert tuple(traces["回测退出"].y) == (0.30,)
@@ -155,7 +155,9 @@ def test_score_chart_marks_minutes_and_breaks_at_neutral_or_missing_minutes():
         compact=False,
     )
 
-    price_trace = next(trace for trace in view.figure.data if trace.name == "1-1 价格")
+    price_trace = next(
+        trace for trace in view.figure.data if trace.name == "1-1 Yes 价格"
+    )
     assert price_trace.mode == "lines+markers"
     assert tuple(price_trace.y) == (0.20, None, 0.30, None, 0.40)
     assert all(value not in (0.4995, 0.5, 0.5005) for value in price_trace.y)
@@ -392,3 +394,39 @@ def test_compact_score_chart_reduces_chrome_for_paginated_overview():
     assert view.figure.layout.dragmode == "pan"
     assert view.figure.layout.xaxis.title.text is None
     assert "title" not in view.figure.to_plotly_json()["layout"]
+
+
+def test_score_chart_names_the_selected_no_outcome():
+    market = MarketBacktestData(
+        market_id="market-1-1",
+        score="1-1",
+        outcome_label="No",
+        token_id="no-token-1-1",
+        settlement_value=1.0,
+        prices=(PricePoint(ENTRY, 0.80),),
+    )
+    leg = LegResult(
+        score="1-1",
+        outcome_label="No",
+        stake=10.0,
+        entry_time=ENTRY,
+        entry_price=0.80,
+        shares=12.5,
+        target_price=0.80,
+        exit_type="take_profit",
+        exit_time=ENTRY,
+        exit_price=0.80,
+        proceeds=10.0,
+        pnl=0.0,
+    )
+
+    view = build_score_chart(
+        market,
+        leg,
+        kickoff=KICKOFF,
+        finished=FINISHED,
+        compact=False,
+    )
+
+    assert view.figure.data[0].name == "1-1 No 价格"
+    assert view.figure.layout.title.text == "1-1 No 盘口单价走势"

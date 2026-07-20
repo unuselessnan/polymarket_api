@@ -10,7 +10,7 @@
 ## Non-negotiable data contract
 
 - Read market metadata, token mappings, histories, and trades only from official Polymarket APIs.
-- Verify that every exact-score series uses the Gamma/CLOB token whose outcome is `Yes`.
+- Verify that every exact-score series uses the official Gamma/CLOB token for its configured `Yes` or `No` outcome. Default to `Yes`; never synthesize `No` prices from `Yes` history.
 - Do not persist API market, price, trade, or synchronization data in SQLite or another local data store. Session memory is allowed and must be discarded with the Streamlit session.
 - Request CLOB history with `fidelity=1`. This is one-minute accuracy, not a guarantee that every wall-clock minute has a returned point.
 - Preserve official timestamps. Within one UTC minute keep only the latest returned point.

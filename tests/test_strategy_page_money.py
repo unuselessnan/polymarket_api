@@ -103,8 +103,8 @@ def test_user_facing_frames_and_curve_hide_floating_point_tail():
 
     assert competition.iloc[0, 5] == 0.0
     assert competition.iloc[0, 6] == 0.0
-    assert score.iloc[0, 5] == 0.0
-    assert score.iloc[0, 6] == 0.0
+    assert score.iloc[0]["分腿总盈亏"] == 0.0
+    assert score.iloc[0]["分腿平均盈亏"] == 0.0
     assert detail.iloc[0]["实际投入"] == 10.0
     assert detail.iloc[0]["分腿盈亏"] == 0.0
     assert detail.iloc[0]["整场投入"] == 10.0
@@ -112,6 +112,24 @@ def test_user_facing_frames_and_curve_hide_floating_point_tail():
     assert detail.iloc[0]["购买单价"] == 0.1
     assert detail.iloc[0]["预期卖出单价"] == 0.3
     assert tuple(figure.data[0].y) == (0.0,)
+
+
+def test_user_facing_frames_identify_the_selected_outcome():
+    report = tiny_pnl_report()
+    leg = replace(report.matches[0].legs[0], outcome_label="No")
+    result = replace(report.matches[0], legs=(leg,))
+    score_summary = replace(report.score_summaries[0], outcome_label="No")
+    report = replace(report, matches=(result,), score_summaries=(score_summary,))
+
+    score = strategy_page._score_frame(report)
+    detail = strategy_page._match_detail_frame(report)
+    summary = strategy_page._match_summary_frame(report)
+    legs = strategy_page._match_leg_frame(result)
+
+    assert score.iloc[0]["方向"] == "No"
+    assert detail.iloc[0]["方向"] == "No"
+    assert summary.iloc[0]["已买入比分"] == "1-1 No"
+    assert legs.iloc[0]["方向"] == "No"
 
 
 def test_match_summary_frame_keeps_one_row_per_match_with_all_bought_scores():
@@ -131,7 +149,7 @@ def test_match_summary_frame_keeps_one_row_per_match_with_all_bought_scores():
 
     assert len(frame) == 1
     assert frame.iloc[0]["比赛"] == "Côte d'Ivoire vs. Norway"
-    assert frame.iloc[0]["已买入比分"] == "1-1、0-0"
+    assert frame.iloc[0]["已买入比分"] == "1-1 Yes、0-0 Yes"
     assert frame.iloc[0]["整场投入"] == 15.0
     assert frame.iloc[0]["整场盈亏"] == -1.0
     assert tuple(frame.columns) == (
@@ -161,6 +179,7 @@ def test_match_leg_frame_preserves_per_score_purchase_exit_and_pnl_fields():
     assert frame.iloc[0]["分腿盈亏"] == 0.0
     assert tuple(frame.columns) == (
         "比分",
+        "方向",
         "实际投入",
         "购买时间",
         "购买单价",

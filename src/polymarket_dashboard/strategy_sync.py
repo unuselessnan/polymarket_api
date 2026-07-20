@@ -9,7 +9,12 @@ from datetime import UTC, datetime, time, timedelta
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
-from .backtest import BacktestConfig, MarketBacktestData, MatchBacktestData
+from .backtest import (
+    BacktestConfig,
+    MarketBacktestData,
+    MatchBacktestData,
+    OutcomeLabel,
+)
 from .dashboard import EXACT_SCORE_PATTERN
 from .history import HistoryFetchResult
 from .models import EventGroup, MarketInfo, MarketSeries
@@ -103,9 +108,12 @@ def _date_bounds(config: BacktestConfig) -> tuple[datetime | None, datetime | No
 def sync_scope_key(config: BacktestConfig) -> str:
     competitions = ",".join(sorted(config.competition_ids))
     scores = ",".join(config.selected_scores)
+    outcomes = ",".join(
+        f"{score}:{config.outcome_for_score(score)}" for score in config.selected_scores
+    )
     start = config.start_date.isoformat() if config.start_date else ""
     end = config.end_date.isoformat() if config.end_date else ""
-    return f"{competitions}|{config.date_mode}|{start}|{end}|{scores}"
+    return f"{competitions}|{config.date_mode}|{start}|{end}|{scores}|{outcomes}"
 
 
 def _score_market(markets: tuple[MarketInfo, ...], score: str) -> MarketInfo | None:
@@ -118,20 +126,22 @@ def _score_market(markets: tuple[MarketInfo, ...], score: str) -> MarketInfo | N
     return None
 
 
-def _yes_outcome_index(market: MarketInfo) -> int:
+def _outcome_index(market: MarketInfo, outcome_label: OutcomeLabel) -> int:
     indexes = [
         index
         for index, outcome in enumerate(market.outcomes)
-        if outcome.strip().casefold() == "yes"
+        if outcome.strip().casefold() == outcome_label.casefold()
     ]
     if len(indexes) != 1:
         raise ValueError(
-            f"Market {market.id} must have exactly one Yes outcome; got {market.outcomes!r}"
+            f"Market {market.id} must have exactly one {outcome_label} outcome; "
+            f"got {market.outcomes!r}"
         )
     index = indexes[0]
     if index not in market.available_outcome_indexes:
         raise ValueError(
-            f"Market {market.id} Yes outcome is unavailable: {market.unavailable_reason}"
+            f"Market {market.id} {outcome_label} outcome is unavailable: "
+            f"{market.unavailable_reason}"
         )
     return index
 
@@ -140,7 +150,7 @@ def _settlement_value(market: MarketInfo, outcome_index: int) -> float | None:
     if not market.closed or not market.outcome_prices:
         return None
     if outcome_index >= len(market.outcome_prices):
-        raise ValueError(f"Market {market.id} is missing the Yes settlement price")
+        raise ValueError(f"Market {market.id} is missing the selected settlement price")
     value = float(market.outcome_prices[outcome_index])
     return value if value in (0.0, 1.0) else None
 
@@ -208,7 +218,7 @@ class StrategyDataService:
     def _complete_exact_group(
         self,
         exact: EventGroup,
-        selected_scores: tuple[str, ...],
+        config: BacktestConfig,
     ) -> EventGroup:
         """Fetch and validate the authoritative exact-score event for this request."""
         payload = self.gamma_client.get_event_by_id(exact.id)
@@ -217,10 +227,10 @@ class StrategyDataService:
         refreshed = EventGroup.from_api(payload)
         if not refreshed.has_market_type("soccer_exact_score"):
             raise ValueError(f"Gamma event detail {exact.id} has no exact-score markets")
-        for score in selected_scores:
+        for score in config.selected_scores:
             market = _score_market(refreshed.markets, score)
             if market is not None:
-                _yes_outcome_index(market)
+                _outcome_index(market, config.outcome_for_score(score))
         return refreshed
 
     def load_competitions(
@@ -325,7 +335,7 @@ class StrategyDataService:
             if exact is None or root.start_time is None:
                 continue
             used_exact_ids.add(exact.id)
-            exact = self._complete_exact_group(exact, config.selected_scores)
+            exact = self._complete_exact_group(exact, config)
             competition = next(
                 (
                     item
@@ -353,8 +363,8 @@ class StrategyDataService:
                 for score in config.selected_scores
                 if (market := _score_market(exact.markets, score)) is not None
             }
-            yes_indexes = {
-                score: _yes_outcome_index(market)
+            outcome_indexes = {
+                score: _outcome_index(market, config.outcome_for_score(score))
                 for score, market in typed_markets.items()
             }
             series = [
@@ -364,9 +374,9 @@ class StrategyDataService:
                     event_title=exact.title,
                     market_type="soccer_exact_score",
                     label=score,
-                    outcome_index=yes_indexes[score],
-                    outcome_label="Yes",
-                    token_id=market.token_ids[yes_indexes[score]],
+                    outcome_index=outcome_indexes[score],
+                    outcome_label=config.outcome_for_score(score),
+                    token_id=market.token_ids[outcome_indexes[score]],
                     condition_id=market.condition_id,
                     closed_time=market.closed_time,
                 )
@@ -466,9 +476,10 @@ class StrategyDataService:
                         score=item.label,
                         token_id=item.token_id,
                         settlement_value=_settlement_value(
-                            market, yes_indexes[item.label]
+                            market, outcome_indexes[item.label]
                         ),
                         prices=history_result.histories.get(item.token_id, ()),
+                        outcome_label=item.outcome_label,
                         closed_time=market.closed_time,
                         history_complete=history_ok and (not ended or market.closed),
                         trades=trade_result.trades.get(item.token_id, ()),

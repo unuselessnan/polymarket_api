@@ -195,7 +195,7 @@ def test_match_detail_content_pages_to_remaining_score_and_updates_controls():
 def test_match_detail_content_opens_one_enlarged_score_and_returns_to_overview():
     app = AppTest.from_string(_detail_content_script(), default_timeout=10).run()
 
-    _by_label(app.button, "放大 0-0").click()
+    _by_label(app.button, "放大 0-0 Yes").click()
     app.run()
 
     assert not app.exception
@@ -215,7 +215,7 @@ def test_match_detail_content_returns_to_the_same_page_after_zooming_page_two():
 
     _by_label(app.button, "下一页").click()
     app.run()
-    _by_label(app.button, "放大 2-0").click()
+    _by_label(app.button, "放大 2-0 Yes").click()
     app.run()
 
     assert not app.exception
@@ -347,6 +347,7 @@ class FakeService:
         st.session_state["fake_sync_calls"] += 1
         st.session_state["last_strategy_mode"] = config.strategy_mode
         st.session_state["last_selected_scores"] = config.selected_scores
+        st.session_state["last_selected_outcomes"] = config.selected_outcomes
         st.session_state["last_total_stake"] = config.total_match_stake
         report = SyncReport(
             discovered_matches=1, updated_matches=0,
@@ -373,14 +374,22 @@ def test_strategy_page_exposes_seventeen_scores_linked_budgets_and_long_results(
     assert not app.exception
     assert [item.label for item in app.multiselect] == ["赛事"]
     assert app.multiselect[0].value == []
-    assert [item.label for item in app.radio] == ["资金策略", "日期范围"]
+    assert [item.label for item in app.radio[:2]] == ["资金策略", "日期范围"]
+    outcome_radios = [item for item in app.radio if item.label.endswith(" 方向")]
+    assert len(outcome_radios) == 17
+    assert all(item.value == "Yes" for item in outcome_radios)
     assert len(app.checkbox) == 17
-    score_rows = [
-        item
-        for item in app.get("flex_container")
-        if [child.type for child in item.children.values()]
-        == ["checkbox", "number_input"]
-    ]
+    score_rows = []
+    for item in app.get("flex_container"):
+        columns = list(item.children.values())
+        if [child.type for child in columns] != ["column", "column", "column"]:
+            continue
+        nested_types = [
+            [grandchild.type for grandchild in column.children.values()]
+            for column in columns
+        ]
+        if nested_types == [["checkbox"], ["radio"], ["number_input"]]:
+            score_rows.append(item)
     assert len(score_rows) == 17
     assert {item.label for item in app.checkbox if item.value} == {"1-1"}
     assert _by_label(app.checkbox, "其他比分")
@@ -403,7 +412,9 @@ def test_strategy_page_exposes_seventeen_scores_linked_budgets_and_long_results(
     assert _by_label(app.number_input, "平均每比分投入（$）").value == 60.0
 
     _by_label(app.checkbox, "0-0").set_value(True)
+    _by_label(app.radio, "0-0 方向").set_value("No")
     app.run()
+    assert _by_label(app.radio, "0-0 方向").value == "No"
     assert _by_label(app.number_input, "平均每比分投入（$）").value == 60.0
     assert _by_label(app.number_input, "本场总投入（$）").value == 120.0
 
@@ -418,6 +429,10 @@ def test_strategy_page_exposes_seventeen_scores_linked_budgets_and_long_results(
     assert app.session_state["fake_sync_calls"] == 1
     assert app.session_state["last_strategy_mode"] == "equal_payout"
     assert app.session_state["last_selected_scores"] == ("0-0", "1-1")
+    assert app.session_state["last_selected_outcomes"] == (
+        ("0-0", "No"),
+        ("1-1", "Yes"),
+    )
     assert app.session_state["last_total_stake"] == 120.0
     assert "strategy_auto_scope" not in app.session_state
     assert len(app.metric) == 8

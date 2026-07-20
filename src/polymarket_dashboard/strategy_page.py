@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
+from typing import cast
 
 import pandas as pd
 import plotly.graph_objects as go
@@ -20,6 +21,7 @@ from .backtest import (
     MarketBacktestData,
     MatchBacktestData,
     MatchResult,
+    OutcomeLabel,
     run_backtest,
 )
 from .chart import SHANGHAI
@@ -34,6 +36,7 @@ from .strategy_sync import (
 )
 
 SCORE_ENABLED_KEY = "strategy_score_enabled::"
+SCORE_OUTCOME_KEY = "strategy_score_outcome::"
 TAKE_PROFIT_KEY = "strategy_take_profit::"
 DEFAULT_STRATEGY_COMPETITION_ID = "10188"
 DEFAULT_STRATEGY_SCORES = ("1-1",)
@@ -66,6 +69,10 @@ def _score_label(score: str) -> str:
     return "其他比分" if score == "other" else score
 
 
+def _score_outcome_label(score: str, outcome_label: OutcomeLabel) -> str:
+    return f"{_score_label(score)} {outcome_label}"
+
+
 def _money_for_display(value: float | None) -> float | None:
     if value is None:
         return None
@@ -82,6 +89,21 @@ def _selected_scores_from_state() -> tuple[str, ...]:
         score
         for score in EXACT_SCORE_KEYS
         if st.session_state.get(f"{SCORE_ENABLED_KEY}{score}", False)
+    )
+
+
+def _selected_outcomes_from_state(
+    selected_scores: tuple[str, ...],
+) -> tuple[tuple[str, OutcomeLabel], ...]:
+    return tuple(
+        (
+            score,
+            cast(
+                OutcomeLabel,
+                st.session_state.get(f"{SCORE_OUTCOME_KEY}{score}", "Yes"),
+            ),
+        )
+        for score in selected_scores
     )
 
 
@@ -115,6 +137,7 @@ def _initialize_strategy_state() -> None:
         st.session_state.setdefault(
             f"{SCORE_ENABLED_KEY}{score}", score in DEFAULT_STRATEGY_SCORES
         )
+        st.session_state.setdefault(f"{SCORE_OUTCOME_KEY}{score}", "Yes")
         st.session_state.setdefault(f"{TAKE_PROFIT_KEY}{score}", 300.0)
     st.session_state.setdefault("strategy_average_stake", 10.0)
     st.session_state.setdefault(
@@ -217,6 +240,7 @@ def _score_frame(report: BacktestReport) -> pd.DataFrame:
             {
                 "赛事": item.competition_title,
                 "比分": _score_label(item.score),
+                "方向": item.outcome_label,
                 "有效腿数": item.matches,
                 "止盈次数": item.take_profit_hits,
                 "止盈触发率": item.take_profit_rate * 100,
@@ -246,6 +270,7 @@ def _match_detail_frame(report: BacktestReport) -> pd.DataFrame:
                     else "等预期投入"
                 ),
                 "比分": _score_label(leg.score),
+                "方向": leg.outcome_label,
                 "实际投入": _money_for_display(leg.stake),
                 "购买时间": _format_time(leg.entry_time),
                 "购买单价": _price_for_display(leg.entry_price),
@@ -274,7 +299,9 @@ def _match_summary_record(result: MatchResult) -> dict[str, str | float]:
         "资金策略": (
             "等量投入" if result.strategy_mode == "equal_stake" else "等预期投入"
         ),
-        "已买入比分": "、".join(_score_label(leg.score) for leg in result.legs),
+        "已买入比分": "、".join(
+            _score_outcome_label(leg.score, leg.outcome_label) for leg in result.legs
+        ),
         "整场投入": _money_for_display(result.invested) or 0.0,
         "整场盈亏": _money_for_display(result.pnl) or 0.0,
         "整场 ROI": result.roi * 100,
@@ -317,6 +344,7 @@ def _match_leg_frame(result: MatchResult) -> pd.DataFrame:
         [
             {
                 "比分": _score_label(leg.score),
+                "方向": leg.outcome_label,
                 "实际投入": _money_for_display(leg.stake),
                 "购买时间": _format_time(leg.entry_time),
                 "购买单价": _price_for_display(leg.entry_price),
@@ -400,7 +428,10 @@ def _render_match_detail_content(
                 view.figure,
                 width="stretch",
                 config={"displaylogo": False, "scrollZoom": True},
-                key=f"strategy_detail_large::{result.match_id}::{selected_leg.score}",
+                key=(
+                    f"strategy_detail_large::{result.match_id}::"
+                    f"{selected_leg.score}::{selected_leg.outcome_label}"
+                ),
             )
             if view.status_code in {"sell_hit", "immediate"}:
                 st.success(view.status_label)
@@ -422,7 +453,10 @@ def _render_match_detail_content(
                     columns, visible_legs[row_start : row_start + 2], strict=False
                 ):
                     with column:
-                        st.markdown(f"##### {_score_label(leg.score)}")
+                        leg_label = _score_outcome_label(
+                            leg.score, leg.outcome_label
+                        )
+                        st.markdown(f"##### {leg_label}")
                         market = markets_by_score.get(leg.score)
                         if market is None:
                             st.warning("本次 API 数据中缺少该比分盘口，无法绘图。")
@@ -441,13 +475,16 @@ def _render_match_detail_content(
                                 config={"displayModeBar": False},
                                 key=(
                                     f"strategy_detail_chart::{result.match_id}::"
-                                    f"{leg.score}"
+                                    f"{leg.score}::{leg.outcome_label}"
                                 ),
                             )
                             st.caption(view.status_label)
                         st.button(
-                            f"放大 {_score_label(leg.score)}",
-                            key=f"strategy_detail_zoom::{result.match_id}::{leg.score}",
+                            f"放大 {leg_label}",
+                            key=(
+                                f"strategy_detail_zoom::{result.match_id}::"
+                                f"{leg.score}::{leg.outcome_label}"
+                            ),
                             disabled=market is None,
                             on_click=st.session_state.__setitem__,
                             args=(DETAIL_SCORE_KEY, leg.score),
@@ -545,7 +582,8 @@ def render_strategy_page(
     st.caption(
         "数据在点击同步时从 Polymarket 官方 API 直取，仅保留在当前页面会话；"
         "从 17 个比分配置项中自由选择，各腿独立止盈。高于 100% 的目标必须有"
-        "实际 Yes 卖出成交验证，100% 在买入点即时退出。买入仍使用 CLOB 参考价，"
+        "所选 outcome 的实际 SELL 成交验证，100% 在买入点即时退出。买入仍使用 "
+        "CLOB 参考价，"
         "结果不含手续费、点差和滑点。"
     )
     st.caption(
@@ -609,31 +647,46 @@ def render_strategy_page(
 
     st.markdown("#### 比分盘口与独立止盈")
     st.caption(
-        "勾选参与策略的比分；多个比分可各自止盈，高于 100% 时 CLOB 中间价"
-        "跳点不会被当成成交。未选比分保留止盈参数但不参与同步或回测。"
+        "勾选参与策略的比分，并为每行选择官方 Yes 或 No token；多个比分可各自"
+        "止盈，高于 100% 时 CLOB 中间价跳点不会被当成成交。未选比分保留方向"
+        "与止盈参数，但不参与同步或回测。"
     )
+    score_header = st.columns(
+        [1.0, 1.4, 3.0], vertical_alignment="bottom", gap="medium"
+    )
+    for column, title in zip(
+        score_header, ("比分", "方向", "止盈（%）"), strict=True
+    ):
+        column.markdown(f"**{title}**")
     for score in EXACT_SCORE_KEYS:
         label = _score_label(score)
-        score_row = st.container(
-            key=f"strategy_score_row::{score}",
-            horizontal=True,
+        score_row = st.columns(
+            [1.0, 1.4, 3.0],
             vertical_alignment="bottom",
             gap="medium",
         )
-        score_row.checkbox(
+        score_row[0].checkbox(
             label,
             key=f"{SCORE_ENABLED_KEY}{score}",
             on_change=_score_selection_changed,
-            width=110,
         )
-        score_row.number_input(
+        score_row[1].radio(
+            f"{label} 方向",
+            options=("Yes", "No"),
+            horizontal=True,
+            key=f"{SCORE_OUTCOME_KEY}{score}",
+            label_visibility="collapsed",
+        )
+        score_row[2].number_input(
             f"{label} 止盈（%）",
             min_value=100.0,
             step=10.0,
             key=f"{TAKE_PROFIT_KEY}{score}",
+            label_visibility="collapsed",
         )
 
     selected_scores = _selected_scores_from_state()
+    selected_outcomes = _selected_outcomes_from_state(selected_scores)
     average_column, total_column = st.columns(2)
     average_column.number_input(
         "平均每比分投入（$）",
@@ -667,6 +720,7 @@ def render_strategy_page(
                 "equal_stake" if strategy_choice == "等量投入" else "equal_payout"
             ),
             selected_scores=selected_scores,
+            selected_outcomes=selected_outcomes,
             total_match_stake=float(st.session_state["strategy_total_stake"]),
             take_profit_percentages=tuple(
                 (
