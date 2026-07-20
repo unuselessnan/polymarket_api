@@ -562,3 +562,82 @@ def test_strategy_page_hides_old_sync_audit_after_outcome_changes():
     assert not any(item.value.startswith("官方 API 直取 ") for item in app.caption)
     assert not app.metric
     assert any("尚未获取官方 API 数据" in item.value for item in app.info)
+
+
+def test_strategy_page_clears_stale_results_when_auto_refresh_fails():
+    script = _strategy_results_script().replace(
+        'st.session_state["fake_sync_calls"] += 1\n'
+        '        st.session_state["last_strategy_mode"] = config.strategy_mode',
+        'st.session_state["fake_sync_calls"] += 1\n'
+        '        if st.session_state["fake_sync_calls"] > 1:\n'
+        '            raise RuntimeError("refresh failed")\n'
+        '        st.session_state["last_strategy_mode"] = config.strategy_mode',
+    ).replace(
+        "failed_tokens=0, failed_batches=0,",
+        "failed_tokens=1, failed_batches=1,",
+    )
+    app = AppTest.from_string(script, default_timeout=10).run()
+    app.multiselect[0].set_value(["世界杯（FIFA World Cup）"])
+    app.run()
+    _by_label(app.button, "同步并回测").click()
+    app.run()
+
+    assert app.session_state["fake_sync_calls"] == 1
+    assert app.metric
+    assert "strategy_auto_scope" in app.session_state
+
+    app.session_state["strategy_last_auto_sync"] = datetime(
+        2026, 7, 17, 7, 58, tzinfo=UTC
+    )
+    app.run()
+
+    assert app.session_state["fake_sync_calls"] == 2
+    assert "strategy_dataset" not in app.session_state
+    assert "strategy_sync_report" not in app.session_state
+    assert not app.metric
+    assert any("自动更新失败" in item.value for item in app.warning)
+
+
+def test_strategy_page_replaces_results_when_auto_refresh_succeeds():
+    script = _strategy_results_script().replace(
+        "failed_tokens=0, failed_batches=0,",
+        'failed_tokens=1 if st.session_state["fake_sync_calls"] == 1 else 0, '
+        'failed_batches=1 if st.session_state["fake_sync_calls"] == 1 else 0,',
+    ).replace(
+        'matches=(\n'
+        '                make_match("match-1", "Brazil vs. Norway", kickoff),\n'
+        '                make_match("match-2", "France vs. Spain", kickoff + timedelta(days=1)),\n'
+        '            ),',
+        'matches=(make_match(\n'
+        '                f"match-{st.session_state[\'fake_sync_calls\']}",\n'
+        '                f"Call {st.session_state[\'fake_sync_calls\']}",\n'
+        '                kickoff,\n'
+        '            ),),',
+    )
+    app = AppTest.from_string(script, default_timeout=10).run()
+    app.multiselect[0].set_value(["世界杯（FIFA World Cup）"])
+    app.run()
+    _by_label(app.button, "同步并回测").click()
+    app.run()
+
+    assert app.session_state["fake_sync_calls"] == 1
+    assert any(
+        button.key == "strategy_match_detail::match-1"
+        for button in app.button
+    )
+
+    app.session_state["strategy_last_auto_sync"] = datetime(
+        2026, 7, 17, 7, 58, tzinfo=UTC
+    )
+    app.run()
+
+    assert app.session_state["fake_sync_calls"] == 2
+    assert "strategy_auto_scope" not in app.session_state
+    assert any(
+        button.key == "strategy_match_detail::match-2"
+        for button in app.button
+    )
+    assert not any(
+        button.key == "strategy_match_detail::match-1"
+        for button in app.button
+    )

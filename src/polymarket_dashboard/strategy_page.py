@@ -771,6 +771,7 @@ def render_strategy_page(
                     dataset = service.fetch_dataset(config, now=now)
                 st.session_state["strategy_dataset"] = dataset
                 st.session_state["strategy_sync_report"] = dataset.report
+                st.session_state.pop("strategy_auto_error", None)
                 if _needs_auto_retry(dataset.report, open_matches=dataset.open_matches):
                     st.session_state["strategy_auto_scope"] = sync_scope_key(config)
                     st.session_state["strategy_last_auto_sync"] = now
@@ -780,6 +781,7 @@ def render_strategy_page(
             except Exception as error:  # noqa: BLE001 - never fall back to stale data
                 st.session_state.pop("strategy_dataset", None)
                 st.session_state.pop("strategy_sync_report", None)
+                st.session_state.pop("strategy_auto_error", None)
                 st.session_state["strategy_auto_scope"] = sync_scope_key(config)
                 st.session_state["strategy_last_auto_sync"] = now
                 st.error(f"同步失败：{error}")
@@ -811,17 +813,24 @@ def render_strategy_page(
             st.session_state["strategy_dataset"] = dataset
             st.session_state["strategy_sync_report"] = report
             st.session_state["strategy_last_auto_sync"] = refresh_now
-            st.caption(f"自动更新：{_sync_caption(report)}")
+            st.session_state.pop("strategy_auto_error", None)
             if not _needs_auto_retry(report, open_matches=dataset.open_matches):
                 st.session_state.pop("strategy_auto_scope", None)
                 st.session_state.pop("strategy_last_auto_sync", None)
-                st.rerun()
+            st.rerun()
         except Exception as error:  # noqa: BLE001 - never retain stale API data
             st.session_state.pop("strategy_dataset", None)
             st.session_state.pop("strategy_sync_report", None)
-            st.warning(f"自动更新失败，当前不展示旧数据：{error}")
+            st.session_state["strategy_last_auto_sync"] = refresh_now
+            st.session_state["strategy_auto_error"] = str(error)
+            st.rerun()
 
     refresh_open_matches()
+
+    auto_error = st.session_state.pop("strategy_auto_error", None)
+    if auto_error:
+        st.warning(f"自动更新失败，当前不展示旧数据：{auto_error}")
+    dataset = st.session_state.get("strategy_dataset")
 
     if config is None:
         st.info("选择赛事和比分后，点击“同步并回测”从官方 API 获取数据。")
