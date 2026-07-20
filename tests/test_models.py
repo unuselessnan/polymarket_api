@@ -66,4 +66,5 @@ def test_market_info_marks_disabled_order_book_unavailable():
 def test_market_info_rejects_missing_or_invalid_tick_size():
     assert MarketInfo.from_api(market_payload(orderPriceMinTickSize=None)).min_tick_size is None
     assert MarketInfo.from_api(market_payload(orderPriceMinTickSize=0)).min_tick_size is None
-    assert MarketInfo.from_api(market_payload(orderPriceMinTickSize="invalid")).min_tick_size is None
+    invalid = MarketInfo.from_api(market_payload(orderPriceMinTickSize="invalid"))
+    assert invalid.min_tick_size is None
