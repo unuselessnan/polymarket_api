@@ -6,6 +6,7 @@
 - Single-token history: https://docs.polymarket.com/api-reference/markets/get-prices-history
 - Batch history: https://docs.polymarket.com/api-reference/markets/get-batch-prices-history
 - Data API trades: https://docs.polymarket.com/api-reference/core/get-trades-for-a-user-or-markets
+- CLOB order rules: https://docs.polymarket.com/trading/orders/overview
 - Market WebSocket: https://docs.polymarket.com/market-data/websocket/market-channel
 
 ## Non-negotiable data contract
@@ -19,6 +20,6 @@
 - If a minute has no accepted official point, keep it missing and break the chart line.
 - A strategy entry requires an accepted point in the configured entry minute. Do not borrow a price from another minute.
 - Treat `/prices-history` values as official historical reference prices, not guaranteed executable prices.
-- Model take profit as a resting maker SELL on the selected outcome token. Round the requested target upward to Gamma's positive official tick; a selected-token Data API `BUY` taker at or above that legal limit is the only execution proof, including for a 100% target.
+- Model take profit as a resting maker SELL on the selected outcome token. Round the requested target upward to Gamma's positive official tick; the highest legal order price is `1 - tick`, and targets above it are unreachable. A selected-token Data API `BUY` taker at or above a reachable legal limit is the only execution proof, including for a 100% target.
 - For execution charts, aggregate accepted BUY takers by UTC minute into exact low/high/count/size ranges. Keep missing execution minutes absent and split the range band; never interpolate or forward-fill it.
 - API failures must be visible to the user. Never silently fall back to stale or locally persisted data.

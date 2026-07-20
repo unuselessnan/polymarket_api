@@ -8,7 +8,13 @@ from typing import Literal
 
 import plotly.graph_objects as go
 
-from .backtest import LegResult, MarketBacktestData
+from .backtest import (
+    LegResult,
+    MarketBacktestData,
+    limit_price_is_unreachable,
+    maximum_legal_limit_price,
+    price_reaches_limit,
+)
 from .chart import SHANGHAI, is_neutral_price, minute_trace_values
 from .models import TradePoint
 
@@ -90,19 +96,47 @@ def _status(
     *,
     finished: datetime,
 ) -> tuple[ChartStatusCode, str]:
-    if leg.target_price > 1 + 1e-12:
+    maximum_price = maximum_legal_limit_price(market.min_tick_size)
+    if limit_price_is_unreachable(leg.target_price, market.min_tick_size):
+        if maximum_price is not None:
+            return (
+                "unreachable",
+                f"目标高于合法上限 ${float(maximum_price):.4f}，无法挂单",
+            )
         return "unreachable", "目标高于 $1，无法成交"
     if leg.exit_type == "take_profit":
         return "limit_filled", "BUY taker 已触发 maker SELL 限价"
     crossed = any(
         leg.entry_time <= point.timestamp_utc <= finished
         and not is_neutral_price(point.probability)
-        and point.probability + 1e-12 >= leg.target_price
+        and price_reaches_limit(point.probability, leg.target_price)
         for point in market.prices
     )
     if crossed:
         return "curve_only", "CLOB 参考价曾越线，但无达标 BUY taker"
     return "not_hit", "未出现达标 BUY taker"
+
+
+def _target_annotation(market: MarketBacktestData, leg: LegResult) -> str:
+    maximum_price = maximum_legal_limit_price(market.min_tick_size)
+    if limit_price_is_unreachable(leg.target_price, market.min_tick_size):
+        if maximum_price is not None:
+            return (
+                f"maker SELL 限价 ${leg.target_price:.4f}"
+                f"（超出合法上限 ${float(maximum_price):.4f}）"
+            )
+        return f"maker SELL 限价 ${leg.target_price:.4f}（超出盘口可成交上限）"
+
+    requested_target = leg.requested_target_price
+    if (
+        requested_target is not None
+        and abs(requested_target - leg.target_price) > 1e-12
+    ):
+        return (
+            f"maker SELL 限价 ${leg.target_price:.4f}"
+            f"（理论 ${requested_target:.4f}，按 tick 向上取整）"
+        )
+    return f"maker SELL 限价 ${leg.target_price:.4f}"
 
 
 def build_score_chart(
@@ -143,7 +177,7 @@ def build_score_chart(
         (
             trade
             for trade in sorted(buys, key=lambda item: item.timestamp_utc)
-            if trade.price + 1e-12 >= leg.target_price
+            if price_reaches_limit(trade.price, leg.target_price)
         ),
         None,
     )
@@ -247,24 +281,12 @@ def build_score_chart(
         )
     )
 
-    requested_target = leg.requested_target_price
-    target_annotation = (
-        f"maker SELL 限价 ${leg.target_price:.4f}（超出盘口可成交上限）"
-        if leg.target_price > 1 + 1e-12
-        else (
-            f"maker SELL 限价 ${leg.target_price:.4f}"
-            f"（理论 ${requested_target:.4f}，按 tick 向上取整）"
-            if requested_target is not None
-            and abs(requested_target - leg.target_price) > 1e-12
-            else f"maker SELL 限价 ${leg.target_price:.4f}"
-        )
-    )
     figure.add_hline(
         y=leg.target_price,
         line_color="#0f766e",
         line_dash="dash",
         line_width=1.5,
-        annotation_text=target_annotation,
+        annotation_text=_target_annotation(market, leg),
         annotation_position="top left",
     )
     if leg.entry_time <= kickoff <= chart_end:

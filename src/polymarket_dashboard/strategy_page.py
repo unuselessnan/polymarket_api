@@ -784,8 +784,14 @@ def render_strategy_page(
                 st.session_state["strategy_last_auto_sync"] = now
                 st.error(f"同步失败：{error}")
 
+    dataset = st.session_state.get("strategy_dataset")
     sync_report = st.session_state.get("strategy_sync_report")
-    if isinstance(sync_report, SyncReport):
+    report_matches_scope = (
+        config is not None
+        and isinstance(dataset, StrategyDataset)
+        and dataset.scope_key == sync_scope_key(config)
+    )
+    if report_matches_scope and isinstance(sync_report, SyncReport):
         st.caption(_sync_caption(sync_report))
         if failure_message := _api_failure_message(sync_report):
             st.error(failure_message)
@@ -820,7 +826,6 @@ def render_strategy_page(
     if config is None:
         st.info("选择赛事和比分后，点击“同步并回测”从官方 API 获取数据。")
         return
-    dataset = st.session_state.get("strategy_dataset")
     if not isinstance(dataset, StrategyDataset) or dataset.scope_key != sync_scope_key(config):
         st.info("当前条件尚未获取官方 API 数据，请点击“同步并回测”。")
         return

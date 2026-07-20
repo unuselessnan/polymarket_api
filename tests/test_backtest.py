@@ -332,6 +332,56 @@ def test_limit_sell_uses_first_qualifying_buy_at_tick_rounded_price():
     assert leg.pnl == pytest.approx(1.0)
 
 
+def test_limit_sell_can_fill_at_one_minus_tick():
+    selected = match(
+        market(
+            "1-0",
+            (point(-60, 0.333),),
+            trades=(trade(-10, 0.999),),
+            min_tick_size=0.001,
+        )
+    )
+
+    report = run_backtest(
+        [selected],
+        config(
+            selected_scores=("1-0",),
+            total_match_stake=9.99,
+            take_profit_percentages=targets(**{"1-0": 300}),
+        ),
+    )
+
+    leg = report.matches[0].legs[0]
+    assert leg.target_price == pytest.approx(0.999)
+    assert leg.exit_type == "take_profit"
+
+
+@pytest.mark.parametrize("take_profit", [249.875, 250.0])
+def test_limit_sell_above_one_minus_tick_cannot_fill(take_profit):
+    selected = match(
+        market(
+            "1-0",
+            (point(-60, 0.40),),
+            settlement=0.0,
+            trades=(trade(-10, 1.0),),
+            min_tick_size=0.001,
+        )
+    )
+
+    report = run_backtest(
+        [selected],
+        config(
+            selected_scores=("1-0",),
+            total_match_stake=10.0,
+            take_profit_percentages=targets(**{"1-0": take_profit}),
+        ),
+    )
+
+    leg = report.matches[0].legs[0]
+    assert leg.target_price == pytest.approx(1.0)
+    assert leg.exit_type == "settlement"
+
+
 def test_missing_tick_size_excludes_limit_order_leg():
     selected = match(
         market("1-0", (point(-60, 0.10),), min_tick_size=None)

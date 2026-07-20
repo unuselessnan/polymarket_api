@@ -221,6 +221,33 @@ def _target_percent(config: BacktestConfig, score: str) -> float:
     return dict(config.take_profit_percentages)[score]
 
 
+def maximum_legal_limit_price(min_tick_size: float | None) -> Decimal | None:
+    """Return the highest valid CLOB order price for a known positive tick."""
+    if min_tick_size is None:
+        return None
+    tick = Decimal(str(min_tick_size))
+    if not tick.is_finite() or tick <= 0:
+        return None
+    return Decimal("1") - tick
+
+
+def limit_price_is_unreachable(
+    target_price: float,
+    min_tick_size: float | None,
+) -> bool:
+    """Return whether a target cannot be posted on the market's price grid."""
+    maximum = maximum_legal_limit_price(min_tick_size)
+    target = Decimal(str(target_price))
+    if maximum is None:
+        return target > Decimal("1")
+    return target > maximum
+
+
+def price_reaches_limit(price: float, target_price: float) -> bool:
+    """Compare execution and limit prices without binary-float tolerance."""
+    return Decimal(str(price)) >= Decimal(str(target_price))
+
+
 def _limit_prices(
     market: MarketBacktestData,
     config: BacktestConfig,
@@ -318,7 +345,7 @@ def _take_profit_hit_time(
 ) -> datetime | None:
     finished = match.finished_time or match.kickoff
 
-    if target_price > 1:
+    if limit_price_is_unreachable(target_price, market.min_tick_size):
         return None
     hit = next(
         (
@@ -327,7 +354,7 @@ def _take_profit_hit_time(
             if trade.side == "BUY"
             and Decimal(str(trade.price)) not in NEUTRAL_PRICES
             and entry_time <= trade.timestamp_utc <= finished
-            and Decimal(str(trade.price)) >= Decimal(str(target_price))
+            and price_reaches_limit(trade.price, target_price)
         ),
         None,
     )

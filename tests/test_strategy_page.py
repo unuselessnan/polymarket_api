@@ -544,3 +544,21 @@ def test_strategy_page_opens_the_match_owned_by_the_inline_detail_button():
     assert not app.exception
     assert app.session_state["strategy_detail_match_id"] == "match-2"
     assert any("France vs. Spain" in item.value for item in app.markdown)
+
+
+def test_strategy_page_hides_old_sync_audit_after_outcome_changes():
+    app = AppTest.from_string(_strategy_results_script(), default_timeout=10).run()
+    app.multiselect[0].set_value(["世界杯（FIFA World Cup）"])
+    app.run()
+    _by_label(app.button, "同步并回测").click()
+    app.run()
+
+    assert any(item.value.startswith("官方 API 直取 ") for item in app.caption)
+    assert app.metric
+
+    _by_label(app.radio, "1-1 方向").set_value("No")
+    app.run()
+
+    assert not any(item.value.startswith("官方 API 直取 ") for item in app.caption)
+    assert not app.metric
+    assert any("尚未获取官方 API 数据" in item.value for item in app.info)
