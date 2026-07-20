@@ -21,6 +21,7 @@ DEFAULT_TAKE_PROFIT_PERCENTAGES = tuple(
 DateMode = Literal["season", "custom"]
 StrategyMode = Literal["equal_stake", "equal_payout"]
 ExitType = Literal["take_profit", "settlement"]
+OutcomeLabel = Literal["Yes", "No"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,6 +32,7 @@ class BacktestConfig:
     end_date: date | None = None
     strategy_mode: StrategyMode = "equal_stake"
     selected_scores: tuple[str, ...] = DEFAULT_SELECTED_SCORES
+    selected_outcomes: tuple[tuple[str, OutcomeLabel], ...] = ()
     total_match_stake: float = 20.0
     take_profit_percentages: tuple[
         tuple[str, float], ...
@@ -49,6 +51,16 @@ class BacktestConfig:
         unknown = set(self.selected_scores) - set(EXACT_SCORE_KEYS)
         if unknown:
             raise ValueError(f"不支持的比分：{', '.join(sorted(unknown))}")
+
+        outcome_scores = [score for score, _outcome in self.selected_outcomes]
+        if len(set(outcome_scores)) != len(outcome_scores):
+            raise ValueError("方向比分不能重复")
+        unselected_outcomes = set(outcome_scores) - set(self.selected_scores)
+        if unselected_outcomes:
+            raise ValueError("方向只能配置已选比分")
+        for score, outcome in self.selected_outcomes:
+            if outcome not in ("Yes", "No"):
+                raise ValueError(f"{score} 方向必须是 Yes 或 No")
 
         target_scores = [score for score, _percent in self.take_profit_percentages]
         if len(target_scores) != len(EXACT_SCORE_KEYS) or set(target_scores) != set(
@@ -71,6 +83,9 @@ class BacktestConfig:
     def average_stake(self) -> float:
         return self.total_match_stake / len(self.selected_scores)
 
+    def outcome_for_score(self, score: str) -> OutcomeLabel:
+        return dict(self.selected_outcomes).get(score, "Yes")
+
 
 @dataclass(frozen=True, slots=True)
 class MarketBacktestData:
@@ -79,6 +94,7 @@ class MarketBacktestData:
     token_id: str
     settlement_value: float | None
     prices: tuple[PricePoint, ...]
+    outcome_label: OutcomeLabel = "Yes"
     closed_time: datetime | None = None
     min_tick_size: float | None = None
     history_complete: bool = True
@@ -125,6 +141,7 @@ class LegResult:
     proceeds: float
     pnl: float
     requested_target_price: float | None = None
+    outcome_label: OutcomeLabel = "Yes"
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,6 +205,7 @@ class ScoreSummary:
     take_profit_rate: float
     total_pnl: float
     average_pnl: float
+    outcome_label: OutcomeLabel = "Yes"
 
 
 @dataclass(frozen=True, slots=True)
@@ -356,6 +374,7 @@ def _backtest_leg(
         proceeds=proceeds,
         pnl=proceeds - stake,
         requested_target_price=requested_target_price,
+        outcome_label=market.outcome_label,
     )
 
 
@@ -541,6 +560,7 @@ def run_backtest(
                     ),
                     total_pnl=score_pnl,
                     average_pnl=score_pnl / len(score_legs) if score_legs else 0.0,
+                    outcome_label=config.outcome_for_score(score),
                 )
             )
 

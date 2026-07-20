@@ -59,6 +59,7 @@ def build_score_chart(
     compact: bool,
 ) -> ScoreChartView:
     """Build one score's official price, target, and verified SELL chart."""
+    series_label = f"{leg.score} {leg.outcome_label}"
     chart_end = (
         max(finished, market.closed_time)
         if market.closed_time is not None
@@ -96,7 +97,7 @@ def build_score_chart(
                 y=price_y,
                 customdata=[value * 100 if value is not None else None for value in price_y],
                 mode="lines+markers",
-                name=f"{leg.score} 价格",
+                name=f"{series_label} 价格",
                 line={"color": "#0f766e", "width": 2},
                 marker={"color": "#0f766e", "size": 4},
                 connectgaps=False,
@@ -207,7 +208,7 @@ def build_score_chart(
     values.extend(trade.price for trade in sells)
     y_max = max(max(values, default=0.0) * 1.12, 0.05)
     figure.update_layout(
-        title_text=None if compact else f"{leg.score} 盘口单价走势",
+        title_text=None if compact else f"{series_label} 盘口单价走势",
         height=280 if compact else 620,
         margin=(
             {"l": 48, "r": 16, "t": 22, "b": 36}

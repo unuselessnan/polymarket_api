@@ -225,6 +225,26 @@ def test_sync_scope_key_includes_selected_scores():
     assert "other" in sync_scope_key(second)
 
 
+def test_sync_scope_key_changes_when_a_selected_outcome_changes():
+    selected_yes = BacktestConfig(
+        competition_ids=("10188",),
+        date_mode="season",
+        selected_scores=("1-0",),
+        total_match_stake=10,
+    )
+    selected_no = BacktestConfig(
+        competition_ids=("10188",),
+        date_mode="season",
+        selected_scores=("1-0",),
+        selected_outcomes=(("1-0", "No"),),
+        total_match_stake=10,
+    )
+
+    assert sync_scope_key(selected_yes) != sync_scope_key(selected_no)
+    assert "1-0:Yes" in sync_scope_key(selected_yes)
+    assert "1-0:No" in sync_scope_key(selected_no)
+
+
 def test_fetch_dataset_reads_everything_directly_without_a_repository():
     gamma = FakeGammaClient()
     gamma.events = event_payloads()
@@ -291,6 +311,40 @@ def test_fetch_dataset_maps_unique_yes_outcome_when_gamma_orders_no_first():
     assert requested_series[0].outcome_label == "Yes"
     assert requested_series[0].token_id == "token-1-0"
     assert dataset.matches[0].markets[0].settlement_value == 1.0
+
+
+def test_fetch_dataset_maps_selected_no_outcome_when_gamma_orders_no_first():
+    gamma = FakeGammaClient()
+    gamma.events = event_payloads()
+    exact = gamma.events[1]
+    selected_market = next(
+        market for market in exact["markets"] if market["groupItemTitle"] == "1-0"
+    )
+    selected_market["outcomes"] = '["No", "Yes"]'
+    selected_market["clobTokenIds"] = '["no-1-0", "token-1-0"]'
+    selected_market["outcomePrices"] = '["0", "1"]'
+    history = RecordingHistoryLoader()
+    trades = RecordingTradeLoader()
+    service = StrategyDataService(gamma, history, trades)
+    selected = BacktestConfig(
+        competition_ids=("10188",),
+        date_mode="custom",
+        start_date=date(2026, 7, 1),
+        end_date=date(2026, 7, 31),
+        selected_scores=("1-0",),
+        selected_outcomes=(("1-0", "No"),),
+        total_match_stake=10,
+    )
+
+    dataset = service.fetch_dataset(selected, now=NOW)
+
+    requested_series = history.calls[0][0]
+    assert requested_series[0].outcome_index == 0
+    assert requested_series[0].outcome_label == "No"
+    assert requested_series[0].token_id == "no-1-0"
+    assert trades.calls[0][0][0] == "no-1-0"
+    assert dataset.matches[0].markets[0].outcome_label == "No"
+    assert dataset.matches[0].markets[0].settlement_value == 0.0
 
 
 def test_fetch_dataset_surfaces_exact_event_detail_api_failure():
