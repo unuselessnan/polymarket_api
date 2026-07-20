@@ -31,6 +31,7 @@ def tiny_pnl_report() -> BacktestReport:
         exit_price=0.1,
         proceeds=10.004000000000003,
         pnl=TINY_PNL,
+        requested_target_price=0.2995,
     )
     match = MatchResult(
         match_id="match-1",
@@ -114,7 +115,8 @@ def test_user_facing_frames_and_curve_hide_floating_point_tail():
     assert detail.iloc[0]["整场投入"] == 10.0
     assert detail.iloc[0]["整场盈亏"] == 0.0
     assert detail.iloc[0]["购买单价"] == 0.1
-    assert detail.iloc[0]["预期卖出单价"] == 0.3
+    assert detail.iloc[0]["理论止盈单价"] == 0.2995
+    assert detail.iloc[0]["实际挂单限价"] == 0.3
     assert tuple(figure.data[0].y) == (0.0,)
 
 
@@ -180,7 +182,8 @@ def test_match_leg_frame_preserves_per_score_purchase_exit_and_pnl_fields():
     assert frame.iloc[0]["盘口"] == "1-1"
     assert frame.iloc[0]["实际投入"] == 10.0
     assert frame.iloc[0]["购买单价"] == 0.1
-    assert frame.iloc[0]["预期卖出单价"] == 0.3
+    assert frame.iloc[0]["理论止盈单价"] == 0.2995
+    assert frame.iloc[0]["实际挂单限价"] == 0.3
     assert frame.iloc[0]["实际退出单价"] == 0.1
     assert frame.iloc[0]["分腿盈亏"] == 0.0
     assert tuple(frame.columns) == (
@@ -189,7 +192,8 @@ def test_match_leg_frame_preserves_per_score_purchase_exit_and_pnl_fields():
         "实际投入",
         "购买时间",
         "购买单价",
-        "预期卖出单价",
+        "理论止盈单价",
+        "实际挂单限价",
         "退出方式",
         "退出时间",
         "实际退出单价",

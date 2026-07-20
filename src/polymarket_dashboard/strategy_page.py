@@ -99,6 +99,14 @@ def _price_for_display(value: float) -> float:
     return round(value, 6)
 
 
+def _requested_target_price(leg: LegResult) -> float:
+    return (
+        leg.requested_target_price
+        if leg.requested_target_price is not None
+        else leg.target_price
+    )
+
+
 def _selected_exact_legs_from_state() -> tuple[StrategyLegConfig, ...]:
     return tuple(
         StrategyLegConfig(
@@ -263,9 +271,14 @@ def _sync_caption(report: SyncReport) -> str:
     )
     return (
         f"官方 API 直取 {report.discovered_matches} 场 · "
-        f"有效价格 {report.downloaded_price_points:,} 点 / "
-        f"真实成交 {report.downloaded_trade_points:,} 条 · "
-        f"过滤 50% 中性点 {report.rejected_neutral_points:,} 个 · "
+        f"有效价格 {report.downloaded_price_points:,} 点 · "
+        f"市场原始成交 {report.raw_trade_rows:,} · "
+        f"所选 token {report.selected_token_trade_rows:,} · "
+        f"有效 BUY {report.downloaded_trade_points:,} · "
+        f"忽略 SELL {report.ignored_sell_trade_rows:,} · "
+        f"其他 token {report.ignored_other_token_trade_rows:,} · "
+        f"成交中性点 {report.rejected_neutral_trade_points:,} · "
+        f"价格中性点 {report.rejected_neutral_points:,} · "
         f"分钟完整率 {coverage:.1%} · 失败批次 {report.failed_batches} 个"
         f"（{report.failed_tokens} 个 token，{report.failed_trade_events} 场成交历史）"
     )
@@ -371,7 +384,8 @@ def _match_detail_frame(report: BacktestReport) -> pd.DataFrame:
                 "实际投入": _money_for_display(leg.stake),
                 "购买时间": _format_time(leg.entry_time),
                 "购买单价": _price_for_display(leg.entry_price),
-                "预期卖出单价": _price_for_display(leg.target_price),
+                "理论止盈单价": _price_for_display(_requested_target_price(leg)),
+                "实际挂单限价": _price_for_display(leg.target_price),
                 "退出方式": "止盈" if leg.exit_type == "take_profit" else "结算",
                 "退出时间": _format_time(leg.exit_time),
                 "实际退出单价": _price_for_display(leg.exit_price),
@@ -446,7 +460,8 @@ def _match_leg_frame(result: MatchResult) -> pd.DataFrame:
                 "实际投入": _money_for_display(leg.stake),
                 "购买时间": _format_time(leg.entry_time),
                 "购买单价": _price_for_display(leg.entry_price),
-                "预期卖出单价": _price_for_display(leg.target_price),
+                "理论止盈单价": _price_for_display(_requested_target_price(leg)),
+                "实际挂单限价": _price_for_display(leg.target_price),
                 "退出方式": "止盈" if leg.exit_type == "take_profit" else "结算",
                 "退出时间": _format_time(leg.exit_time),
                 "实际退出单价": _price_for_display(leg.exit_price),
@@ -478,17 +493,25 @@ def _history_quality_caption(market: MarketBacktestData) -> str:
         if market.history_fetched_at is not None
         else "—"
     )
+    execution_minutes = len(
+        {
+            int(trade.timestamp_utc.timestamp()) // 60
+            for trade in market.trades
+            if trade.side == "BUY"
+        }
+    )
     return (
         f"token {market.token_id} · 来源 {market.history_source} · "
         f"有效点 {len(market.prices):,}/{expected} · "
         f"过滤 50% 点 {market.history_rejected_neutral_points:,} · "
-        f"缺失分钟 {market.history_missing_minutes:,} · 获取时间 {fetched} · "
-        f"成交审计：原始 {market.trade_raw_market_rows:,} / "
-        f"本 token {market.trade_selected_token_rows:,} / "
-        f"有效 BUY {market.trade_accepted_buy_rows:,} / "
-        f"忽略 SELL {market.trade_ignored_sell_rows:,} / "
-        f"其他 token {market.trade_ignored_other_token_rows:,} / "
-        f"过滤中性价 {market.trade_rejected_neutral_rows:,}"
+        f"缺失分钟 {market.history_missing_minutes:,} · "
+        f"市场原始成交 {market.trade_raw_market_rows:,} · "
+        f"所选 token {market.trade_selected_token_rows:,} · "
+        f"有效 BUY {market.trade_accepted_buy_rows:,}"
+        f"（{execution_minutes:,} 个分钟） · "
+        f"忽略 SELL {market.trade_ignored_sell_rows:,} · "
+        f"其他 token {market.trade_ignored_other_token_rows:,} · "
+        f"成交中性点 {market.trade_rejected_neutral_rows:,} · 获取时间 {fetched}"
     )
 
 
@@ -704,8 +727,9 @@ def render_strategy_page(
     st.subheader("多赛事盘口策略回测")
     st.caption(
         "数据在点击同步时从 Polymarket 官方 API 直取，仅保留在当前页面会话；"
-        "支持精确比分与全场总球数，各腿独立选择官方 outcome 和止盈。止盈只由"
-        "同一 token 的真实 BUY taker 成交验证；CLOB 历史仅作参考。"
+        "支持精确比分与全场总球数，各腿独立选择官方 outcome 和止盈。maker SELL "
+        "限价按官方 tick 向上取整，并受 1-tick 合法上限约束；止盈只由同一 token "
+        "的真实 BUY taker 成交验证，CLOB 历史仅作参考。"
         "结果不含手续费、点差和滑点。"
     )
     _initialize_strategy_state()
@@ -977,6 +1001,7 @@ def render_strategy_page(
     report_state_key = f"strategy_sync_report::{strategy_kind}"
     auto_scope_state_key = f"strategy_auto_scope::{strategy_kind}"
     last_auto_state_key = f"strategy_last_auto_sync::{strategy_kind}"
+    auto_error_state_key = f"strategy_auto_error::{strategy_kind}"
     sync_clicked = st.button("同步并回测", type="primary")
     if sync_clicked:
         if config is None:
@@ -989,6 +1014,7 @@ def render_strategy_page(
                     dataset = service.fetch_dataset(config, now=now)
                 st.session_state[dataset_state_key] = dataset
                 st.session_state[report_state_key] = dataset.report
+                st.session_state.pop(auto_error_state_key, None)
                 if _needs_auto_retry(dataset.report, open_matches=dataset.open_matches):
                     st.session_state[auto_scope_state_key] = sync_scope_key(config)
                     st.session_state[last_auto_state_key] = now
@@ -998,12 +1024,19 @@ def render_strategy_page(
             except Exception as error:  # noqa: BLE001 - never fall back to stale data
                 st.session_state.pop(dataset_state_key, None)
                 st.session_state.pop(report_state_key, None)
+                st.session_state.pop(auto_error_state_key, None)
                 st.session_state[auto_scope_state_key] = sync_scope_key(config)
                 st.session_state[last_auto_state_key] = now
                 st.error(f"同步失败：{error}")
 
+    dataset = st.session_state.get(dataset_state_key)
     sync_report = st.session_state.get(report_state_key)
-    if isinstance(sync_report, SyncReport):
+    report_matches_scope = (
+        config is not None
+        and isinstance(dataset, StrategyDataset)
+        and dataset.scope_key == sync_scope_key(config)
+    )
+    if report_matches_scope and isinstance(sync_report, SyncReport):
         st.caption(_sync_caption(sync_report))
         if failure_message := _api_failure_message(sync_report):
             st.error(failure_message)
@@ -1023,22 +1056,28 @@ def render_strategy_page(
             st.session_state[dataset_state_key] = dataset
             st.session_state[report_state_key] = report
             st.session_state[last_auto_state_key] = refresh_now
-            st.caption(f"自动更新：{_sync_caption(report)}")
+            st.session_state.pop(auto_error_state_key, None)
             if not _needs_auto_retry(report, open_matches=dataset.open_matches):
                 st.session_state.pop(auto_scope_state_key, None)
                 st.session_state.pop(last_auto_state_key, None)
-                st.rerun()
+            st.rerun()
         except Exception as error:  # noqa: BLE001 - never retain stale API data
             st.session_state.pop(dataset_state_key, None)
             st.session_state.pop(report_state_key, None)
-            st.warning(f"自动更新失败，当前不展示旧数据：{error}")
+            st.session_state[last_auto_state_key] = refresh_now
+            st.session_state[auto_error_state_key] = str(error)
+            st.rerun()
 
     refresh_open_matches()
+
+    auto_error = st.session_state.pop(auto_error_state_key, None)
+    if auto_error:
+        st.warning(f"自动更新失败，当前不展示旧数据：{auto_error}")
+    dataset = st.session_state.get(dataset_state_key)
 
     if config is None:
         st.info("完成盘口配置后，点击“同步并回测”从官方 API 获取数据。")
         return
-    dataset = st.session_state.get(dataset_state_key)
     if not isinstance(dataset, StrategyDataset) or dataset.scope_key != sync_scope_key(config):
         st.info("当前条件尚未获取官方 API 数据，请点击“同步并回测”。")
         return

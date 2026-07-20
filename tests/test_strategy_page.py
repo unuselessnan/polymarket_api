@@ -1,8 +1,15 @@
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 
 from streamlit.testing.v1 import AppTest
 
-from polymarket_dashboard.strategy_page import _api_failure_message, _needs_auto_retry
+from polymarket_dashboard.backtest import MarketBacktestData
+from polymarket_dashboard.models import PricePoint, TradePoint
+from polymarket_dashboard.strategy_page import (
+    _api_failure_message,
+    _history_quality_caption,
+    _needs_auto_retry,
+    _sync_caption,
+)
 from polymarket_dashboard.strategy_sync import SyncReport
 
 
@@ -286,7 +293,8 @@ def test_match_detail_content_renders_combined_and_four_leg_charts_with_full_tab
     assert not _by_label(app.button, "下一页").disabled
     assert len(app.dataframe) == 1
     assert len(app.dataframe[0].value) == 5
-    assert "预期卖出单价" in app.dataframe[0].value.columns
+    assert "理论止盈单价" in app.dataframe[0].value.columns
+    assert "实际挂单限价" in app.dataframe[0].value.columns
     assert any(
         "token-0-0" in caption.value
         and "Polymarket CLOB /batch-prices-history" in caption.value
@@ -306,6 +314,65 @@ def test_api_failures_are_formatted_as_a_visible_failure_notice():
 
 def test_successful_api_report_has_no_failure_notice():
     assert _api_failure_message(_sync_report()) is None
+
+
+def test_sync_caption_exposes_buy_execution_audit_counts():
+    report = SyncReport(
+        discovered_matches=2,
+        updated_matches=2,
+        downloaded_price_points=219,
+        failed_tokens=0,
+        failed_batches=0,
+        downloaded_trade_points=40,
+        raw_trade_rows=100,
+        selected_token_trade_rows=60,
+        ignored_sell_trade_rows=10,
+        ignored_other_token_trade_rows=40,
+        rejected_neutral_trade_points=10,
+    )
+
+    caption = _sync_caption(report)
+
+    assert "市场原始成交 100" in caption
+    assert "所选 token 60" in caption
+    assert "有效 BUY 40" in caption
+    assert "忽略 SELL 10" in caption
+    assert "其他 token 40" in caption
+    assert "成交中性点 10" in caption
+
+
+def test_market_quality_caption_exposes_execution_minutes_and_filters():
+    start = datetime(2026, 7, 1, 12, tzinfo=UTC)
+    market = MarketBacktestData(
+        market_id="market-1-1",
+        market_key="1-1",
+        market_label="1-1",
+        outcome_label="No",
+        token_id="no-token-1-1",
+        settlement_value=0.0,
+        prices=(PricePoint(start, 0.20),),
+        trades=(
+            TradePoint(start, 0.20, "BUY", 2.0, "a"),
+            TradePoint(start + timedelta(seconds=20), 0.21, "BUY", 3.0, "b"),
+            TradePoint(start + timedelta(minutes=2), 0.22, "BUY", 4.0, "c"),
+        ),
+        trade_raw_market_rows=20,
+        trade_selected_token_rows=12,
+        trade_accepted_buy_rows=3,
+        trade_ignored_sell_rows=4,
+        trade_ignored_other_token_rows=8,
+        trade_rejected_neutral_rows=5,
+    )
+
+    caption = _history_quality_caption(market)
+
+    assert "no-token-1-1" in caption
+    assert "市场原始成交 20" in caption
+    assert "所选 token 12" in caption
+    assert "有效 BUY 3（2 个分钟）" in caption
+    assert "忽略 SELL 4" in caption
+    assert "其他 token 8" in caption
+    assert "成交中性点 5" in caption
 
 
 def test_match_detail_content_pages_to_remaining_score_and_updates_controls():
@@ -386,8 +453,8 @@ from polymarket_dashboard.strategy_page import render_strategy_page
 from polymarket_dashboard.strategy_sync import SyncReport
 
 now = datetime(2026, 7, 18, 1, tzinfo=UTC)
-st.session_state["strategy_dataset"] = "stale"
-st.session_state["strategy_sync_report"] = SyncReport(
+st.session_state["strategy_dataset::exact_score"] = "stale"
+st.session_state["strategy_sync_report::exact_score"] = SyncReport(
     discovered_matches=99, updated_matches=0,
     downloaded_price_points=99,
     failed_tokens=0, failed_batches=0,
@@ -533,7 +600,9 @@ def test_strategy_page_exposes_seventeen_scores_linked_budgets_and_long_results(
     assert {item.label for item in app.checkbox if item.value} == {"1-1"}
     assert _by_label(app.checkbox, "其他比分")
     assert any(
-        "BUY taker" in item.value and "CLOB" in item.value and "点差" in item.value
+        "BUY taker" in item.value
+        and "1-tick" in item.value
+        and "点差" in item.value
         for item in app.caption
     )
     assert _by_label(app.number_input, "平均每盘口腿投入（$）").value == 10.0
@@ -614,3 +683,100 @@ def test_strategy_page_opens_the_match_owned_by_the_inline_detail_button():
     assert not app.exception
     assert app.session_state["strategy_detail_match_id"] == "match-2"
     assert any("France vs. Spain" in item.value for item in app.markdown)
+
+
+def test_strategy_page_hides_old_sync_audit_after_outcome_changes():
+    app = AppTest.from_string(_strategy_results_script(), default_timeout=10).run()
+    app.multiselect[0].set_value(["世界杯（FIFA World Cup）"])
+    app.run()
+    _by_label(app.button, "同步并回测").click()
+    app.run()
+
+    assert any(item.value.startswith("官方 API 直取 ") for item in app.caption)
+    assert app.metric
+
+    _by_label(app.radio, "1-1 方向").set_value("No")
+    app.run()
+
+    assert not any(item.value.startswith("官方 API 直取 ") for item in app.caption)
+    assert not app.metric
+    assert any("尚未获取官方 API 数据" in item.value for item in app.info)
+
+
+def test_strategy_page_clears_stale_results_when_auto_refresh_fails():
+    script = _strategy_results_script().replace(
+        'st.session_state["fake_sync_calls"] += 1\n'
+        '        st.session_state["last_strategy_mode"] = config.strategy_mode',
+        'st.session_state["fake_sync_calls"] += 1\n'
+        '        if st.session_state["fake_sync_calls"] > 1:\n'
+        '            raise RuntimeError("refresh failed")\n'
+        '        st.session_state["last_strategy_mode"] = config.strategy_mode',
+    ).replace(
+        "failed_tokens=0, failed_batches=0,",
+        "failed_tokens=1, failed_batches=1,",
+    )
+    app = AppTest.from_string(script, default_timeout=10).run()
+    app.multiselect[0].set_value(["世界杯（FIFA World Cup）"])
+    app.run()
+    _by_label(app.button, "同步并回测").click()
+    app.run()
+
+    assert app.session_state["fake_sync_calls"] == 1
+    assert app.metric
+    assert "strategy_auto_scope::exact_score" in app.session_state
+
+    app.session_state["strategy_last_auto_sync::exact_score"] = datetime(
+        2026, 7, 17, 7, 58, tzinfo=UTC
+    )
+    app.run()
+
+    assert app.session_state["fake_sync_calls"] == 2
+    assert "strategy_dataset::exact_score" not in app.session_state
+    assert "strategy_sync_report::exact_score" not in app.session_state
+    assert not app.metric
+    assert any("自动更新失败" in item.value for item in app.warning)
+
+
+def test_strategy_page_replaces_results_when_auto_refresh_succeeds():
+    script = _strategy_results_script().replace(
+        "failed_tokens=0, failed_batches=0,",
+        'failed_tokens=1 if st.session_state["fake_sync_calls"] == 1 else 0, '
+        'failed_batches=1 if st.session_state["fake_sync_calls"] == 1 else 0,',
+    ).replace(
+        'matches=(\n'
+        '                make_match("match-1", "Brazil vs. Norway", kickoff),\n'
+        '                make_match("match-2", "France vs. Spain", kickoff + timedelta(days=1)),\n'
+        '            ),',
+        'matches=(make_match(\n'
+        '                f"match-{st.session_state[\'fake_sync_calls\']}",\n'
+        '                f"Call {st.session_state[\'fake_sync_calls\']}",\n'
+        '                kickoff,\n'
+        '            ),),',
+    )
+    app = AppTest.from_string(script, default_timeout=10).run()
+    app.multiselect[0].set_value(["世界杯（FIFA World Cup）"])
+    app.run()
+    _by_label(app.button, "同步并回测").click()
+    app.run()
+
+    assert app.session_state["fake_sync_calls"] == 1
+    assert any(
+        button.key == "strategy_match_detail::match-1"
+        for button in app.button
+    )
+
+    app.session_state["strategy_last_auto_sync::exact_score"] = datetime(
+        2026, 7, 17, 7, 58, tzinfo=UTC
+    )
+    app.run()
+
+    assert app.session_state["fake_sync_calls"] == 2
+    assert "strategy_auto_scope::exact_score" not in app.session_state
+    assert any(
+        button.key == "strategy_match_detail::match-2"
+        for button in app.button
+    )
+    assert not any(
+        button.key == "strategy_match_detail::match-1"
+        for button in app.button
+    )

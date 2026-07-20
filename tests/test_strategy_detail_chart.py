@@ -242,7 +242,51 @@ def test_minute_execution_ranges_compute_low_high_counts_size_and_gaps():
     assert [item.total_size for item in ranges] == [12.0, 3.0, 2.0]
 
 
-def test_score_chart_splits_execution_band_at_missing_minutes():
+def test_market_chart_uses_exact_limit_comparison_for_first_qualifying_buy():
+    actual_hit = KICKOFF + timedelta(minutes=2)
+    market = MarketBacktestData(
+        market_id="market-1-0",
+        market_key="1-0",
+        market_label="1-0",
+        outcome_label="Yes",
+        token_id="token-1-0",
+        settlement_value=0.0,
+        prices=(PricePoint(ENTRY, 0.10),),
+        min_tick_size=0.001,
+        trades=(
+            TradePoint(KICKOFF, 0.2999999999995, "BUY", 5.0, "below"),
+            TradePoint(actual_hit, 0.30, "BUY", 3.0, "hit"),
+        ),
+    )
+    leg = LegResult(
+        market_key="1-0",
+        market_label="1-0",
+        outcome_label="Yes",
+        stake=10.0,
+        entry_time=ENTRY,
+        entry_price=0.10,
+        shares=100.0,
+        target_price=0.30,
+        exit_type="take_profit",
+        exit_time=actual_hit,
+        exit_price=0.30,
+        proceeds=30.0,
+        pnl=20.0,
+    )
+
+    view = build_market_chart(
+        market,
+        leg,
+        kickoff=KICKOFF,
+        finished=FINISHED,
+        compact=False,
+    )
+
+    marker = next(trace for trace in view.figure.data if trace.name == "首个达标 BUY taker")
+    assert tuple(marker.x) == (actual_hit.astimezone(SHANGHAI),)
+
+
+def test_market_chart_splits_execution_band_at_missing_minutes():
     market = MarketBacktestData(
         market_id="market-1-1",
         market_key="1-1",
@@ -578,6 +622,45 @@ def test_score_chart_keeps_unreachable_target_visible_above_one_dollar():
         "超出盘口可成交上限" in annotation.text
         for annotation in view.figure.layout.annotations
     )
+
+
+def test_market_chart_marks_one_dollar_unreachable_for_market_tick():
+    market = MarketBacktestData(
+        market_id="market-1-0",
+        market_key="1-0",
+        market_label="1-0",
+        outcome_label="Yes",
+        token_id="token-1-0",
+        settlement_value=0.0,
+        prices=(PricePoint(ENTRY, 0.40),),
+        min_tick_size=0.001,
+    )
+    leg = LegResult(
+        market_key="1-0",
+        market_label="1-0",
+        outcome_label="Yes",
+        stake=10.0,
+        entry_time=ENTRY,
+        entry_price=0.40,
+        shares=25.0,
+        target_price=1.0,
+        exit_type="settlement",
+        exit_time=FINISHED,
+        exit_price=0.0,
+        proceeds=0.0,
+        pnl=-10.0,
+    )
+
+    view = build_market_chart(
+        market,
+        leg,
+        kickoff=KICKOFF,
+        finished=FINISHED,
+        compact=False,
+    )
+
+    assert view.status_code == "unreachable"
+    assert view.status_label == "目标高于合法上限 $0.9990，无法挂单"
 
 
 def test_compact_score_chart_reduces_chrome_for_paginated_overview():
