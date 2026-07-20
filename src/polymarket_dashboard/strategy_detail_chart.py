@@ -1,4 +1,4 @@
-"""Per-score price charts for strategy backtest match details."""
+"""Per-market and combined charts for strategy backtest match details."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ ChartStatusCode = Literal[
 
 
 @dataclass(frozen=True, slots=True)
-class ScoreChartView:
+class MarketChartView:
     figure: go.Figure
     status_code: ChartStatusCode
     status_label: str
@@ -105,16 +105,170 @@ def _status(
     return "not_hit", "未出现达标 BUY taker"
 
 
-def build_score_chart(
+OVERVIEW_COLORS = (
+    "#2563eb",
+    "#dc2626",
+    "#059669",
+    "#d97706",
+    "#7c3aed",
+    "#0891b2",
+    "#db2777",
+    "#4f46e5",
+)
+
+
+def _rgba(hex_color: str, alpha: float) -> str:
+    value = hex_color.removeprefix("#")
+    red, green, blue = (int(value[index : index + 2], 16) for index in (0, 2, 4))
+    return f"rgba({red}, {green}, {blue}, {alpha})"
+
+
+def build_market_overview_chart(
+    markets: tuple[MarketBacktestData, ...],
+    legs: tuple[LegResult, ...],
+    *,
+    kickoff: datetime,
+    finished: datetime,
+) -> go.Figure:
+    """Overlay every bought leg's reference line and executable minute range."""
+    markets_by_key = {market.market_key: market for market in markets}
+    figure = go.Figure()
+    for index, leg in enumerate(legs):
+        market = markets_by_key.get(leg.market_key)
+        if market is None:
+            continue
+        color = OVERVIEW_COLORS[index % len(OVERVIEW_COLORS)]
+        group = f"{leg.market_label} · {leg.outcome_label}"
+        chart_end = max(finished, market.closed_time or finished)
+        prices = tuple(
+            point
+            for point in market.prices
+            if leg.entry_time <= point.timestamp_utc <= chart_end
+            and not is_neutral_price(point.probability)
+        )
+        if prices:
+            price_x, price_y = minute_trace_values(prices, scale=1)
+            figure.add_trace(
+                go.Scattergl(
+                    x=price_x,
+                    y=price_y,
+                    mode="lines",
+                    name=f"{group} CLOB 参考价",
+                    legendgroup=group,
+                    line={"color": color, "width": 2},
+                    connectgaps=False,
+                    hovertemplate=(
+                        f"{group}<br>%{{x|%Y-%m-%d %H:%M}}<br>"
+                        f"CLOB $%{{y:.4f}}<br>token {market.token_id}"
+                        "<extra></extra>"
+                    ),
+                )
+            )
+        ranges = minute_execution_ranges(
+            market.trades,
+            start=leg.entry_time,
+            end=finished,
+        )
+        for run_index, run in enumerate(_contiguous_range_runs(ranges)):
+            range_x = [item.timestamp_utc.astimezone(SHANGHAI) for item in run]
+            customdata = [
+                [item.low_price, item.high_price, item.trade_count, item.total_size]
+                for item in run
+            ]
+            hover = (
+                f"{group}<br>%{{x|%Y-%m-%d %H:%M}}<br>"
+                "最低 $%{customdata[0]:.4f}<br>最高 $%{customdata[1]:.4f}<br>"
+                "成交数 %{customdata[2]}<br>总份额 %{customdata[3]:,.2f}"
+                "<extra></extra>"
+            )
+            figure.add_trace(
+                go.Scatter(
+                    x=range_x,
+                    y=[item.low_price for item in run],
+                    customdata=customdata,
+                    mode="lines",
+                    name=f"{group} BUY 分钟最低价",
+                    legendgroup=group,
+                    showlegend=False,
+                    line={"color": color, "width": 0.8},
+                    connectgaps=False,
+                    hovertemplate=hover,
+                )
+            )
+            figure.add_trace(
+                go.Scatter(
+                    x=range_x,
+                    y=[item.high_price for item in run],
+                    customdata=customdata,
+                    mode="lines",
+                    name=f"{group} BUY 分钟成交区间",
+                    legendgroup=group,
+                    showlegend=run_index == 0,
+                    line={"color": color, "width": 1.4},
+                    fill="tonexty",
+                    fillcolor=_rgba(color, 0.16),
+                    connectgaps=False,
+                    hovertemplate=hover,
+                )
+            )
+
+    for timestamp, label, color, dash in (
+        (kickoff, "开赛", "#334155", "dash"),
+        (finished, "终场", "#94a3b8", "dot"),
+    ):
+        localized = timestamp.astimezone(SHANGHAI)
+        figure.add_vline(x=localized, line_color=color, line_dash=dash, line_width=1)
+        figure.add_annotation(
+            x=localized,
+            y=1,
+            yref="paper",
+            text=label,
+            showarrow=False,
+            yshift=8,
+            font={"color": color, "size": 11},
+        )
+    start = min((leg.entry_time for leg in legs), default=kickoff)
+    end = max(
+        (markets_by_key[leg.market_key].closed_time or finished)
+        for leg in legs
+        if leg.market_key in markets_by_key
+    ) if any(leg.market_key in markets_by_key for leg in legs) else finished
+    figure.update_layout(
+        title="组合总览：CLOB 参考价与真实 BUY 分钟成交区间",
+        height=480,
+        margin={"l": 58, "r": 24, "t": 72, "b": 48},
+        paper_bgcolor="#ffffff",
+        plot_bgcolor="#ffffff",
+        hovermode="closest",
+        dragmode="zoom",
+        xaxis={
+            "title": "时间（Asia/Shanghai）",
+            "range": [start.astimezone(SHANGHAI), end.astimezone(SHANGHAI)],
+            "gridcolor": "#f1f5f9",
+        },
+        yaxis={
+            "title": "单价（$）",
+            "tickprefix": "$",
+            "tickformat": ".2f",
+            "gridcolor": "#e2e8f0",
+            "rangemode": "tozero",
+            "zeroline": False,
+        },
+        legend={"orientation": "h", "y": 1.13, "x": 0, "groupclick": "togglegroup"},
+    )
+    return figure
+
+
+def build_market_chart(
     market: MarketBacktestData,
     leg: LegResult,
     *,
     kickoff: datetime,
     finished: datetime,
     compact: bool,
-) -> ScoreChartView:
+) -> MarketChartView:
     """Build one outcome's CLOB reference and executable BUY taker ranges."""
-    series_label = f"{leg.score} {leg.outcome_label}"
+    series_label = f"{leg.market_label} {leg.outcome_label}"
     chart_end = (
         max(finished, market.closed_time)
         if market.closed_time is not None
@@ -334,7 +488,7 @@ def build_score_chart(
         },
         legend={"orientation": "h", "y": 1.08, "x": 0},
     )
-    return ScoreChartView(
+    return MarketChartView(
         figure=figure,
         status_code=status_code,
         status_label=status_label,

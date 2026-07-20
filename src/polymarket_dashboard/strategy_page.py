@@ -22,22 +22,37 @@ from .backtest import (
     MatchBacktestData,
     MatchResult,
     OutcomeLabel,
+    StrategyKind,
+    StrategyLegConfig,
     run_backtest,
 )
 from .chart import SHANGHAI
 from .competition_names import competition_display_name
-from .strategy_detail_chart import build_score_chart
+from .strategy_detail_chart import build_market_chart, build_market_overview_chart
 from .strategy_sync import (
     CompetitionInfo,
     StrategyDataService,
     StrategyDataset,
+    StrategyScope,
     SyncReport,
+    TotalsDiscoveryResult,
     sync_scope_key,
+    totals_discovery_scope_key,
 )
 
 SCORE_ENABLED_KEY = "strategy_score_enabled::"
 SCORE_OUTCOME_KEY = "strategy_score_outcome::"
-TAKE_PROFIT_KEY = "strategy_take_profit::"
+SCORE_TAKE_PROFIT_KEY = "strategy_score_take_profit::"
+TOTAL_ENABLED_KEY = "strategy_total_enabled::"
+TOTAL_OUTCOME_KEY = "strategy_total_outcome::"
+TOTAL_TAKE_PROFIT_KEY = "strategy_total_take_profit::"
+STRATEGY_KIND_KEY = "strategy_kind_choice"
+PREVIOUS_STRATEGY_KIND_KEY = "strategy_previous_kind"
+FUND_STRATEGY_KEY = "strategy_fund_choice"
+EXACT_LEG_STATE_KEY = "strategy_exact_leg_state"
+TOTALS_LEG_STATE_KEY = "strategy_totals_leg_state"
+TOTALS_DISCOVERY_KEY = "strategy_totals_discovery"
+TOTALS_SCOPE_KEY = "strategy_totals_active_scope"
 DEFAULT_STRATEGY_COMPETITION_ID = "10188"
 DEFAULT_STRATEGY_SCORES = ("1-1",)
 DEFAULT_STRATEGY_LOOKBACK_DAYS = 365
@@ -48,8 +63,8 @@ CENT = Decimal("0.01")
 DETAIL_PAGE_SIZE = 4
 DETAIL_MATCH_KEY = "strategy_detail_match_id"
 DETAIL_PAGE_KEY = "strategy_detail_page"
-DETAIL_SCORE_KEY = "strategy_detail_score"
-DETAIL_STATE_KEYS = (DETAIL_MATCH_KEY, DETAIL_PAGE_KEY, DETAIL_SCORE_KEY)
+DETAIL_MARKET_KEY = "strategy_detail_market"
+DETAIL_STATE_KEYS = (DETAIL_MATCH_KEY, DETAIL_PAGE_KEY, DETAIL_MARKET_KEY)
 MATCH_SUMMARY_HEADERS = (
     "操作",
     "开赛时间",
@@ -57,7 +72,7 @@ MATCH_SUMMARY_HEADERS = (
     "比赛",
     "最终比分",
     "资金策略",
-    "已买入比分",
+    "已买入盘口",
     "整场投入",
     "整场盈亏",
     "整场 ROI",
@@ -69,8 +84,8 @@ def _score_label(score: str) -> str:
     return "其他比分" if score == "other" else score
 
 
-def _score_outcome_label(score: str, outcome_label: OutcomeLabel) -> str:
-    return f"{_score_label(score)} {outcome_label}"
+def _market_outcome_label(label: str, outcome_label: OutcomeLabel) -> str:
+    return f"{label} · {outcome_label}"
 
 
 def _money_for_display(value: float | None) -> float | None:
@@ -84,46 +99,120 @@ def _price_for_display(value: float) -> float:
     return round(value, 6)
 
 
-def _selected_scores_from_state() -> tuple[str, ...]:
+def _selected_exact_legs_from_state() -> tuple[StrategyLegConfig, ...]:
     return tuple(
-        score
+        StrategyLegConfig(
+            key=score,
+            label=_score_label(score),
+            outcome_label=cast(
+                OutcomeLabel,
+                st.session_state.get(f"{SCORE_OUTCOME_KEY}{score}", "Yes"),
+            ),
+            take_profit_percentage=float(
+                st.session_state.get(f"{SCORE_TAKE_PROFIT_KEY}{score}", 300.0)
+            ),
+        )
         for score in EXACT_SCORE_KEYS
         if st.session_state.get(f"{SCORE_ENABLED_KEY}{score}", False)
     )
 
 
-def _selected_outcomes_from_state(
-    selected_scores: tuple[str, ...],
-) -> tuple[tuple[str, OutcomeLabel], ...]:
+def _selected_totals_legs_from_state(
+    discovery: TotalsDiscoveryResult | None,
+) -> tuple[StrategyLegConfig, ...]:
+    if discovery is None or not discovery.complete:
+        return ()
     return tuple(
-        (
-            score,
-            cast(
+        StrategyLegConfig(
+            key=line.key,
+            label=line.label,
+            outcome_label=cast(
                 OutcomeLabel,
-                st.session_state.get(f"{SCORE_OUTCOME_KEY}{score}", "Yes"),
+                st.session_state.get(f"{TOTAL_OUTCOME_KEY}{line.key}", "Over"),
+            ),
+            take_profit_percentage=float(
+                st.session_state.get(f"{TOTAL_TAKE_PROFIT_KEY}{line.key}", 300.0)
             ),
         )
-        for score in selected_scores
+        for line in discovery.lines
+        if st.session_state.get(f"{TOTAL_ENABLED_KEY}{line.key}", False)
+    )
+
+
+def _active_strategy_kind() -> StrategyKind:
+    return (
+        "totals"
+        if st.session_state.get(STRATEGY_KIND_KEY) == "总球数"
+        else "exact_score"
+    )
+
+
+def _selected_legs_from_state() -> tuple[StrategyLegConfig, ...]:
+    if _active_strategy_kind() == "exact_score":
+        return _selected_exact_legs_from_state()
+    discovery = st.session_state.get(TOTALS_DISCOVERY_KEY)
+    return _selected_totals_legs_from_state(
+        discovery if isinstance(discovery, TotalsDiscoveryResult) else None
     )
 
 
 def _sync_total_from_average() -> None:
-    count = len(_selected_scores_from_state())
+    count = len(_selected_legs_from_state())
     st.session_state["strategy_total_stake"] = round(
         float(st.session_state["strategy_average_stake"]) * count, 2
     )
 
 
 def _sync_average_from_total() -> None:
-    count = len(_selected_scores_from_state())
+    count = len(_selected_legs_from_state())
     if count:
         st.session_state["strategy_average_stake"] = round(
             float(st.session_state["strategy_total_stake"]) / count, 2
         )
 
 
-def _score_selection_changed() -> None:
+def _leg_selection_changed() -> None:
     _sync_total_from_average()
+
+
+def _snapshot_exact_leg_state() -> None:
+    st.session_state[EXACT_LEG_STATE_KEY] = {
+        score: (
+            bool(st.session_state.get(f"{SCORE_ENABLED_KEY}{score}", False)),
+            st.session_state.get(f"{SCORE_OUTCOME_KEY}{score}", "Yes"),
+            float(st.session_state.get(f"{SCORE_TAKE_PROFIT_KEY}{score}", 300.0)),
+        )
+        for score in EXACT_SCORE_KEYS
+    }
+
+
+def _snapshot_totals_leg_state(discovery: TotalsDiscoveryResult) -> None:
+    stored = dict(st.session_state.get(TOTALS_LEG_STATE_KEY, {}))
+    for line in discovery.lines:
+        stored[line.key] = (
+            bool(st.session_state.get(f"{TOTAL_ENABLED_KEY}{line.key}", False)),
+            st.session_state.get(f"{TOTAL_OUTCOME_KEY}{line.key}", "Over"),
+            float(st.session_state.get(f"{TOTAL_TAKE_PROFIT_KEY}{line.key}", 300.0)),
+        )
+    st.session_state[TOTALS_LEG_STATE_KEY] = stored
+
+
+def _strategy_kind_changed() -> None:
+    previous = st.session_state.get(PREVIOUS_STRATEGY_KIND_KEY, "exact_score")
+    st.session_state[f"strategy_finance_state::{previous}"] = (
+        st.session_state.get(FUND_STRATEGY_KEY, "等量投入"),
+        float(st.session_state.get("strategy_average_stake", 10.0)),
+        float(st.session_state.get("strategy_total_stake", 10.0)),
+    )
+    current = _active_strategy_kind()
+    fund, average, total = st.session_state.get(
+        f"strategy_finance_state::{current}",
+        ("等量投入", 10.0, 10.0),
+    )
+    st.session_state[FUND_STRATEGY_KEY] = fund
+    st.session_state["strategy_average_stake"] = average
+    st.session_state["strategy_total_stake"] = total
+    st.session_state[PREVIOUS_STRATEGY_KIND_KEY] = current
 
 
 def _custom_date_range_changed() -> None:
@@ -133,16 +222,24 @@ def _custom_date_range_changed() -> None:
 
 
 def _initialize_strategy_state() -> None:
+    exact_state = dict(st.session_state.get(EXACT_LEG_STATE_KEY, {}))
     for score in EXACT_SCORE_KEYS:
-        st.session_state.setdefault(
-            f"{SCORE_ENABLED_KEY}{score}", score in DEFAULT_STRATEGY_SCORES
+        enabled, outcome, take_profit = exact_state.get(
+            score,
+            (score in DEFAULT_STRATEGY_SCORES, "Yes", 300.0),
         )
-        st.session_state.setdefault(f"{SCORE_OUTCOME_KEY}{score}", "Yes")
-        st.session_state.setdefault(f"{TAKE_PROFIT_KEY}{score}", 300.0)
+        st.session_state.setdefault(
+            f"{SCORE_ENABLED_KEY}{score}", enabled
+        )
+        st.session_state.setdefault(f"{SCORE_OUTCOME_KEY}{score}", outcome)
+        st.session_state.setdefault(f"{SCORE_TAKE_PROFIT_KEY}{score}", take_profit)
+    st.session_state.setdefault(STRATEGY_KIND_KEY, "精确比分")
+    st.session_state.setdefault(PREVIOUS_STRATEGY_KIND_KEY, _active_strategy_kind())
+    st.session_state.setdefault(FUND_STRATEGY_KEY, "等量投入")
     st.session_state.setdefault("strategy_average_stake", 10.0)
     st.session_state.setdefault(
         "strategy_total_stake",
-        10.0 * len(_selected_scores_from_state()),
+        10.0 * len(_selected_legs_from_state()),
     )
 
 
@@ -234,12 +331,12 @@ def _competition_frame(report: BacktestReport) -> pd.DataFrame:
     )
 
 
-def _score_frame(report: BacktestReport) -> pd.DataFrame:
+def _market_frame(report: BacktestReport) -> pd.DataFrame:
     return pd.DataFrame(
         [
             {
                 "赛事": item.competition_title,
-                "比分": _score_label(item.score),
+                "盘口": item.market_label,
                 "方向": item.outcome_label,
                 "有效腿数": item.matches,
                 "止盈次数": item.take_profit_hits,
@@ -247,7 +344,7 @@ def _score_frame(report: BacktestReport) -> pd.DataFrame:
                 "分腿总盈亏": _money_for_display(item.total_pnl),
                 "分腿平均盈亏": _money_for_display(item.average_pnl),
             }
-            for item in report.score_summaries
+            for item in report.market_summaries
         ]
     )
 
@@ -269,7 +366,7 @@ def _match_detail_frame(report: BacktestReport) -> pd.DataFrame:
                     if result.strategy_mode == "equal_stake"
                     else "等预期投入"
                 ),
-                "比分": _score_label(leg.score),
+                "盘口": leg.market_label,
                 "方向": leg.outcome_label,
                 "实际投入": _money_for_display(leg.stake),
                 "购买时间": _format_time(leg.entry_time),
@@ -299,8 +396,9 @@ def _match_summary_record(result: MatchResult) -> dict[str, str | float]:
         "资金策略": (
             "等量投入" if result.strategy_mode == "equal_stake" else "等预期投入"
         ),
-        "已买入比分": "、".join(
-            _score_outcome_label(leg.score, leg.outcome_label) for leg in result.legs
+        "已买入盘口": "、".join(
+            _market_outcome_label(leg.market_label, leg.outcome_label)
+            for leg in result.legs
         ),
         "整场投入": _money_for_display(result.invested) or 0.0,
         "整场盈亏": _money_for_display(result.pnl) or 0.0,
@@ -332,7 +430,7 @@ def _render_match_summary_rows(report: BacktestReport) -> MatchResult | None:
         row[3].write(values["比赛"])
         row[4].write(values["最终比分"])
         row[5].write(values["资金策略"])
-        row[6].write(values["已买入比分"])
+        row[6].write(values["已买入盘口"])
         row[7].write(f"${float(values['整场投入']):,.2f}")
         row[8].write(f"${float(values['整场盈亏']):,.2f}")
         row[9].write(f"{float(values['整场 ROI']):.2f}%")
@@ -343,7 +441,7 @@ def _match_leg_frame(result: MatchResult) -> pd.DataFrame:
     return pd.DataFrame(
         [
             {
-                "比分": _score_label(leg.score),
+                "盘口": leg.market_label,
                 "方向": leg.outcome_label,
                 "实际投入": _money_for_display(leg.stake),
                 "购买时间": _format_time(leg.entry_time),
@@ -384,7 +482,13 @@ def _history_quality_caption(market: MarketBacktestData) -> str:
         f"token {market.token_id} · 来源 {market.history_source} · "
         f"有效点 {len(market.prices):,}/{expected} · "
         f"过滤 50% 点 {market.history_rejected_neutral_points:,} · "
-        f"缺失分钟 {market.history_missing_minutes:,} · 获取时间 {fetched}"
+        f"缺失分钟 {market.history_missing_minutes:,} · 获取时间 {fetched} · "
+        f"成交审计：原始 {market.trade_raw_market_rows:,} / "
+        f"本 token {market.trade_selected_token_rows:,} / "
+        f"有效 BUY {market.trade_accepted_buy_rows:,} / "
+        f"忽略 SELL {market.trade_ignored_sell_rows:,} / "
+        f"其他 token {market.trade_ignored_other_token_rows:,} / "
+        f"过滤中性价 {market.trade_rejected_neutral_rows:,}"
     )
 
 
@@ -401,22 +505,24 @@ def _render_match_detail_content(
     if source.finished_time is None:
         st.warning("缺少可靠的完场时间，无法绘制完整的买入至完场走势。")
     else:
-        markets_by_score = {market.score: market for market in source.markets}
-        selected_score = st.session_state.get(DETAIL_SCORE_KEY)
+        markets_by_key = {market.market_key: market for market in source.markets}
+        selected_key = st.session_state.get(DETAIL_MARKET_KEY)
         selected_leg = next(
-            (leg for leg in result.legs if leg.score == selected_score), None
+            (leg for leg in result.legs if leg.market_key == selected_key), None
         )
         selected_market = (
-            markets_by_score.get(selected_leg.score) if selected_leg is not None else None
+            markets_by_key.get(selected_leg.market_key)
+            if selected_leg is not None
+            else None
         )
         if selected_leg is not None and selected_market is not None:
             st.button(
                 "返回总览",
                 key=f"strategy_detail_back::{result.match_id}",
                 on_click=st.session_state.pop,
-                args=(DETAIL_SCORE_KEY,),
+                args=(DETAIL_MARKET_KEY,),
             )
-            view = build_score_chart(
+            view = build_market_chart(
                 selected_market,
                 selected_leg,
                 kickoff=source.kickoff,
@@ -430,18 +536,35 @@ def _render_match_detail_content(
                 config={"displaylogo": False, "scrollZoom": True},
                 key=(
                     f"strategy_detail_large::{result.match_id}::"
-                    f"{selected_leg.score}::{selected_leg.outcome_label}"
+                    f"{selected_leg.market_key}::{selected_leg.outcome_label}"
                 ),
             )
-            if view.status_code in {"sell_hit", "immediate"}:
+            if view.status_code == "limit_filled":
                 st.success(view.status_label)
             elif view.status_code in {"curve_only", "unreachable"}:
                 st.warning(view.status_label)
             else:
                 st.info(view.status_label)
         else:
-            if selected_score is not None:
-                st.session_state.pop(DETAIL_SCORE_KEY, None)
+            if selected_key is not None:
+                st.session_state.pop(DETAIL_MARKET_KEY, None)
+            st.markdown("#### 组合总览")
+            st.caption(
+                "每条腿使用独立颜色；实线为 CLOB 分钟参考价，色带为同一分钟内"
+                "真实 BUY taker 成交的最低价到最高价，缺失分钟保持断开。"
+            )
+            st.plotly_chart(
+                build_market_overview_chart(
+                    source.markets,
+                    result.legs,
+                    kickoff=source.kickoff,
+                    finished=source.finished_time,
+                ),
+                width="stretch",
+                config={"displaylogo": False, "scrollZoom": True},
+                key=f"strategy_detail_overview::{result.match_id}",
+            )
+            st.markdown("#### 单腿图表")
             requested_page = int(st.session_state.get(DETAIL_PAGE_KEY, 0))
             visible_legs, current_page, page_count = _paginated_legs(
                 result.legs, requested_page
@@ -453,15 +576,15 @@ def _render_match_detail_content(
                     columns, visible_legs[row_start : row_start + 2], strict=False
                 ):
                     with column:
-                        leg_label = _score_outcome_label(
-                            leg.score, leg.outcome_label
+                        leg_label = _market_outcome_label(
+                            leg.market_label, leg.outcome_label
                         )
                         st.markdown(f"##### {leg_label}")
-                        market = markets_by_score.get(leg.score)
+                        market = markets_by_key.get(leg.market_key)
                         if market is None:
-                            st.warning("本次 API 数据中缺少该比分盘口，无法绘图。")
+                            st.warning("本次 API 数据中缺少该盘口，无法绘图。")
                         else:
-                            view = build_score_chart(
+                            view = build_market_chart(
                                 market,
                                 leg,
                                 kickoff=source.kickoff,
@@ -475,7 +598,7 @@ def _render_match_detail_content(
                                 config={"displayModeBar": False},
                                 key=(
                                     f"strategy_detail_chart::{result.match_id}::"
-                                    f"{leg.score}::{leg.outcome_label}"
+                                    f"{leg.market_key}::{leg.outcome_label}"
                                 ),
                             )
                             st.caption(view.status_label)
@@ -483,11 +606,11 @@ def _render_match_detail_content(
                             f"放大 {leg_label}",
                             key=(
                                 f"strategy_detail_zoom::{result.match_id}::"
-                                f"{leg.score}::{leg.outcome_label}"
+                                f"{leg.market_key}::{leg.outcome_label}"
                             ),
                             disabled=market is None,
                             on_click=st.session_state.__setitem__,
-                            args=(DETAIL_SCORE_KEY, leg.score),
+                            args=(DETAIL_MARKET_KEY, leg.market_key),
                         )
 
             previous_column, page_column, next_column = st.columns([1, 2, 1])
@@ -578,19 +701,24 @@ def render_strategy_page(
     now_provider: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> None:
     """Render direct-API controls and session-memory portfolio results."""
-    st.subheader("多赛事精确比分策略回测")
+    st.subheader("多赛事盘口策略回测")
     st.caption(
         "数据在点击同步时从 Polymarket 官方 API 直取，仅保留在当前页面会话；"
-        "从 17 个比分配置项中自由选择，各腿独立止盈。高于 100% 的目标必须有"
-        "所选 outcome 的实际 SELL 成交验证，100% 在买入点即时退出。买入仍使用 "
-        "CLOB 参考价，"
+        "支持精确比分与全场总球数，各腿独立选择官方 outcome 和止盈。止盈只由"
+        "同一 token 的真实 BUY taker 成交验证；CLOB 历史仅作参考。"
         "结果不含手续费、点差和滑点。"
     )
-    st.caption(
-        "Polymarket 的逐场精确比分选项并不固定：只有官方单独创建的比分盘口才能回测；"
-        "被归入“其他比分”的具体比分不能当作独立盘口替代。"
-    )
     _initialize_strategy_state()
+    strategy_kind_choice = st.radio(
+        "策略类型",
+        options=("精确比分", "总球数"),
+        horizontal=True,
+        key=STRATEGY_KIND_KEY,
+        on_change=_strategy_kind_changed,
+    )
+    strategy_kind: StrategyKind = (
+        "exact_score" if strategy_kind_choice == "精确比分" else "totals"
+    )
     now = now_provider()
     try:
         competitions = service.load_competitions(now=now)
@@ -620,7 +748,10 @@ def render_strategy_page(
     selected_ids = tuple(label_to_id[label] for label in selected_competition_labels)
 
     strategy_choice = st.radio(
-        "资金策略", options=("等量投入", "等预期投入"), horizontal=True
+        "资金策略",
+        options=("等量投入", "等预期投入"),
+        horizontal=True,
+        key=FUND_STRATEGY_KEY,
     )
     date_choice = st.radio(
         "日期范围", options=("整赛季", "自定义日期"), index=1, horizontal=True
@@ -645,51 +776,161 @@ def render_strategy_page(
         if isinstance(chosen, tuple) and len(chosen) == 2:
             start_date, end_date = chosen
 
-    st.markdown("#### 比分盘口与独立止盈")
-    st.caption(
-        "勾选参与策略的比分，并为每行选择官方 Yes 或 No token；多个比分可各自"
-        "止盈，高于 100% 时 CLOB 中间价跳点不会被当成成交。未选比分保留方向"
-        "与止盈参数，但不参与同步或回测。"
+    date_mode = "season" if date_choice == "整赛季" else "custom"
+    has_dates = date_choice == "整赛季" or (
+        start_date is not None and end_date is not None
     )
-    score_header = st.columns(
-        [1.0, 1.4, 3.0], vertical_alignment="bottom", gap="medium"
-    )
-    for column, title in zip(
-        score_header, ("比分", "方向", "止盈（%）"), strict=True
-    ):
-        column.markdown(f"**{title}**")
-    for score in EXACT_SCORE_KEYS:
-        label = _score_label(score)
-        score_row = st.columns(
-            [1.0, 1.4, 3.0],
-            vertical_alignment="bottom",
-            gap="medium",
-        )
-        score_row[0].checkbox(
-            label,
-            key=f"{SCORE_ENABLED_KEY}{score}",
-            on_change=_score_selection_changed,
-        )
-        score_row[1].radio(
-            f"{label} 方向",
-            options=("Yes", "No"),
-            horizontal=True,
-            key=f"{SCORE_OUTCOME_KEY}{score}",
-            label_visibility="collapsed",
-        )
-        score_row[2].number_input(
-            f"{label} 止盈（%）",
-            min_value=100.0,
-            step=10.0,
-            key=f"{TAKE_PROFIT_KEY}{score}",
-            label_visibility="collapsed",
+    totals_scope: StrategyScope | None = None
+    if selected_ids and has_dates:
+        totals_scope = StrategyScope(
+            competition_ids=selected_ids,
+            date_mode=date_mode,
+            start_date=start_date,
+            end_date=end_date,
         )
 
-    selected_scores = _selected_scores_from_state()
-    selected_outcomes = _selected_outcomes_from_state(selected_scores)
+    discovery: TotalsDiscoveryResult | None = None
+    if strategy_kind == "exact_score":
+        st.markdown("#### 精确比分盘口与独立止盈")
+        st.caption(
+            "勾选比分并为每行选择官方 Yes 或 No token。官方没有独立创建的比分"
+            "不会用“其他比分”替代；未选行保留参数但不参与同步。"
+        )
+        market_header = st.columns(
+            [1.0, 1.4, 3.0], vertical_alignment="bottom", gap="medium"
+        )
+        for column, title in zip(
+            market_header, ("比分", "方向", "止盈（%）"), strict=True
+        ):
+            column.markdown(f"**{title}**")
+        for score in EXACT_SCORE_KEYS:
+            label = _score_label(score)
+            row = st.columns(
+                [1.0, 1.4, 3.0], vertical_alignment="bottom", gap="medium"
+            )
+            row[0].checkbox(
+                label,
+                key=f"{SCORE_ENABLED_KEY}{score}",
+                on_change=_leg_selection_changed,
+            )
+            row[1].radio(
+                f"{label} 方向",
+                options=("Yes", "No"),
+                horizontal=True,
+                key=f"{SCORE_OUTCOME_KEY}{score}",
+                label_visibility="collapsed",
+            )
+            row[2].number_input(
+                f"{label} 止盈（%）",
+                min_value=100.0,
+                step=10.0,
+                key=f"{SCORE_TAKE_PROFIT_KEY}{score}",
+                label_visibility="collapsed",
+            )
+        _snapshot_exact_leg_state()
+    else:
+        st.markdown("#### 全场总球数盘口与独立止盈")
+        st.caption(
+            "先扫描当前赛事和日期范围内的官方 totals 元数据，再选择 O/U 阈值、"
+            "Over/Under 和止盈。扫描不完整时不会开放回测。"
+        )
+        expected_scope_key = (
+            totals_discovery_scope_key(totals_scope) if totals_scope else None
+        )
+        previous_scope_key = st.session_state.get(TOTALS_SCOPE_KEY)
+        if expected_scope_key != previous_scope_key:
+            st.session_state[TOTALS_SCOPE_KEY] = expected_scope_key
+            st.session_state.pop(TOTALS_DISCOVERY_KEY, None)
+            st.session_state.pop("strategy_dataset::totals", None)
+            st.session_state.pop("strategy_sync_report::totals", None)
+            st.session_state.pop("strategy_auto_scope::totals", None)
+            st.session_state.pop("strategy_last_auto_sync::totals", None)
+        if st.button("扫描官方总球数盘口", disabled=totals_scope is None):
+            assert totals_scope is not None
+            try:
+                with st.spinner("正在扫描 Gamma 官方盘口元数据…"):
+                    found = service.discover_totals(totals_scope, now=now)
+                st.session_state[TOTALS_DISCOVERY_KEY] = found
+                discovery = found
+                for line in found.lines:
+                    st.session_state.setdefault(
+                        f"{TOTAL_ENABLED_KEY}{line.key}", line.key == "2.5"
+                    )
+                    st.session_state.setdefault(f"{TOTAL_OUTCOME_KEY}{line.key}", "Over")
+                    st.session_state.setdefault(
+                        f"{TOTAL_TAKE_PROFIT_KEY}{line.key}", 300.0
+                    )
+            except Exception as error:  # noqa: BLE001 - surface official API failure
+                st.session_state.pop(TOTALS_DISCOVERY_KEY, None)
+                st.error(f"官方总球数盘口扫描失败：{error}")
+        stored_discovery = st.session_state.get(TOTALS_DISCOVERY_KEY)
+        if (
+            discovery is None
+            and isinstance(stored_discovery, TotalsDiscoveryResult)
+            and stored_discovery.scope_key == expected_scope_key
+        ):
+            discovery = stored_discovery
+        if discovery is not None:
+            st.caption(
+                f"已扫描 {discovery.discovered_matches:,} 场；覆盖率 N/M 表示该阈值"
+                "在扫描比赛中的官方覆盖场次。"
+            )
+            for failure in discovery.failures:
+                st.error(f"扫描不完整：{failure}")
+            totals_state = dict(st.session_state.get(TOTALS_LEG_STATE_KEY, {}))
+            for line in discovery.lines:
+                enabled, outcome, take_profit = totals_state.get(
+                    line.key,
+                    (line.key == "2.5", "Over", 300.0),
+                )
+                st.session_state.setdefault(f"{TOTAL_ENABLED_KEY}{line.key}", enabled)
+                st.session_state.setdefault(f"{TOTAL_OUTCOME_KEY}{line.key}", outcome)
+                st.session_state.setdefault(
+                    f"{TOTAL_TAKE_PROFIT_KEY}{line.key}", take_profit
+                )
+            total_header = st.columns(
+                [1.6, 1.0, 1.4, 2.2], vertical_alignment="bottom", gap="medium"
+            )
+            for column, title in zip(
+                total_header, ("盘口", "覆盖", "方向", "止盈（%）"), strict=True
+            ):
+                column.markdown(f"**{title}**")
+            for line in discovery.lines:
+                row = st.columns(
+                    [1.6, 1.0, 1.4, 2.2],
+                    vertical_alignment="bottom",
+                    gap="medium",
+                )
+                row[0].checkbox(
+                    line.label,
+                    key=f"{TOTAL_ENABLED_KEY}{line.key}",
+                    on_change=_leg_selection_changed,
+                )
+                row[1].write(f"{line.available_matches}/{line.total_matches}")
+                row[2].radio(
+                    f"{line.label} 方向",
+                    options=("Over", "Under"),
+                    horizontal=True,
+                    key=f"{TOTAL_OUTCOME_KEY}{line.key}",
+                    label_visibility="collapsed",
+                )
+                row[3].number_input(
+                    f"{line.label} 止盈（%）",
+                    min_value=100.0,
+                    step=10.0,
+                    key=f"{TOTAL_TAKE_PROFIT_KEY}{line.key}",
+                    label_visibility="collapsed",
+                )
+            _snapshot_totals_leg_state(discovery)
+
+    selected_legs = (
+        _selected_exact_legs_from_state()
+        if strategy_kind == "exact_score"
+        else _selected_totals_legs_from_state(discovery)
+    )
     average_column, total_column = st.columns(2)
     average_column.number_input(
-        "平均每比分投入（$）",
+        "平均每盘口腿投入（$）",
         min_value=0.01,
         step=1.0,
         key="strategy_average_stake",
@@ -708,53 +949,60 @@ def render_strategy_page(
         )
 
     config = None
-    has_dates = date_choice == "整赛季" or (start_date is not None and end_date is not None)
     budget_is_valid = float(st.session_state["strategy_total_stake"]) > 0
-    if selected_ids and selected_scores and has_dates and budget_is_valid:
+    discovery_ready = strategy_kind == "exact_score" or (
+        discovery is not None and discovery.complete
+    )
+    if (
+        selected_ids
+        and selected_legs
+        and has_dates
+        and budget_is_valid
+        and discovery_ready
+    ):
         config = BacktestConfig(
             competition_ids=selected_ids,
-            date_mode="season" if date_choice == "整赛季" else "custom",
+            date_mode=date_mode,
             start_date=start_date,
             end_date=end_date,
+            strategy_kind=strategy_kind,
             strategy_mode=(
                 "equal_stake" if strategy_choice == "等量投入" else "equal_payout"
             ),
-            selected_scores=selected_scores,
-            selected_outcomes=selected_outcomes,
+            selected_legs=selected_legs,
             total_match_stake=float(st.session_state["strategy_total_stake"]),
-            take_profit_percentages=tuple(
-                (
-                    score,
-                    float(st.session_state[f"{TAKE_PROFIT_KEY}{score}"]),
-                )
-                for score in EXACT_SCORE_KEYS
-            ),
         )
 
+    dataset_state_key = f"strategy_dataset::{strategy_kind}"
+    report_state_key = f"strategy_sync_report::{strategy_kind}"
+    auto_scope_state_key = f"strategy_auto_scope::{strategy_kind}"
+    last_auto_state_key = f"strategy_last_auto_sync::{strategy_kind}"
     sync_clicked = st.button("同步并回测", type="primary")
     if sync_clicked:
         if config is None:
-            st.warning("请至少选择一个赛事和一个比分，并提供完整日期范围。")
+            st.warning(
+                "请完成赛事、日期、官方盘口扫描和盘口腿选择，并提供有效预算。"
+            )
         else:
             try:
                 with st.spinner("正在从 Polymarket 官方 API 获取数据…"):
                     dataset = service.fetch_dataset(config, now=now)
-                st.session_state["strategy_dataset"] = dataset
-                st.session_state["strategy_sync_report"] = dataset.report
+                st.session_state[dataset_state_key] = dataset
+                st.session_state[report_state_key] = dataset.report
                 if _needs_auto_retry(dataset.report, open_matches=dataset.open_matches):
-                    st.session_state["strategy_auto_scope"] = sync_scope_key(config)
-                    st.session_state["strategy_last_auto_sync"] = now
+                    st.session_state[auto_scope_state_key] = sync_scope_key(config)
+                    st.session_state[last_auto_state_key] = now
                 else:
-                    st.session_state.pop("strategy_auto_scope", None)
-                    st.session_state.pop("strategy_last_auto_sync", None)
+                    st.session_state.pop(auto_scope_state_key, None)
+                    st.session_state.pop(last_auto_state_key, None)
             except Exception as error:  # noqa: BLE001 - never fall back to stale data
-                st.session_state.pop("strategy_dataset", None)
-                st.session_state.pop("strategy_sync_report", None)
-                st.session_state["strategy_auto_scope"] = sync_scope_key(config)
-                st.session_state["strategy_last_auto_sync"] = now
+                st.session_state.pop(dataset_state_key, None)
+                st.session_state.pop(report_state_key, None)
+                st.session_state[auto_scope_state_key] = sync_scope_key(config)
+                st.session_state[last_auto_state_key] = now
                 st.error(f"同步失败：{error}")
 
-    sync_report = st.session_state.get("strategy_sync_report")
+    sync_report = st.session_state.get(report_state_key)
     if isinstance(sync_report, SyncReport):
         st.caption(_sync_caption(sync_report))
         if failure_message := _api_failure_message(sync_report):
@@ -763,34 +1011,34 @@ def render_strategy_page(
     def refresh_open_matches() -> None:
         if config is None:
             return
-        if st.session_state.get("strategy_auto_scope") != sync_scope_key(config):
+        if st.session_state.get(auto_scope_state_key) != sync_scope_key(config):
             return
-        last_sync = st.session_state.get("strategy_last_auto_sync")
+        last_sync = st.session_state.get(last_auto_state_key)
         refresh_now = now_provider()
         if isinstance(last_sync, datetime) and refresh_now - last_sync < timedelta(seconds=55):
             return
         try:
             dataset = service.fetch_dataset(config, now=refresh_now)
             report = dataset.report
-            st.session_state["strategy_dataset"] = dataset
-            st.session_state["strategy_sync_report"] = report
-            st.session_state["strategy_last_auto_sync"] = refresh_now
+            st.session_state[dataset_state_key] = dataset
+            st.session_state[report_state_key] = report
+            st.session_state[last_auto_state_key] = refresh_now
             st.caption(f"自动更新：{_sync_caption(report)}")
             if not _needs_auto_retry(report, open_matches=dataset.open_matches):
-                st.session_state.pop("strategy_auto_scope", None)
-                st.session_state.pop("strategy_last_auto_sync", None)
+                st.session_state.pop(auto_scope_state_key, None)
+                st.session_state.pop(last_auto_state_key, None)
                 st.rerun()
         except Exception as error:  # noqa: BLE001 - never retain stale API data
-            st.session_state.pop("strategy_dataset", None)
-            st.session_state.pop("strategy_sync_report", None)
+            st.session_state.pop(dataset_state_key, None)
+            st.session_state.pop(report_state_key, None)
             st.warning(f"自动更新失败，当前不展示旧数据：{error}")
 
     refresh_open_matches()
 
     if config is None:
-        st.info("选择赛事和比分后，点击“同步并回测”从官方 API 获取数据。")
+        st.info("完成盘口配置后，点击“同步并回测”从官方 API 获取数据。")
         return
-    dataset = st.session_state.get("strategy_dataset")
+    dataset = st.session_state.get(dataset_state_key)
     if not isinstance(dataset, StrategyDataset) or dataset.scope_key != sync_scope_key(config):
         st.info("当前条件尚未获取官方 API 数据，请点击“同步并回测”。")
         return
@@ -816,8 +1064,8 @@ def render_strategy_page(
     _render_summary(report)
     st.markdown("#### 按赛事统计")
     st.dataframe(_competition_frame(report), hide_index=True, width="stretch")
-    st.markdown("#### 赛事 × 比分止盈明细")
-    st.dataframe(_score_frame(report), hide_index=True, width="stretch")
+    st.markdown("#### 赛事 × 盘口止盈明细")
+    st.dataframe(_market_frame(report), hide_index=True, width="stretch")
     st.plotly_chart(_cumulative_figure(report), width="stretch")
     st.markdown("#### 逐场明细")
     for state_key in DETAIL_STATE_KEYS:
@@ -831,7 +1079,7 @@ def render_strategy_page(
         else:
             st.session_state[DETAIL_MATCH_KEY] = selected_result.match_id
             st.session_state[DETAIL_PAGE_KEY] = 0
-            st.session_state.pop(DETAIL_SCORE_KEY, None)
+            st.session_state.pop(DETAIL_MARKET_KEY, None)
             _render_match_detail_dialog(selected_result, selected_source)
     unavailable, data_failures = _partition_exclusions(report.exclusions)
     if data_failures:

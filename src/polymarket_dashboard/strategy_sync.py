@@ -5,12 +5,14 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
+from decimal import Decimal
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
 from .backtest import (
     BacktestConfig,
+    DateMode,
     MarketBacktestData,
     MatchBacktestData,
     OutcomeLabel,
@@ -95,7 +97,44 @@ class CompetitionInfo:
     updated_at: datetime
 
 
-def _date_bounds(config: BacktestConfig) -> tuple[datetime | None, datetime | None]:
+@dataclass(frozen=True, slots=True)
+class StrategyScope:
+    competition_ids: tuple[str, ...]
+    date_mode: DateMode
+    start_date: date | None = None
+    end_date: date | None = None
+
+    def __post_init__(self) -> None:
+        if not self.competition_ids:
+            raise ValueError("至少选择一个赛事")
+        if self.date_mode == "custom":
+            if self.start_date is None or self.end_date is None:
+                raise ValueError("自定义日期必须同时提供开始和结束日期")
+            if self.start_date > self.end_date:
+                raise ValueError("开始日期不能晚于结束日期")
+
+
+@dataclass(frozen=True, slots=True)
+class TotalsLineCoverage:
+    key: str
+    label: str
+    available_matches: int
+    total_matches: int
+
+
+@dataclass(frozen=True, slots=True)
+class TotalsDiscoveryResult:
+    scope_key: str
+    lines: tuple[TotalsLineCoverage, ...]
+    discovered_matches: int
+    failures: tuple[str, ...] = ()
+
+    @property
+    def complete(self) -> bool:
+        return not self.failures
+
+
+def _date_bounds(config: BacktestConfig | StrategyScope) -> tuple[datetime | None, datetime | None]:
     if config.date_mode == "season":
         return None, None
     assert config.start_date is not None
@@ -110,15 +149,25 @@ def _date_bounds(config: BacktestConfig) -> tuple[datetime | None, datetime | No
     return start, end
 
 
+def totals_discovery_scope_key(scope: StrategyScope) -> str:
+    competitions = ",".join(sorted(scope.competition_ids))
+    start = scope.start_date.isoformat() if scope.start_date else ""
+    end = scope.end_date.isoformat() if scope.end_date else ""
+    return f"totals|{competitions}|{scope.date_mode}|{start}|{end}"
+
+
 def sync_scope_key(config: BacktestConfig) -> str:
     competitions = ",".join(sorted(config.competition_ids))
-    scores = ",".join(config.selected_scores)
-    outcomes = ",".join(
-        f"{score}:{config.outcome_for_score(score)}" for score in config.selected_scores
+    legs = ",".join(
+        f"{leg.key}:{leg.outcome_label}:{leg.take_profit_percentage:g}"
+        for leg in config.selected_legs
     )
     start = config.start_date.isoformat() if config.start_date else ""
     end = config.end_date.isoformat() if config.end_date else ""
-    return f"{competitions}|{config.date_mode}|{start}|{end}|{scores}|{outcomes}"
+    return (
+        f"{config.strategy_kind}|{competitions}|{config.date_mode}|"
+        f"{start}|{end}|{legs}"
+    )
 
 
 def _score_market(markets: tuple[MarketInfo, ...], score: str) -> MarketInfo | None:
@@ -129,6 +178,33 @@ def _score_market(markets: tuple[MarketInfo, ...], score: str) -> MarketInfo | N
         if match and f"{int(match.group(1))}-{int(match.group(2))}" == score:
             return market
     return None
+
+
+def _totals_market(markets: tuple[MarketInfo, ...], key: str) -> MarketInfo | None:
+    matches = [
+        market
+        for market in markets
+        if market.market_type == "totals"
+        and market.line is not None
+        and _canonical_totals_line(market.line) == key
+    ]
+    if len(matches) > 1:
+        raise ValueError(f"重复总球数盘口 {key}")
+    return matches[0] if matches else None
+
+
+def _strategy_market(
+    markets: tuple[MarketInfo, ...],
+    config: BacktestConfig,
+    key: str,
+) -> MarketInfo | None:
+    if config.strategy_kind == "exact_score":
+        return _score_market(markets, key)
+    return _totals_market(markets, key)
+
+
+def _strategy_market_type(config: BacktestConfig) -> str:
+    return "soccer_exact_score" if config.strategy_kind == "exact_score" else "totals"
 
 
 def _outcome_index(market: MarketInfo, outcome_label: OutcomeLabel) -> int:
@@ -165,7 +241,38 @@ def _utc_minute_start(value: datetime) -> datetime:
 
 
 def _base_match_title(title: str) -> str:
-    return re.sub(r"\s*-\s*Exact Score\s*$", "", title, flags=re.IGNORECASE).casefold()
+    return re.sub(
+        r"\s*-\s*(?:Exact Score|More Markets)\s*$",
+        "",
+        title,
+        flags=re.IGNORECASE,
+    ).casefold()
+
+
+def _canonical_totals_line(value: float) -> str:
+    return format(Decimal(str(value)).normalize(), "f")
+
+
+def _associated_groups(
+    root: EventGroup,
+    candidates: list[EventGroup],
+    used_ids: set[str],
+) -> list[EventGroup]:
+    available = [group for group in candidates if group.id not in used_ids]
+    if root.game_id is not None:
+        game_matches = [
+            group
+            for group in available
+            if group.game_id is not None and group.game_id == root.game_id
+        ]
+        if game_matches:
+            return game_matches
+    return [
+        group
+        for group in available
+        if group.start_time == root.start_time
+        and _base_match_title(group.title) == _base_match_title(root.title)
+    ]
 
 
 def _effective_finished_time(
@@ -220,22 +327,113 @@ class StrategyDataService:
         self.trade_loader = trade_loader
         self._competition_catalog: list[CompetitionInfo] = []
 
-    def _complete_exact_group(
+    def discover_totals(
         self,
-        exact: EventGroup,
+        scope: StrategyScope,
+        *,
+        now: datetime,
+    ) -> TotalsDiscoveryResult:
+        """Discover official full-match totals lines without fetching histories."""
+        del now  # The API scope is fully determined by competitions and dates.
+        start_time, end_time = _date_bounds(scope)
+        payloads = self.gamma_client.list_events_by_series(
+            list(scope.competition_ids),
+            start_time_min=start_time,
+            start_time_max=end_time,
+        )
+        groups = [EventGroup.from_api(payload) for payload in payloads]
+        roots = [
+            group
+            for group in groups
+            if group.start_time is not None and group.has_market_type("moneyline")
+        ]
+        totals_groups = [
+            group for group in groups if group.has_market_type("totals")
+        ]
+        used_totals_ids: set[str] = set()
+        coverage: dict[str, int] = {}
+        failures: list[str] = []
+
+        for root in roots:
+            candidates = _associated_groups(root, totals_groups, used_totals_ids)
+            match_lines: set[str] = set()
+            for candidate in candidates:
+                used_totals_ids.add(candidate.id)
+                try:
+                    payload = self.gamma_client.get_event_by_id(candidate.id)
+                    if payload is None:
+                        raise RuntimeError(
+                            f"Gamma event detail {candidate.id} returned no data"
+                        )
+                    refreshed = EventGroup.from_api(payload)
+                except Exception as error:  # noqa: BLE001 - surface scan failures
+                    failures.append(
+                        f"{root.title} / {candidate.id}："
+                        f"{str(error) or error.__class__.__name__}"
+                    )
+                    continue
+
+                for market in refreshed.markets:
+                    if market.market_type != "totals":
+                        continue
+                    if market.line is None:
+                        failures.append(
+                            f"{root.title} / Market {market.id} 缺少有效 line"
+                        )
+                        continue
+                    key = _canonical_totals_line(market.line)
+                    try:
+                        _outcome_index(market, "Over")
+                        _outcome_index(market, "Under")
+                    except ValueError as error:
+                        failures.append(f"{root.title} / {error}")
+                        continue
+                    if key in match_lines:
+                        failures.append(f"{root.title} 重复总球数盘口 {key}")
+                        continue
+                    match_lines.add(key)
+
+            for key in match_lines:
+                coverage[key] = coverage.get(key, 0) + 1
+
+        total_matches = len(roots)
+        lines = tuple(
+            TotalsLineCoverage(
+                key=key,
+                label=f"O/U {key}",
+                available_matches=available_matches,
+                total_matches=total_matches,
+            )
+            for key, available_matches in sorted(
+                coverage.items(), key=lambda item: Decimal(item[0])
+            )
+        )
+        return TotalsDiscoveryResult(
+            scope_key=totals_discovery_scope_key(scope),
+            lines=lines,
+            discovered_matches=total_matches,
+            failures=tuple(failures),
+        )
+
+    def _complete_strategy_group(
+        self,
+        group: EventGroup,
         config: BacktestConfig,
     ) -> EventGroup:
-        """Fetch and validate the authoritative exact-score event for this request."""
-        payload = self.gamma_client.get_event_by_id(exact.id)
+        """Fetch and validate the authoritative event for selected strategy legs."""
+        payload = self.gamma_client.get_event_by_id(group.id)
         if payload is None:
-            raise RuntimeError(f"Gamma event detail {exact.id} returned no data")
+            raise RuntimeError(f"Gamma event detail {group.id} returned no data")
         refreshed = EventGroup.from_api(payload)
-        if not refreshed.has_market_type("soccer_exact_score"):
-            raise ValueError(f"Gamma event detail {exact.id} has no exact-score markets")
-        for score in config.selected_scores:
-            market = _score_market(refreshed.markets, score)
+        market_type = _strategy_market_type(config)
+        if not refreshed.has_market_type(market_type):
+            raise ValueError(
+                f"Gamma event detail {group.id} has no {market_type} markets"
+            )
+        for leg in config.selected_legs:
+            market = _strategy_market(refreshed.markets, config, leg.key)
             if market is not None:
-                _outcome_index(market, config.outcome_for_score(score))
+                _outcome_index(market, leg.outcome_label)
         return refreshed
 
     def load_competitions(
@@ -302,8 +500,9 @@ class StrategyDataService:
         }
         groups = [EventGroup.from_api(payload) for payload in payloads]
         roots = [group for group in groups if group.has_market_type("moneyline")]
-        exact_groups = [
-            group for group in groups if group.has_market_type("soccer_exact_score")
+        market_type = _strategy_market_type(config)
+        strategy_groups = [
+            group for group in groups if group.has_market_type(market_type)
         ]
 
         matches: list[MatchBacktestData] = []
@@ -323,29 +522,17 @@ class StrategyDataService:
         expected_minutes = 0
         missing_minutes = 0
         open_matches = 0
-        used_exact_ids: set[str] = set()
+        used_strategy_ids: set[str] = set()
 
         for root in roots:
-            exact = next(
-                (
-                    group
-                    for group in exact_groups
-                    if group.id not in used_exact_ids
-                    and (
-                        (root.game_id is not None and group.game_id == root.game_id)
-                        or (
-                            group.start_time == root.start_time
-                            and _base_match_title(group.title)
-                            == _base_match_title(root.title)
-                        )
-                    )
-                ),
+            strategy_group = next(
+                iter(_associated_groups(root, strategy_groups, used_strategy_ids)),
                 None,
             )
-            if exact is None or root.start_time is None:
+            if strategy_group is None or root.start_time is None:
                 continue
-            used_exact_ids.add(exact.id)
-            exact = self._complete_exact_group(exact, config)
+            used_strategy_ids.add(strategy_group.id)
+            strategy_group = self._complete_strategy_group(strategy_group, config)
             competition = next(
                 (
                     item
@@ -364,34 +551,44 @@ class StrategyDataService:
             open_matches += int(not ended)
             finished_time = _effective_finished_time(
                 root,
-                exact,
+                strategy_group,
                 ended=ended,
                 now=now,
             )
             typed_markets = {
-                score: market
-                for score in config.selected_scores
-                if (market := _score_market(exact.markets, score)) is not None
+                leg.key: market
+                for leg in config.selected_legs
+                if (
+                    market := _strategy_market(
+                        strategy_group.markets,
+                        config,
+                        leg.key,
+                    )
+                )
+                is not None
             }
             outcome_indexes = {
-                score: _outcome_index(market, config.outcome_for_score(score))
-                for score, market in typed_markets.items()
+                key: _outcome_index(
+                    market,
+                    config.leg_for_key(key).outcome_label,
+                )
+                for key, market in typed_markets.items()
             }
             series = [
                 MarketSeries(
                     market_id=market.id,
-                    event_id=exact.id,
-                    event_title=exact.title,
-                    market_type="soccer_exact_score",
-                    label=score,
-                    outcome_index=outcome_indexes[score],
-                    outcome_label=config.outcome_for_score(score),
-                    token_id=market.token_ids[outcome_indexes[score]],
+                    event_id=strategy_group.id,
+                    event_title=strategy_group.title,
+                    market_type=market_type,
+                    label=key,
+                    outcome_index=outcome_indexes[key],
+                    outcome_label=config.leg_for_key(key).outcome_label,
+                    token_id=market.token_ids[outcome_indexes[key]],
                     condition_id=market.condition_id,
                     closed_time=market.closed_time,
                     min_tick_size=market.min_tick_size,
                 )
-                for score, market in typed_markets.items()
+                for key, market in typed_markets.items()
             ]
             window_start = _utc_minute_start(root.start_time - timedelta(minutes=60))
             history_series: list[MarketSeries] = []
@@ -501,13 +698,14 @@ class StrategyDataService:
                 market_data.append(
                     MarketBacktestData(
                         market_id=market.id,
-                        score=item.label,
+                        market_key=item.label,
+                        market_label=config.leg_for_key(item.label).label,
+                        outcome_label=item.outcome_label,
                         token_id=item.token_id,
                         settlement_value=_settlement_value(
                             market, outcome_indexes[item.label]
                         ),
                         prices=history_result.histories.get(item.token_id, ()),
-                        outcome_label=item.outcome_label,
                         closed_time=market.closed_time,
                         min_tick_size=market.min_tick_size,
                         history_complete=history_ok and (not ended or market.closed),

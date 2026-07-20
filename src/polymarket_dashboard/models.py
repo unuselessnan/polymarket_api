@@ -78,6 +78,7 @@ class MarketInfo:
     question: str
     label: str
     market_type: str
+    line: float | None
     outcomes: tuple[str, ...]
     token_ids: tuple[str, ...]
     outcome_prices: tuple[str, ...]
@@ -108,6 +109,7 @@ class MarketInfo:
             question=str(payload.get("question") or ""),
             label=str(payload.get("groupItemTitle") or payload.get("question") or payload["id"]),
             market_type=str(payload.get("sportsMarketType") or "unknown"),
+            line=_positive_float(payload.get("line")),
             outcomes=outcomes,
             token_ids=token_ids,
             outcome_prices=_array(payload.get("outcomePrices")),

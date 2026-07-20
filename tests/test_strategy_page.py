@@ -37,7 +37,8 @@ finished = kickoff + timedelta(hours=2)
 scores = ("0-0", "0-1", "1-0", "1-1", "2-0")
 markets = tuple(
     MarketBacktestData(
-        market_id=f"market-{score}", score=score, token_id=f"token-{score}",
+        market_id=f"market-{score}", market_key=score, market_label=score,
+        outcome_label="Yes", token_id=f"token-{score}",
         settlement_value=float(index == 2),
         prices=(PricePoint(entry, 0.1 + index * 0.01),
                 PricePoint(kickoff + timedelta(minutes=20), 0.2 + index * 0.01)),
@@ -48,7 +49,8 @@ markets = tuple(
 )
 legs = tuple(
     LegResult(
-        score=score, stake=10.0, entry_time=entry,
+        market_key=score, market_label=score, outcome_label="Yes",
+        stake=10.0, entry_time=entry,
         entry_price=0.1 + index * 0.01, shares=100.0,
         target_price=0.3 + index * 0.01, exit_type="settlement",
         exit_time=finished, exit_price=float(index == 2),
@@ -94,6 +96,61 @@ class FakeService:
                 slug="soccer-fifwc", season_start=None, active=True, updated_at=now,
             ),
         ]
+
+render_strategy_page(FakeService(), now_provider=lambda: now)
+'''
+
+
+def _totals_strategy_script(*, failure: bool = False) -> str:
+    failure_rows = '("event-2 totals API failure",)' if failure else "()"
+    return rf'''
+from datetime import UTC, datetime
+
+import streamlit as st
+
+from polymarket_dashboard.strategy_page import render_strategy_page
+from polymarket_dashboard.strategy_sync import (
+    CompetitionInfo, StrategyDataset, SyncReport, TotalsDiscoveryResult,
+    TotalsLineCoverage, sync_scope_key, totals_discovery_scope_key,
+)
+
+now = datetime(2026, 7, 17, 8, tzinfo=UTC)
+st.session_state.setdefault("totals_fetch_calls", 0)
+
+class FakeService:
+    def load_competitions(self, *, now, force=False):
+        return [CompetitionInfo(
+            series_id="11433", sport_code="fifwc", title="FIFA World Cup",
+            slug="soccer-fifwc", season_start=None, active=True, updated_at=now,
+        )]
+
+    def discover_totals(self, scope, *, now):
+        st.session_state["last_totals_discovery_scope"] = totals_discovery_scope_key(scope)
+        return TotalsDiscoveryResult(
+            scope_key=totals_discovery_scope_key(scope),
+            lines=(
+                TotalsLineCoverage("2.5", "O/U 2.5", 2, 2),
+                TotalsLineCoverage("3.5", "O/U 3.5", 1, 2),
+            ),
+            discovered_matches=2,
+            failures={failure_rows},
+        )
+
+    def fetch_dataset(self, config, *, now):
+        st.session_state["totals_fetch_calls"] += 1
+        st.session_state["last_totals_kind"] = config.strategy_kind
+        st.session_state["last_totals_legs"] = tuple(
+            (leg.key, leg.label, leg.outcome_label, leg.take_profit_percentage)
+            for leg in config.selected_legs
+        )
+        return StrategyDataset(
+            scope_key=sync_scope_key(config), matches=(),
+            report=SyncReport(
+                discovered_matches=0, updated_matches=0,
+                downloaded_price_points=0, failed_tokens=0, failed_batches=0,
+            ),
+            open_matches=0,
+        )
 
 render_strategy_page(FakeService(), now_provider=lambda: now)
 '''
@@ -147,11 +204,83 @@ def test_strategy_page_preserves_custom_dates_while_the_control_is_hidden():
     assert app.date_input[0].value == chosen_range
 
 
-def test_match_detail_content_renders_four_overview_charts_and_full_leg_table():
+def test_totals_page_scans_official_lines_defaults_to_25_over_and_syncs_legs():
+    app = AppTest.from_string(_totals_strategy_script(), default_timeout=10).run()
+    app.multiselect[0].set_value(["世界杯（FIFA World Cup）"])
+    _by_label(app.radio, "策略类型").set_value("总球数")
+    app.run()
+
+    _by_label(app.button, "扫描官方总球数盘口").click()
+    app.run()
+
+    assert not app.exception
+    assert [item.label for item in app.checkbox] == ["O/U 2.5", "O/U 3.5"]
+    assert {item.label for item in app.checkbox if item.value} == {"O/U 2.5"}
+    assert _by_label(app.radio, "O/U 2.5 方向").value == "Over"
+    assert _by_label(app.radio, "O/U 3.5 方向").value == "Over"
+    assert any("2/2" in item.value for item in app.markdown)
+    assert any("1/2" in item.value for item in app.markdown)
+
+    _by_label(app.checkbox, "O/U 3.5").set_value(True)
+    _by_label(app.radio, "O/U 3.5 方向").set_value("Under")
+    app.run()
+    assert _by_label(app.number_input, "本场总投入（$）").value == 20.0
+
+    _by_label(app.button, "同步并回测").click()
+    app.run()
+
+    assert not app.exception
+    assert app.session_state["totals_fetch_calls"] == 1
+    assert app.session_state["last_totals_kind"] == "totals"
+    assert app.session_state["last_totals_legs"] == (
+        ("2.5", "O/U 2.5", "Over", 300.0),
+        ("3.5", "O/U 3.5", "Under", 300.0),
+    )
+
+    _by_label(app.radio, "策略类型").set_value("精确比分")
+    app.run()
+    assert {item.label for item in app.checkbox if item.value} == {"1-1"}
+    assert _by_label(app.number_input, "本场总投入（$）").value == 10.0
+    _by_label(app.radio, "策略类型").set_value("总球数")
+    app.run()
+    assert {item.label for item in app.checkbox if item.value} == {
+        "O/U 2.5",
+        "O/U 3.5",
+    }
+    assert _by_label(app.radio, "O/U 3.5 方向").value == "Under"
+    assert _by_label(app.number_input, "本场总投入（$）").value == 20.0
+    assert "strategy_dataset::totals" in app.session_state
+
+    app.date_input[0].set_value((date(2026, 6, 1), date(2026, 6, 30)))
+    app.run()
+    assert not app.checkbox
+    assert "strategy_totals_discovery" not in app.session_state
+    assert "strategy_dataset::totals" not in app.session_state
+
+
+def test_totals_page_shows_scan_failures_and_blocks_backtest():
+    app = AppTest.from_string(
+        _totals_strategy_script(failure=True), default_timeout=10
+    ).run()
+    app.multiselect[0].set_value(["世界杯（FIFA World Cup）"])
+    _by_label(app.radio, "策略类型").set_value("总球数")
+    app.run()
+    _by_label(app.button, "扫描官方总球数盘口").click()
+    app.run()
+
+    assert any("event-2 totals API failure" in item.value for item in app.error)
+    assert {item.label for item in app.checkbox if item.value} == {"O/U 2.5"}
+    _by_label(app.button, "同步并回测").click()
+    app.run()
+    assert app.session_state["totals_fetch_calls"] == 0
+    assert any("官方盘口扫描" in item.value for item in app.warning)
+
+
+def test_match_detail_content_renders_combined_and_four_leg_charts_with_full_table():
     app = AppTest.from_string(_detail_content_script(), default_timeout=10).run()
 
     assert not app.exception
-    assert len(app.get("plotly_chart")) == 4
+    assert len(app.get("plotly_chart")) == 5
     assert len([button for button in app.button if button.label.startswith("放大 ")]) == 4
     assert _by_label(app.button, "上一页").disabled
     assert not _by_label(app.button, "下一页").disabled
@@ -186,7 +315,7 @@ def test_match_detail_content_pages_to_remaining_score_and_updates_controls():
     app.run()
 
     assert not app.exception
-    assert len(app.get("plotly_chart")) == 1
+    assert len(app.get("plotly_chart")) == 2
     assert not _by_label(app.button, "上一页").disabled
     assert _by_label(app.button, "下一页").disabled
     assert any("第 2 / 2 页" in item.value for item in app.markdown)
@@ -195,7 +324,7 @@ def test_match_detail_content_pages_to_remaining_score_and_updates_controls():
 def test_match_detail_content_opens_one_enlarged_score_and_returns_to_overview():
     app = AppTest.from_string(_detail_content_script(), default_timeout=10).run()
 
-    _by_label(app.button, "放大 0-0 Yes").click()
+    _by_label(app.button, "放大 0-0 · Yes").click()
     app.run()
 
     assert not app.exception
@@ -206,7 +335,7 @@ def test_match_detail_content_opens_one_enlarged_score_and_returns_to_overview()
 
     _by_label(app.button, "返回总览").click()
     app.run()
-    assert len(app.get("plotly_chart")) == 4
+    assert len(app.get("plotly_chart")) == 5
     assert _by_label(app.button, "下一页")
 
 
@@ -215,7 +344,7 @@ def test_match_detail_content_returns_to_the_same_page_after_zooming_page_two():
 
     _by_label(app.button, "下一页").click()
     app.run()
-    _by_label(app.button, "放大 2-0 Yes").click()
+    _by_label(app.button, "放大 2-0 · Yes").click()
     app.run()
 
     assert not app.exception
@@ -226,7 +355,7 @@ def test_match_detail_content_returns_to_the_same_page_after_zooming_page_two():
     app.run()
 
     assert not app.exception
-    assert len(app.get("plotly_chart")) == 1
+    assert len(app.get("plotly_chart")) == 2
     assert any("第 2 / 2 页" in item.value for item in app.markdown)
     assert not _by_label(app.button, "上一页").disabled
     assert _by_label(app.button, "下一页").disabled
@@ -285,10 +414,10 @@ render_strategy_page(FailingService(), now_provider=lambda: now)
 
     assert not app.exception
     assert app.error
-    assert "strategy_auto_scope" in app.session_state
-    assert app.session_state["strategy_last_auto_sync"] is not None
-    assert "strategy_dataset" not in app.session_state
-    assert "strategy_sync_report" not in app.session_state
+    assert "strategy_auto_scope::exact_score" in app.session_state
+    assert app.session_state["strategy_last_auto_sync::exact_score"] is not None
+    assert "strategy_dataset::exact_score" not in app.session_state
+    assert "strategy_sync_report::exact_score" not in app.session_state
 
 
 def _strategy_results_script() -> str:
@@ -320,7 +449,8 @@ def make_match(match_id, title, match_kickoff):
         ended=True,
         markets=(
             MarketBacktestData(
-                market_id=f"{match_id}-market-1-1", score="1-1",
+                market_id=f"{match_id}-market-1-1", market_key="1-1",
+                market_label="1-1", outcome_label="Yes",
                 token_id=f"{match_id}-token-1-1", settlement_value=1.0,
                 min_tick_size=0.001,
                 prices=(PricePoint(match_kickoff - timedelta(minutes=60), 0.1),
@@ -329,7 +459,8 @@ def make_match(match_id, title, match_kickoff):
                                    "BUY", 100.0, f"{match_id}-trade"),),
             ),
             MarketBacktestData(
-                market_id=f"{match_id}-market-0-0", score="0-0",
+                market_id=f"{match_id}-market-0-0", market_key="0-0",
+                market_label="0-0", outcome_label="Yes",
                 token_id=f"{match_id}-token-0-0", settlement_value=0.0,
                 min_tick_size=0.001,
                 prices=(PricePoint(match_kickoff - timedelta(minutes=60), 0.2),),
@@ -348,8 +479,10 @@ class FakeService:
     def fetch_dataset(self, config, *, now):
         st.session_state["fake_sync_calls"] += 1
         st.session_state["last_strategy_mode"] = config.strategy_mode
-        st.session_state["last_selected_scores"] = config.selected_scores
-        st.session_state["last_selected_outcomes"] = config.selected_outcomes
+        st.session_state["last_selected_legs"] = tuple(
+            (leg.key, leg.outcome_label, leg.take_profit_percentage)
+            for leg in config.selected_legs
+        )
         st.session_state["last_total_stake"] = config.total_match_stake
         report = SyncReport(
             discovered_matches=1, updated_matches=0,
@@ -376,7 +509,11 @@ def test_strategy_page_exposes_seventeen_scores_linked_budgets_and_long_results(
     assert not app.exception
     assert [item.label for item in app.multiselect] == ["赛事"]
     assert app.multiselect[0].value == []
-    assert [item.label for item in app.radio[:2]] == ["资金策略", "日期范围"]
+    assert [item.label for item in app.radio[:3]] == [
+        "策略类型",
+        "资金策略",
+        "日期范围",
+    ]
     outcome_radios = [item for item in app.radio if item.label.endswith(" 方向")]
     assert len(outcome_radios) == 17
     assert all(item.value == "Yes" for item in outcome_radios)
@@ -396,14 +533,14 @@ def test_strategy_page_exposes_seventeen_scores_linked_budgets_and_long_results(
     assert {item.label for item in app.checkbox if item.value} == {"1-1"}
     assert _by_label(app.checkbox, "其他比分")
     assert any(
-        "高于 100%" in item.value and "100%" in item.value and "点差" in item.value
+        "BUY taker" in item.value and "CLOB" in item.value and "点差" in item.value
         for item in app.caption
     )
-    assert _by_label(app.number_input, "平均每比分投入（$）").value == 10.0
+    assert _by_label(app.number_input, "平均每盘口腿投入（$）").value == 10.0
     assert _by_label(app.number_input, "本场总投入（$）").value == 10.0
     assert len([item for item in app.number_input if "止盈" in item.label]) == 17
 
-    average = _by_label(app.number_input, "平均每比分投入（$）")
+    average = _by_label(app.number_input, "平均每盘口腿投入（$）")
     average.set_value(12.0)
     app.run()
     assert _by_label(app.number_input, "本场总投入（$）").value == 12.0
@@ -411,13 +548,13 @@ def test_strategy_page_exposes_seventeen_scores_linked_budgets_and_long_results(
     total = _by_label(app.number_input, "本场总投入（$）")
     total.set_value(60.0)
     app.run()
-    assert _by_label(app.number_input, "平均每比分投入（$）").value == 60.0
+    assert _by_label(app.number_input, "平均每盘口腿投入（$）").value == 60.0
 
     _by_label(app.checkbox, "0-0").set_value(True)
     _by_label(app.radio, "0-0 方向").set_value("No")
     app.run()
     assert _by_label(app.radio, "0-0 方向").value == "No"
-    assert _by_label(app.number_input, "平均每比分投入（$）").value == 60.0
+    assert _by_label(app.number_input, "平均每盘口腿投入（$）").value == 60.0
     assert _by_label(app.number_input, "本场总投入（$）").value == 120.0
 
     app.multiselect[0].set_value(["世界杯（FIFA World Cup）"])
@@ -430,13 +567,12 @@ def test_strategy_page_exposes_seventeen_scores_linked_budgets_and_long_results(
     app.run()
     assert app.session_state["fake_sync_calls"] == 1
     assert app.session_state["last_strategy_mode"] == "equal_payout"
-    assert app.session_state["last_selected_scores"] == ("0-0", "1-1")
-    assert app.session_state["last_selected_outcomes"] == (
-        ("0-0", "No"),
-        ("1-1", "Yes"),
+    assert app.session_state["last_selected_legs"] == (
+        ("0-0", "No", 300.0),
+        ("1-1", "Yes", 300.0),
     )
     assert app.session_state["last_total_stake"] == 120.0
-    assert "strategy_auto_scope" not in app.session_state
+    assert "strategy_auto_scope::exact_score" not in app.session_state
     assert len(app.metric) == 8
     assert len(app.dataframe) == 2
     detail_buttons = [button for button in app.button if button.label == "查看明细"]

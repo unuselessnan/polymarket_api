@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from decimal import ROUND_CEILING, Decimal
+from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from typing import Literal
 
 from .history import NEUTRAL_PRICES
@@ -13,15 +13,25 @@ from .models import PricePoint, TradePoint
 EXACT_SCORE_KEYS = tuple(
     [f"{home}-{away}" for home in range(4) for away in range(4)] + ["other"]
 )
-DEFAULT_SELECTED_SCORES = ("1-0", "0-1")
-DEFAULT_TAKE_PROFIT_PERCENTAGES = tuple(
-    (score, 300.0) for score in EXACT_SCORE_KEYS
-)
-
 DateMode = Literal["season", "custom"]
 StrategyMode = Literal["equal_stake", "equal_payout"]
 ExitType = Literal["take_profit", "settlement"]
-OutcomeLabel = Literal["Yes", "No"]
+StrategyKind = Literal["exact_score", "totals"]
+OutcomeLabel = Literal["Yes", "No", "Over", "Under"]
+
+
+@dataclass(frozen=True, slots=True)
+class StrategyLegConfig:
+    key: str
+    label: str
+    outcome_label: OutcomeLabel
+    take_profit_percentage: float
+
+
+DEFAULT_EXACT_SCORE_LEGS = (
+    StrategyLegConfig("1-0", "1-0", "Yes", 300.0),
+    StrategyLegConfig("0-1", "0-1", "Yes", 300.0),
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,48 +40,43 @@ class BacktestConfig:
     date_mode: DateMode
     start_date: date | None = None
     end_date: date | None = None
+    strategy_kind: StrategyKind = "exact_score"
     strategy_mode: StrategyMode = "equal_stake"
-    selected_scores: tuple[str, ...] = DEFAULT_SELECTED_SCORES
-    selected_outcomes: tuple[tuple[str, OutcomeLabel], ...] = ()
+    selected_legs: tuple[StrategyLegConfig, ...] = DEFAULT_EXACT_SCORE_LEGS
     total_match_stake: float = 20.0
-    take_profit_percentages: tuple[
-        tuple[str, float], ...
-    ] = DEFAULT_TAKE_PROFIT_PERCENTAGES
     entry_minutes_before_kickoff: int = 60
 
     def __post_init__(self) -> None:
         if self.strategy_mode not in ("equal_stake", "equal_payout"):
             raise ValueError("资金策略必须是等量投入或等预期投入")
+        if self.strategy_kind not in ("exact_score", "totals"):
+            raise ValueError("策略类型必须是精确比分或总球数")
         if self.total_match_stake <= 0:
             raise ValueError("本场总投入必须大于零")
-        if not self.selected_scores:
-            raise ValueError("至少选择一个比分")
-        if len(set(self.selected_scores)) != len(self.selected_scores):
-            raise ValueError("已选比分不能重复")
-        unknown = set(self.selected_scores) - set(EXACT_SCORE_KEYS)
-        if unknown:
-            raise ValueError(f"不支持的比分：{', '.join(sorted(unknown))}")
-
-        outcome_scores = [score for score, _outcome in self.selected_outcomes]
-        if len(set(outcome_scores)) != len(outcome_scores):
-            raise ValueError("方向比分不能重复")
-        unselected_outcomes = set(outcome_scores) - set(self.selected_scores)
-        if unselected_outcomes:
-            raise ValueError("方向只能配置已选比分")
-        for score, outcome in self.selected_outcomes:
-            if outcome not in ("Yes", "No"):
-                raise ValueError(f"{score} 方向必须是 Yes 或 No")
-
-        target_scores = [score for score, _percent in self.take_profit_percentages]
-        if len(target_scores) != len(EXACT_SCORE_KEYS) or set(target_scores) != set(
-            EXACT_SCORE_KEYS
-        ):
-            raise ValueError("必须为全部 17 个比分提供止盈参数")
-        if len(set(target_scores)) != len(target_scores):
-            raise ValueError("止盈比分不能重复")
-        for score, percent in self.take_profit_percentages:
-            if percent < 100:
-                raise ValueError(f"{score} 止盈必须至少为 100%")
+        if not self.selected_legs:
+            raise ValueError("至少选择一个盘口")
+        keys = [leg.key for leg in self.selected_legs]
+        if len(set(keys)) != len(keys):
+            raise ValueError("已选盘口不能重复")
+        for leg in self.selected_legs:
+            if not leg.key or not leg.label:
+                raise ValueError("盘口键和显示名称不能为空")
+            if leg.take_profit_percentage < 100:
+                raise ValueError(f"{leg.label} 止盈必须至少为 100%")
+            if self.strategy_kind == "exact_score":
+                if leg.key not in EXACT_SCORE_KEYS:
+                    raise ValueError(f"不支持的比分：{leg.key}")
+                if leg.outcome_label not in ("Yes", "No"):
+                    raise ValueError(f"{leg.label} 方向必须是 Yes 或 No")
+            else:
+                try:
+                    line = Decimal(leg.key)
+                except InvalidOperation as error:
+                    raise ValueError(f"总球数盘口键无效：{leg.key}") from error
+                if not line.is_finite() or line <= 0:
+                    raise ValueError(f"总球数盘口键无效：{leg.key}")
+                if leg.outcome_label not in ("Over", "Under"):
+                    raise ValueError(f"{leg.label} 方向必须是 Over 或 Under")
 
         if self.date_mode == "custom":
             if self.start_date is None or self.end_date is None:
@@ -81,20 +86,28 @@ class BacktestConfig:
 
     @property
     def average_stake(self) -> float:
-        return self.total_match_stake / len(self.selected_scores)
+        return self.total_match_stake / len(self.selected_legs)
 
-    def outcome_for_score(self, score: str) -> OutcomeLabel:
-        return dict(self.selected_outcomes).get(score, "Yes")
+    @property
+    def selected_keys(self) -> tuple[str, ...]:
+        return tuple(leg.key for leg in self.selected_legs)
+
+    def leg_for_key(self, key: str) -> StrategyLegConfig:
+        try:
+            return next(leg for leg in self.selected_legs if leg.key == key)
+        except StopIteration as error:
+            raise KeyError(key) from error
 
 
 @dataclass(frozen=True, slots=True)
 class MarketBacktestData:
     market_id: str
-    score: str
+    market_key: str
+    market_label: str
+    outcome_label: OutcomeLabel
     token_id: str
     settlement_value: float | None
     prices: tuple[PricePoint, ...]
-    outcome_label: OutcomeLabel = "Yes"
     closed_time: datetime | None = None
     min_tick_size: float | None = None
     history_complete: bool = True
@@ -129,7 +142,9 @@ class MatchBacktestData:
 
 @dataclass(frozen=True, slots=True)
 class LegResult:
-    score: str
+    market_key: str
+    market_label: str
+    outcome_label: OutcomeLabel
     stake: float
     entry_time: datetime
     entry_price: float
@@ -141,7 +156,6 @@ class LegResult:
     proceeds: float
     pnl: float
     requested_target_price: float | None = None
-    outcome_label: OutcomeLabel = "Yes"
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,29 +210,30 @@ class CompetitionSummary:
 
 
 @dataclass(frozen=True, slots=True)
-class ScoreSummary:
+class MarketSummary:
     competition_id: str
     competition_title: str
-    score: str
+    market_key: str
+    market_label: str
+    outcome_label: OutcomeLabel
     matches: int
     take_profit_hits: int
     take_profit_rate: float
     total_pnl: float
     average_pnl: float
-    outcome_label: OutcomeLabel = "Yes"
 
 
 @dataclass(frozen=True, slots=True)
 class BacktestReport:
     summary: BacktestSummary
     competition_summaries: tuple[CompetitionSummary, ...]
-    score_summaries: tuple[ScoreSummary, ...]
+    market_summaries: tuple[MarketSummary, ...]
     matches: tuple[MatchResult, ...]
     exclusions: tuple[ExcludedMatch, ...]
 
 
-def _target_percent(config: BacktestConfig, score: str) -> float:
-    return dict(config.take_profit_percentages)[score]
+def _target_percent(config: BacktestConfig, market_key: str) -> float:
+    return config.leg_for_key(market_key).take_profit_percentage
 
 
 def _limit_prices(
@@ -227,13 +242,13 @@ def _limit_prices(
     entry_price: float,
 ) -> tuple[float, float]:
     if market.min_tick_size is None:
-        raise ValueError(f"{market.score} 缺少有效最小价格步长")
+        raise ValueError(f"{market.market_label} 缺少有效最小价格步长")
     tick = Decimal(str(market.min_tick_size))
     if not tick.is_finite() or tick <= 0:
-        raise ValueError(f"{market.score} 缺少有效最小价格步长")
+        raise ValueError(f"{market.market_label} 缺少有效最小价格步长")
     requested = (
         Decimal(str(entry_price))
-        * Decimal(str(_target_percent(config, market.score)))
+        * Decimal(str(_target_percent(config, market.market_key)))
         / Decimal("100")
     )
     limit_price = (
@@ -270,13 +285,13 @@ def _portfolio_entries(
 ) -> dict[str, tuple[datetime, float]]:
     if config.strategy_mode == "equal_stake":
         return {
-            score: (points[0].timestamp_utc, points[0].probability)
-            for score, points in candidates.items()
+            key: (points[0].timestamp_utc, points[0].probability)
+            for key, points in candidates.items()
         }
 
     decision_time = max(points[0].timestamp_utc for points in candidates.values())
     return {
-        score: (
+        key: (
             decision_time,
             next(
                 point.probability
@@ -284,26 +299,26 @@ def _portfolio_entries(
                 if point.timestamp_utc <= decision_time
             ),
         )
-        for score, points in candidates.items()
+        for key, points in candidates.items()
     }
 
 
 def _stakes(
     entries: dict[str, tuple[datetime, float]],
     config: BacktestConfig,
-    scores: tuple[str, ...],
+    market_keys: tuple[str, ...],
 ) -> tuple[dict[str, float], float | None]:
     if config.strategy_mode == "equal_stake":
         return (
-            {score: config.average_stake for score in scores},
+            {key: config.average_stake for key in market_keys},
             None,
         )
     price_sum = sum(price for _time, price in entries.values())
     equal_payout = config.total_match_stake / price_sum
     return (
         {
-            score: equal_payout * entries[score][1]
-            for score in scores
+            key: equal_payout * entries[key][1]
+            for key in market_keys
         },
         equal_payout,
     )
@@ -355,14 +370,16 @@ def _backtest_leg(
         exit_price = target_price
     else:
         if market.settlement_value not in (0.0, 1.0):
-            raise ValueError(f"{market.score} 尚未完成结算")
+            raise ValueError(f"{market.market_label} 尚未完成结算")
         exit_type = "settlement"
         exit_time = finished
         exit_price = float(market.settlement_value)
 
     proceeds = shares * exit_price
     return LegResult(
-        score=market.score,
+        market_key=market.market_key,
+        market_label=market.market_label,
+        outcome_label=market.outcome_label,
         stake=stake,
         entry_time=entry_time,
         entry_price=entry_price,
@@ -374,93 +391,94 @@ def _backtest_leg(
         proceeds=proceeds,
         pnl=proceeds - stake,
         requested_target_price=requested_target_price,
-        outcome_label=market.outcome_label,
     )
 
 
 def _backtest_match(
     match: MatchBacktestData, config: BacktestConfig
 ) -> MatchResult:
-    markets = {market.score: market for market in match.markets}
-    available_scores = tuple(
-        score for score in config.selected_scores if score in markets
+    markets = {market.market_key: market for market in match.markets}
+    available_keys = tuple(
+        key for key in config.selected_keys if key in markets
     )
-    if not available_scores:
-        raise ValueError(
-            "官方未提供独立比分盘口："
-            f"{', '.join(config.selected_scores)}（不能用“其他比分”替代）"
-        )
+    if not available_keys:
+        labels = ", ".join(leg.label for leg in config.selected_legs)
+        raise ValueError(f"官方未提供已选盘口：{labels}")
     incomplete = [
-        score for score in available_scores if not markets[score].history_complete
+        key for key in available_keys if not markets[key].history_complete
     ]
     if incomplete:
-        raise ValueError(f"历史数据尚未完整：{', '.join(incomplete)}")
+        labels = ", ".join(markets[key].market_label for key in incomplete)
+        raise ValueError(f"历史数据尚未完整：{labels}")
 
     candidates = {
-        score: _valid_entry_prices(markets[score], match, config)
-        for score in available_scores
+        key: _valid_entry_prices(markets[key], match, config)
+        for key in available_keys
     }
-    buyable_scores = tuple(score for score in available_scores if candidates[score])
-    if not buyable_scores:
-        late_scores = [
-            score
-            for score in available_scores
+    buyable_keys = tuple(key for key in available_keys if candidates[key])
+    if not buyable_keys:
+        late_keys = [
+            key
+            for key in available_keys
             if any(
                 point.probability > 0 and point.timestamp_utc >= match.kickoff
-                for point in markets[score].prices
+                for point in markets[key].prices
             )
         ]
-        if len(late_scores) == len(available_scores):
+        if len(late_keys) == len(available_keys):
+            labels = ", ".join(markets[key].market_label for key in late_keys)
             raise ValueError(
-                f"{', '.join(late_scores)} 官方盘口开盘晚于开赛，"
+                f"{labels} 官方盘口开盘晚于开赛，"
                 "无法按赛前策略买入"
             )
-        pregame_scores = [
-            score
-            for score in available_scores
-            if any(point.timestamp_utc < match.kickoff for point in markets[score].prices)
+        pregame_keys = [
+            key
+            for key in available_keys
+            if any(point.timestamp_utc < match.kickoff for point in markets[key].prices)
         ]
-        if len(pregame_scores) == len(available_scores):
-            raise ValueError(f"{', '.join(available_scores)} 进场分钟缺少有效价格")
-        raise ValueError(f"{', '.join(available_scores)} 缺少赛前买入价")
+        labels = ", ".join(markets[key].market_label for key in available_keys)
+        if len(pregame_keys) == len(available_keys):
+            raise ValueError(f"{labels} 进场分钟缺少有效价格")
+        raise ValueError(f"{labels} 缺少赛前买入价")
 
     incomplete_trades = [
-        score
-        for score in buyable_scores
-        if not markets[score].trades_complete
+        key
+        for key in buyable_keys
+        if not markets[key].trades_complete
     ]
     if incomplete_trades:
-        raise ValueError(f"成交历史尚未完整：{', '.join(incomplete_trades)}")
+        labels = ", ".join(markets[key].market_label for key in incomplete_trades)
+        raise ValueError(f"成交历史尚未完整：{labels}")
 
-    buyable_candidates = {score: candidates[score] for score in buyable_scores}
+    buyable_candidates = {key: candidates[key] for key in buyable_keys}
     entries = _portfolio_entries(buyable_candidates, config)
-    stakes, equal_payout = _stakes(entries, config, buyable_scores)
+    stakes, equal_payout = _stakes(entries, config, buyable_keys)
     target_prices = {
-        score: _limit_prices(markets[score], config, entries[score][1])
-        for score in buyable_scores
+        key: _limit_prices(markets[key], config, entries[key][1])
+        for key in buyable_keys
     }
     take_profit_times = {
-        score: _take_profit_hit_time(
-            markets[score],
+        key: _take_profit_hit_time(
+            markets[key],
             match,
-            entry_time=entries[score][0],
-            target_price=target_prices[score][1],
+            entry_time=entries[key][0],
+            target_price=target_prices[key][1],
         )
-        for score in buyable_scores
+        for key in buyable_keys
     }
     legs = tuple(
         _backtest_leg(
-            markets[score],
+            markets[key],
             match,
             config,
-            entry_time=entries[score][0],
-            entry_price=entries[score][1],
-            stake=stakes[score],
-            requested_target_price=target_prices[score][0],
-            target_price=target_prices[score][1],
-            take_profit_time=take_profit_times[score],
+            entry_time=entries[key][0],
+            entry_price=entries[key][1],
+            stake=stakes[key],
+            requested_target_price=target_prices[key][0],
+            target_price=target_prices[key][1],
+            take_profit_time=take_profit_times[key],
         )
-        for score in buyable_scores
+        for key in buyable_keys
     )
     invested = sum(leg.stake for leg in legs)
     pnl = sum(leg.pnl for leg in legs)
@@ -523,7 +541,7 @@ def run_backtest(
         grouped.setdefault(result.competition_id, []).append(result)
 
     competition_summaries: list[CompetitionSummary] = []
-    score_summaries: list[ScoreSummary] = []
+    market_summaries: list[MarketSummary] = []
     for competition_id, competition_matches in grouped.items():
         competition_title = competition_matches[0].competition_title
         competition_count = len(competition_matches)
@@ -544,23 +562,30 @@ def run_backtest(
                 / competition_count,
             )
         )
-        for score in config.selected_scores:
-            score_legs = [leg for leg in legs if leg.score == score]
-            score_hits = sum(leg.exit_type == "take_profit" for leg in score_legs)
-            score_pnl = sum(leg.pnl for leg in score_legs)
-            score_summaries.append(
-                ScoreSummary(
+        for selected_leg in config.selected_legs:
+            selected_results = [
+                leg for leg in legs if leg.market_key == selected_leg.key
+            ]
+            hit_count = sum(
+                leg.exit_type == "take_profit" for leg in selected_results
+            )
+            market_pnl = sum(leg.pnl for leg in selected_results)
+            market_summaries.append(
+                MarketSummary(
                     competition_id=competition_id,
                     competition_title=competition_title,
-                    score=score,
-                    matches=len(score_legs),
-                    take_profit_hits=score_hits,
+                    market_key=selected_leg.key,
+                    market_label=selected_leg.label,
+                    outcome_label=selected_leg.outcome_label,
+                    matches=len(selected_results),
+                    take_profit_hits=hit_count,
                     take_profit_rate=(
-                        score_hits / len(score_legs) if score_legs else 0.0
+                        hit_count / len(selected_results) if selected_results else 0.0
                     ),
-                    total_pnl=score_pnl,
-                    average_pnl=score_pnl / len(score_legs) if score_legs else 0.0,
-                    outcome_label=config.outcome_for_score(score),
+                    total_pnl=market_pnl,
+                    average_pnl=(
+                        market_pnl / len(selected_results) if selected_results else 0.0
+                    ),
                 )
             )
 
@@ -572,13 +597,13 @@ def run_backtest(
                 key=lambda item: (item.competition_title, item.competition_id),
             )
         ),
-        score_summaries=tuple(
+        market_summaries=tuple(
             sorted(
-                score_summaries,
+                market_summaries,
                 key=lambda item: (
                     item.competition_title,
                     item.competition_id,
-                    EXACT_SCORE_KEYS.index(item.score),
+                    config.selected_keys.index(item.market_key),
                 ),
             )
         ),

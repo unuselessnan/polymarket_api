@@ -54,19 +54,52 @@ def default_selected_market_ids(
     return selected or available
 
 
+def markets_for_type(
+    group: EventGroup, market_type: str
+) -> tuple[MarketInfo, ...]:
+    """Return one market type, with official totals sorted by numeric line."""
+    markets = tuple(
+        market for market in group.markets if market.market_type == market_type
+    )
+    if market_type != "totals":
+        return markets
+    return tuple(
+        sorted(
+            markets,
+            key=lambda market: (
+                market.line is None,
+                market.line if market.line is not None else float("inf"),
+                market.label,
+                market.id,
+            ),
+        )
+    )
+
+
+def _outcome_index(market: MarketInfo, outcome_label: str) -> int | None:
+    indexes = [
+        index
+        for index, label in enumerate(market.outcomes)
+        if label.strip().casefold() == outcome_label.strip().casefold()
+        and index in market.available_outcome_indexes
+    ]
+    return indexes[0] if len(indexes) == 1 else None
+
+
 def build_market_series(
     group: EventGroup,
     *,
     market_type: str,
     selected_market_ids: tuple[str, ...],
-    outcome_index: int,
+    outcome_label: str,
 ) -> list[MarketSeries]:
     selected = set(selected_market_ids)
     result: list[MarketSeries] = []
-    for market in group.markets:
-        if market.market_type != market_type or market.id not in selected:
+    for market in markets_for_type(group, market_type):
+        if market.id not in selected:
             continue
-        if outcome_index not in market.available_outcome_indexes:
+        outcome_index = _outcome_index(market, outcome_label)
+        if outcome_index is None:
             continue
         result.append(
             market.to_series(outcome_index, event_id=group.id, event_title=group.title)

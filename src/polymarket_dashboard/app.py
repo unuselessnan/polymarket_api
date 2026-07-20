@@ -17,6 +17,7 @@ from polymarket_dashboard.dashboard import (
     choose_default_market_type,
     default_selected_market_ids,
     history_window,
+    markets_for_type,
 )
 from polymarket_dashboard.history import HistoryFetchResult, fetch_price_histories
 from polymarket_dashboard.interactive_chart import render_interactive_chart
@@ -126,17 +127,31 @@ def _market_rows(
     group: EventGroup,
     result: HistoryFetchResult,
     *,
-    outcome_index: int,
+    outcome_label: str,
     market_type: str,
 ) -> list[dict[str, object]]:
     rows: list[dict[str, object]] = []
-    for market in group.markets:
-        if market.market_type != market_type:
-            continue
+    for market in markets_for_type(group, market_type):
+        outcome_indexes = [
+            index
+            for index, label in enumerate(market.outcomes)
+            if label.strip().casefold() == outcome_label.strip().casefold()
+            and index in market.available_outcome_indexes
+        ]
+        outcome_index = outcome_indexes[0] if len(outcome_indexes) == 1 else None
         token_id = (
             market.token_ids[outcome_index]
-            if outcome_index < len(market.token_ids)
+            if outcome_index is not None and outcome_index < len(market.token_ids)
             else None
+        )
+        display_label = (
+            market.to_series(
+                outcome_index,
+                event_id=group.id,
+                event_title=group.title,
+            ).label
+            if outcome_index is not None
+            else f"{market.label} · {outcome_label}"
         )
         points = result.histories.get(token_id, ()) if token_id else ()
         quality = result.quality.get(token_id or "")
@@ -150,7 +165,8 @@ def _market_rows(
             {
                 "Market ID": market.id,
                 "Token": token_id,
-                "盘口": market.label,
+                "盘口": display_label,
+                "方向": outcome_label,
                 "类型": market.market_type,
                 "Outcomes": " / ".join(market.outcomes),
                 "成交量": market.volume,
@@ -230,18 +246,38 @@ def render_dashboard(
         help="含多类盘口的事件组默认选择总成交量最高的类型。",
     )
 
-    outcome_direction = st.radio(
+    markets = markets_for_type(group, selected_type)
+    official_outcomes = {
+        label.strip().casefold(): label.strip()
+        for market in markets
+        for label in market.outcomes
+        if label.strip()
+    }
+    preferred = (
+        ("Over", "Under")
+        if selected_type == "totals"
+        else (("Yes", "No") if selected_type == "soccer_exact_score" else ())
+    )
+    outcome_options = tuple(
+        official_outcomes[label.casefold()]
+        for label in preferred
+        if label.casefold() in official_outcomes
+    ) or tuple(official_outcomes.values())
+    if not outcome_options:
+        st.error("所选盘口类型没有可用的官方 outcome。")
+        return
+    outcome_label = st.radio(
         "结果方向",
-        options=("主结果", "反向结果"),
+        options=outcome_options,
         horizontal=True,
         key=f"outcome::{group.id}::{selected_type}",
-        help="主结果对应 Gamma 返回的第一个 outcome；反向结果对应第二个 outcome。",
+        help="按 Gamma 官方 outcome 名称选择；每个盘口会独立解析对应 token。",
     )
-    outcome_index = 0 if outcome_direction == "主结果" else 1
 
-    markets = tuple(market for market in group.markets if market.market_type == selected_type)
     available = tuple(market.id for market in markets)
-    market_labels = {market.id: market.label for market in markets}
+    market_labels = {
+        market.id: f"{market.label} · {outcome_label}" for market in markets
+    }
     selection_key = f"selection::{group.id}::{selected_type}"
     target_key = f"targets::{group.id}::{selected_type}"
     if selection_key not in st.session_state:
@@ -293,7 +329,7 @@ def render_dashboard(
         group,
         market_type=selected_type,
         selected_market_ids=selected_market_ids,
-        outcome_index=outcome_index,
+        outcome_label=outcome_label,
     )
 
     run_every = None if match.root_event.closed else "60s"
@@ -346,14 +382,14 @@ def render_dashboard(
         )
         render_interactive_chart(
             figure,
-            chart_id=f"probability-{group.id}-{outcome_index}",
+            chart_id=f"probability-{group.id}-{outcome_label}",
         )
 
         st.markdown('<div class="section-title">盘口明细</div>', unsafe_allow_html=True)
         rows = _market_rows(
             group,
             result,
-            outcome_index=outcome_index,
+            outcome_label=outcome_label,
             market_type=selected_type,
         )
         frame = pd.DataFrame(rows)

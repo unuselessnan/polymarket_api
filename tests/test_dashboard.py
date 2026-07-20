@@ -7,18 +7,28 @@ from polymarket_dashboard.dashboard import (
     choose_default_market_type,
     default_selected_market_ids,
     history_window,
+    markets_for_type,
 )
 from polymarket_dashboard.models import EventGroup
 
 
-def market(market_id, market_type, volume, *, outcomes='["Yes", "No"]'):
+def market(
+    market_id,
+    market_type,
+    volume,
+    *,
+    outcomes='["Yes", "No"]',
+    tokens=None,
+    line=None,
+):
     return {
         "id": market_id,
         "question": market_id,
         "groupItemTitle": market_id,
         "sportsMarketType": market_type,
         "outcomes": outcomes,
-        "clobTokenIds": f'["primary-{market_id}", "reverse-{market_id}"]',
+        "clobTokenIds": tokens or f'["primary-{market_id}", "reverse-{market_id}"]',
+        "line": line,
         "volumeNum": volume,
         "closed": True,
         "enableOrderBook": True,
@@ -115,17 +125,49 @@ def test_build_market_series_maps_selected_markets_to_primary_or_reverse_outcome
         exact,
         market_type="soccer_exact_score",
         selected_market_ids=("1-2",),
-        outcome_index=0,
+        outcome_label="Yes",
     )
     reverse = build_market_series(
         exact,
         market_type="soccer_exact_score",
         selected_market_ids=("1-2",),
-        outcome_index=1,
+        outcome_label="No",
     )
 
     assert [item.token_id for item in primary] == ["primary-1-2"]
     assert [item.token_id for item in reverse] == ["reverse-1-2"]
+
+
+def test_totals_series_resolves_outcome_by_name_and_sorts_numeric_lines():
+    totals = group(
+        "654700",
+        "Brazil vs. Norway - More Markets",
+        [
+            market(
+                "line-3.5", "totals", 1, outcomes='["Under", "Over"]',
+                tokens='["under-3.5", "over-3.5"]', line=3.5,
+            ),
+            market(
+                "line-2.5", "totals", 1, outcomes='["Over", "Under"]',
+                tokens='["over-2.5", "under-2.5"]', line=2.5,
+            ),
+        ],
+    )
+
+    ordered = markets_for_type(totals, "totals")
+    series = build_market_series(
+        totals,
+        market_type="totals",
+        selected_market_ids=("line-3.5", "line-2.5"),
+        outcome_label="Under",
+    )
+
+    assert [item.line for item in ordered] == [2.5, 3.5]
+    assert [item.token_id for item in series] == ["under-2.5", "under-3.5"]
+    assert [item.label for item in series] == [
+        "line-2.5 · Under",
+        "line-3.5 · Under",
+    ]
 
 
 def test_history_window_runs_from_one_hour_before_kickoff_to_final_whistle():

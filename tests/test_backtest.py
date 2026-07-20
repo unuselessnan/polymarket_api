@@ -4,17 +4,21 @@ from datetime import UTC, date, datetime, timedelta
 import pytest
 
 from polymarket_dashboard.backtest import (
-    DEFAULT_SELECTED_SCORES,
-    DEFAULT_TAKE_PROFIT_PERCENTAGES,
     EXACT_SCORE_KEYS,
     BacktestConfig,
     MarketBacktestData,
     MatchBacktestData,
+    StrategyLegConfig,
     run_backtest,
 )
 from polymarket_dashboard.models import PricePoint, TradePoint
 
 KICKOFF = datetime(2026, 7, 5, 20, tzinfo=UTC)
+DEFAULT_SELECTED_SCORES = ("1-0", "0-1")
+DEFAULT_SELECTED_LEGS = tuple(
+    StrategyLegConfig(score, score, "Yes", 300.0)
+    for score in DEFAULT_SELECTED_SCORES
+)
 
 
 def point(minutes_from_kickoff: int, price: float) -> PricePoint:
@@ -51,7 +55,9 @@ def market(
 ) -> MarketBacktestData:
     return MarketBacktestData(
         market_id=f"market-{score}",
-        score=score,
+        market_key=score,
+        market_label=score,
+        outcome_label="Yes",
         token_id=f"token-{score}",
         settlement_value=settlement,
         prices=prices,
@@ -76,10 +82,22 @@ def match(*markets: MarketBacktestData, ended: bool = True) -> MatchBacktestData
     )
 
 
-def targets(**overrides: float) -> tuple[tuple[str, float], ...]:
-    values = dict(DEFAULT_TAKE_PROFIT_PERCENTAGES)
-    values.update(overrides)
-    return tuple((score, values[score]) for score in EXACT_SCORE_KEYS)
+def legs(
+    *keys: str,
+    outcomes: dict[str, str] | None = None,
+    take_profits: dict[str, float] | None = None,
+) -> tuple[StrategyLegConfig, ...]:
+    outcomes = outcomes or {}
+    take_profits = take_profits or {}
+    return tuple(
+        StrategyLegConfig(
+            key,
+            key,
+            outcomes.get(key, "Yes"),  # type: ignore[arg-type]
+            take_profits.get(key, 300.0),
+        )
+        for key in keys
+    )
 
 
 def config(**overrides: object) -> BacktestConfig:
@@ -88,9 +106,8 @@ def config(**overrides: object) -> BacktestConfig:
         "date_mode": "custom",
         "start_date": date(2026, 7, 1),
         "end_date": date(2026, 7, 31),
-        "selected_scores": DEFAULT_SELECTED_SCORES,
+        "selected_legs": DEFAULT_SELECTED_LEGS,
         "total_match_stake": 20.0,
-        "take_profit_percentages": DEFAULT_TAKE_PROFIT_PERCENTAGES,
     }
     values.update(overrides)
     return BacktestConfig(**values)  # type: ignore[arg-type]
@@ -103,22 +120,22 @@ def test_exact_score_pool_contains_grid_and_other_score():
     assert DEFAULT_SELECTED_SCORES == ("1-0", "0-1")
 
 
-def test_selected_outcomes_default_to_yes_and_allow_explicit_no():
-    default = config(selected_scores=("1-0",), total_match_stake=10)
+def test_exact_score_leg_outcome_defaults_to_yes_and_allows_explicit_no():
+    default = config(selected_legs=legs("1-0"), total_match_stake=10)
     selected_no = config(
-        selected_scores=("1-0",),
-        selected_outcomes=(("1-0", "No"),),
+        selected_legs=legs("1-0", outcomes={"1-0": "No"}),
         total_match_stake=10,
     )
 
-    assert default.outcome_for_score("1-0") == "Yes"
-    assert selected_no.outcome_for_score("1-0") == "No"
+    assert default.leg_for_key("1-0").outcome_label == "Yes"
+    assert selected_no.leg_for_key("1-0").outcome_label == "No"
 
 
 def test_no_outcome_flows_through_settlement_leg_and_score_summary():
     selected_market = MarketBacktestData(
         market_id="market-1-0",
-        score="1-0",
+        market_key="1-0",
+        market_label="1-0",
         outcome_label="No",
         token_id="no-token-1-0",
         settlement_value=1.0,
@@ -129,8 +146,7 @@ def test_no_outcome_flows_through_settlement_leg_and_score_summary():
     report = run_backtest(
         [match(selected_market)],
         config(
-            selected_scores=("1-0",),
-            selected_outcomes=(("1-0", "No"),),
+            selected_legs=legs("1-0", outcomes={"1-0": "No"}),
             total_match_stake=10,
         ),
     )
@@ -139,7 +155,7 @@ def test_no_outcome_flows_through_settlement_leg_and_score_summary():
     assert leg.outcome_label == "No"
     assert leg.exit_type == "settlement"
     assert leg.pnl == 40.0
-    assert report.score_summaries[0].outcome_label == "No"
+    assert report.market_summaries[0].outcome_label == "No"
 
 
 def test_incomplete_selected_history_excludes_match_even_when_prices_exist():
@@ -173,7 +189,7 @@ def test_late_market_is_skipped_when_another_selected_score_is_buyable():
 
     assert report.summary.valid_matches == 1
     assert report.summary.excluded_matches == 0
-    assert [leg.score for leg in report.matches[0].legs] == ["0-1"]
+    assert [leg.market_key for leg in report.matches[0].legs] == ["0-1"]
     assert report.matches[0].invested == pytest.approx(10)
 
 
@@ -203,7 +219,7 @@ def test_neutral_or_missing_entry_minute_is_not_backfilled(neutral_price):
 
     report = run_backtest(
         [selected],
-        config(selected_scores=("1-0",), total_match_stake=10),
+        config(selected_legs=legs("1-0"), total_match_stake=10),
     )
 
     assert report.summary.valid_matches == 0
@@ -229,7 +245,7 @@ def test_entry_uses_utc_minute_bucket_when_kickoff_has_seconds():
 
     report = run_backtest(
         [selected],
-        config(selected_scores=("1-0",), total_match_stake=10),
+        config(selected_legs=legs("1-0"), total_match_stake=10),
     )
 
     assert report.summary.valid_matches == 1
@@ -291,9 +307,8 @@ def test_neutral_buy_trade_does_not_trigger_take_profit(neutral_price):
     report = run_backtest(
         [selected],
         config(
-            selected_scores=("1-0",),
+            selected_legs=legs("1-0", take_profits={"1-0": 200}),
             total_match_stake=10,
-            take_profit_percentages=targets(**{"1-0": 200}),
         ),
     )
 
@@ -318,9 +333,8 @@ def test_limit_sell_uses_first_qualifying_buy_at_tick_rounded_price():
     report = run_backtest(
         [selected],
         config(
-            selected_scores=("1-0",),
+            selected_legs=legs("1-0", take_profits={"1-0": 110}),
             total_match_stake=9.5,
-            take_profit_percentages=targets(**{"1-0": 110}),
         ),
     )
 
@@ -339,7 +353,7 @@ def test_missing_tick_size_excludes_limit_order_leg():
 
     report = run_backtest(
         [selected],
-        config(selected_scores=("1-0",), total_match_stake=10),
+        config(selected_legs=legs("1-0"), total_match_stake=10),
     )
 
     assert report.summary.valid_matches == 0
@@ -365,7 +379,9 @@ def test_equal_payout_uses_configured_entry_minute_and_equalizes_shares():
         config(
             strategy_mode="equal_payout",
             total_match_stake=42.0,
-            take_profit_percentages=targets(**{"1-0": 900, "0-1": 400}),
+            selected_legs=legs(
+                "1-0", "0-1", take_profits={"1-0": 900, "0-1": 400}
+            ),
         ),
     )
 
@@ -390,15 +406,15 @@ def test_unselected_markets_are_ignored_but_missing_selected_market_excludes_mat
 
     included = run_backtest(
         [available],
-        config(selected_scores=("1-0",), total_match_stake=10),
+        config(selected_legs=legs("1-0"), total_match_stake=10),
     )
     excluded = run_backtest([available], config())
 
     assert included.summary.valid_matches == 1
-    assert [leg.score for leg in included.matches[0].legs] == ["1-0"]
+    assert [leg.market_key for leg in included.matches[0].legs] == ["1-0"]
     assert excluded.summary.valid_matches == 1
     assert excluded.summary.excluded_matches == 0
-    assert [leg.score for leg in excluded.matches[0].legs] == ["1-0"]
+    assert [leg.market_key for leg in excluded.matches[0].legs] == ["1-0"]
 
 
 def test_missing_selected_market_buys_the_other_available_score_only():
@@ -410,7 +426,7 @@ def test_missing_selected_market_buys_the_other_available_score_only():
 
     assert report.summary.valid_matches == 1
     assert report.summary.excluded_matches == 0
-    assert [leg.score for leg in report.matches[0].legs] == ["1-0"]
+    assert [leg.market_key for leg in report.matches[0].legs] == ["1-0"]
     assert report.matches[0].invested == pytest.approx(10)
 
 
@@ -422,9 +438,7 @@ def test_match_is_excluded_when_none_of_the_selected_markets_exist():
     report = run_backtest([selected], config())
 
     assert report.summary.valid_matches == 0
-    assert report.exclusions[0].reason == (
-        "官方未提供独立比分盘口：1-0, 0-1（不能用“其他比分”替代）"
-    )
+    assert report.exclusions[0].reason == "官方未提供已选盘口：1-0, 0-1"
 
 
 def test_equal_payout_keeps_full_match_budget_when_only_one_score_is_available():
@@ -437,7 +451,7 @@ def test_equal_payout_keeps_full_match_budget_when_only_one_score_is_available()
     )
 
     result = report.matches[0]
-    assert [leg.score for leg in result.legs] == ["1-0"]
+    assert [leg.market_key for leg in result.legs] == ["1-0"]
     assert result.invested == pytest.approx(20)
     assert result.legs[0].stake == pytest.approx(20)
     assert result.equal_payout_amount == pytest.approx(200)
@@ -450,14 +464,14 @@ def test_other_score_is_a_regular_selectable_settlement_leg():
 
     report = run_backtest(
         [selected],
-        config(selected_scores=("other",), total_match_stake=10),
+        config(selected_legs=legs("other"), total_match_stake=10),
     )
 
-    assert report.matches[0].legs[0].score == "other"
+    assert report.matches[0].legs[0].market_key == "other"
     assert report.matches[0].pnl == pytest.approx(30)
 
 
-def test_competition_and_score_summaries_are_generic():
+def test_competition_and_market_summaries_are_generic():
     selected = match(
         market(
             "1-0",
@@ -473,7 +487,7 @@ def test_competition_and_score_summaries_are_generic():
     assert competition.take_profit_hits == 1
     assert competition.take_profit_legs == 2
     assert competition.take_profit_rate == pytest.approx(0.5)
-    by_score = {item.score: item for item in report.score_summaries}
+    by_score = {item.market_key: item for item in report.market_summaries}
     assert by_score["1-0"].take_profit_hits == 1
     assert by_score["0-1"].take_profit_hits == 0
     assert by_score["1-0"].matches == 1
@@ -483,36 +497,20 @@ def test_competition_and_score_summaries_are_generic():
     ("overrides", "message"),
     [
         ({"total_match_stake": 0}, "本场总投入"),
-        ({"selected_scores": ()}, "至少选择一个比分"),
-        ({"selected_scores": ("4-4",)}, "不支持的比分"),
-        ({"selected_scores": ("1-0", "1-0")}, "不能重复"),
+        ({"selected_legs": ()}, "至少选择一个盘口"),
+        ({"selected_legs": legs("4-4")}, "不支持的比分"),
+        ({"selected_legs": legs("1-0", "1-0")}, "不能重复"),
         (
             {
-                "selected_scores": ("1-0",),
-                "selected_outcomes": (("1-0", "No"), ("1-0", "Yes")),
-            },
-            "方向比分不能重复",
-        ),
-        (
-            {
-                "selected_scores": ("1-0",),
-                "selected_outcomes": (("0-1", "No"),),
-            },
-            "方向只能配置已选比分",
-        ),
-        (
-            {
-                "selected_scores": ("1-0",),
-                "selected_outcomes": (("1-0", "Maybe"),),
+                "selected_legs": legs("1-0", outcomes={"1-0": "Maybe"}),
             },
             "方向必须是 Yes 或 No",
         ),
         ({"strategy_mode": "unknown"}, "资金策略"),
         (
-            {"take_profit_percentages": targets(**{"1-0": 99})},
+            {"selected_legs": legs("1-0", take_profits={"1-0": 99})},
             "1-0 止盈",
         ),
-        ({"take_profit_percentages": (("1-0", 300.0),)}, "17 个比分"),
         ({"start_date": None}, "自定义日期"),
         ({"start_date": date(2026, 8, 1)}, "开始日期"),
     ],
@@ -530,7 +528,11 @@ def test_target_above_one_is_held_to_official_settlement():
 
     report = run_backtest(
         [selected],
-        config(take_profit_percentages=targets(**{"1-0": 300, "0-1": 400})),
+        config(
+            selected_legs=legs(
+                "1-0", "0-1", take_profits={"1-0": 300, "0-1": 400}
+            )
+        ),
     )
 
     assert [leg.target_price for leg in report.matches[0].legs] == pytest.approx(
@@ -559,7 +561,11 @@ def test_one_hundred_percent_target_waits_for_verified_buy():
 
     report = run_backtest(
         [selected],
-        config(take_profit_percentages=targets(**{"1-0": 100, "0-1": 100})),
+        config(
+            selected_legs=legs(
+                "1-0", "0-1", take_profits={"1-0": 100, "0-1": 100}
+            )
+        ),
     )
 
     result = report.matches[0]
@@ -581,9 +587,8 @@ def test_one_hundred_percent_target_requires_complete_trade_history():
     report = run_backtest(
         [selected],
         config(
-            selected_scores=("1-0",),
+            selected_legs=legs("1-0", take_profits={"1-0": 100}),
             total_match_stake=10,
-            take_profit_percentages=targets(**{"1-0": 100}),
         ),
     )
 
@@ -596,7 +601,7 @@ def test_entry_price_must_be_strictly_before_kickoff():
 
     report = run_backtest(
         [selected],
-        config(selected_scores=("1-0",), total_match_stake=10),
+        config(selected_legs=legs("1-0"), total_match_stake=10),
     )
 
     assert report.summary.valid_matches == 0
@@ -611,7 +616,7 @@ def test_open_matches_are_completely_ignored():
 
     report = run_backtest(
         [selected],
-        config(selected_scores=("1-0",), total_match_stake=10),
+        config(selected_legs=legs("1-0"), total_match_stake=10),
     )
 
     assert report.summary.valid_matches == 0

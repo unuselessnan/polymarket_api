@@ -60,7 +60,7 @@ def test_market_rows_only_include_the_selected_market_type():
     rows = _market_rows(
         group,
         HistoryFetchResult(histories={}, failures={}),
-        outcome_index=0,
+        outcome_label="Brazil",
         market_type="moneyline",
     )
 
@@ -102,7 +102,7 @@ def test_market_rows_show_official_quality_without_gamma_price_fallback():
             failures={},
             quality={"yes-token": quality},
         ),
-        outcome_index=0,
+        outcome_label="Yes",
         market_type="soccer_exact_score",
     )
 
@@ -112,6 +112,46 @@ def test_market_rows_show_official_quality_without_gamma_price_fallback():
     assert rows[0]["过滤 50% 点"] == 2
     assert rows[0]["缺失分钟"] == 3
     assert rows[0]["分钟完整率"] == 0
+
+
+def test_totals_market_rows_show_full_direction_and_numeric_line_order():
+    group = EventGroup.from_api(
+        {
+            "id": "event",
+            "title": "A vs. B - More Markets",
+            "markets": [
+                {
+                    "id": "3.5",
+                    "groupItemTitle": "O/U 3.5",
+                    "sportsMarketType": "totals",
+                    "line": 3.5,
+                    "outcomes": '["Under", "Over"]',
+                    "clobTokenIds": '["under-3.5", "over-3.5"]',
+                    "enableOrderBook": True,
+                },
+                {
+                    "id": "2.5",
+                    "groupItemTitle": "O/U 2.5",
+                    "sportsMarketType": "totals",
+                    "line": 2.5,
+                    "outcomes": '["Over", "Under"]',
+                    "clobTokenIds": '["over-2.5", "under-2.5"]',
+                    "enableOrderBook": True,
+                },
+            ],
+        }
+    )
+
+    rows = _market_rows(
+        group,
+        HistoryFetchResult(histories={}, failures={}),
+        outcome_label="Under",
+        market_type="totals",
+    )
+
+    assert [row["盘口"] for row in rows] == ["O/U 2.5 · Under", "O/U 3.5 · Under"]
+    assert [row["方向"] for row in rows] == ["Under", "Under"]
+    assert [row["Token"] for row in rows] == ["under-2.5", "under-3.5"]
 
 
 def test_history_loaders_call_the_official_fetcher_without_streamlit_data_cache(

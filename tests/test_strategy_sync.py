@@ -3,7 +3,11 @@ from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
-from polymarket_dashboard.backtest import EXACT_SCORE_KEYS, BacktestConfig
+from polymarket_dashboard.backtest import (
+    EXACT_SCORE_KEYS,
+    BacktestConfig,
+    StrategyLegConfig,
+)
 from polymarket_dashboard.history import HistoryFetchResult
 from polymarket_dashboard.models import PricePoint, TradePoint
 from polymarket_dashboard.strategy_sync import StrategyDataService, sync_scope_key
@@ -11,6 +15,14 @@ from polymarket_dashboard.trades import TradeFetchResult, TradeQuality
 
 NOW = datetime(2026, 7, 17, 8, tzinfo=UTC)
 KICKOFF = datetime(2026, 7, 5, 20, tzinfo=UTC)
+
+
+def legs(*scores: str, outcomes: dict[str, str] | None = None):
+    chosen = outcomes or {}
+    return tuple(
+        StrategyLegConfig(score, score, chosen.get(score, "Yes"), 300.0)
+        for score in scores
+    )
 
 
 class FakeGammaClient:
@@ -211,17 +223,17 @@ class RecordingTradeLoader:
         )
 
 
-def test_sync_scope_key_includes_selected_scores():
+def test_sync_scope_key_includes_selected_market_legs():
     first = BacktestConfig(competition_ids=("10188",), date_mode="season")
     second = BacktestConfig(
         competition_ids=("10188",),
         date_mode="season",
-        selected_scores=("1-0", "0-1", "other"),
+        selected_legs=legs("1-0", "0-1", "other"),
         total_match_stake=30,
     )
 
     assert sync_scope_key(first) != sync_scope_key(second)
-    assert "1-0,0-1" in sync_scope_key(first)
+    assert "1-0:Yes:300" in sync_scope_key(first)
     assert "other" in sync_scope_key(second)
 
 
@@ -229,14 +241,13 @@ def test_sync_scope_key_changes_when_a_selected_outcome_changes():
     selected_yes = BacktestConfig(
         competition_ids=("10188",),
         date_mode="season",
-        selected_scores=("1-0",),
+        selected_legs=legs("1-0"),
         total_match_stake=10,
     )
     selected_no = BacktestConfig(
         competition_ids=("10188",),
         date_mode="season",
-        selected_scores=("1-0",),
-        selected_outcomes=(("1-0", "No"),),
+        selected_legs=legs("1-0", outcomes={"1-0": "No"}),
         total_match_stake=10,
     )
 
@@ -271,7 +282,7 @@ def test_fetch_dataset_reads_everything_directly_without_a_repository():
     assert first.report.rejected_neutral_trade_points == 2
     assert first.open_matches == 0
     assert len(first.matches) == 1
-    assert {market.score for market in first.matches[0].markets} == {"1-0", "0-1"}
+    assert {market.market_key for market in first.matches[0].markets} == {"1-0", "0-1"}
     assert {market.min_tick_size for market in first.matches[0].markets} == {0.001}
     assert {market.trade_raw_market_rows for market in first.matches[0].markets} == {5}
     assert {market.trade_accepted_buy_rows for market in first.matches[0].markets} == {1}
@@ -300,7 +311,7 @@ def test_fetch_dataset_maps_unique_yes_outcome_when_gamma_orders_no_first():
         date_mode="custom",
         start_date=date(2026, 7, 1),
         end_date=date(2026, 7, 31),
-        selected_scores=("1-0",),
+        selected_legs=legs("1-0"),
         total_match_stake=10,
     )
 
@@ -331,8 +342,7 @@ def test_fetch_dataset_maps_selected_no_outcome_when_gamma_orders_no_first():
         date_mode="custom",
         start_date=date(2026, 7, 1),
         end_date=date(2026, 7, 31),
-        selected_scores=("1-0",),
-        selected_outcomes=(("1-0", "No"),),
+        selected_legs=legs("1-0", outcomes={"1-0": "No"}),
         total_match_stake=10,
     )
 
@@ -361,7 +371,7 @@ def test_fetch_dataset_surfaces_exact_event_detail_api_failure():
         date_mode="custom",
         start_date=date(2026, 7, 1),
         end_date=date(2026, 7, 31),
-        selected_scores=("1-0",),
+        selected_legs=legs("1-0"),
         total_match_stake=10,
     )
 
@@ -388,7 +398,7 @@ def test_fetch_dataset_keeps_officially_available_leg_when_another_is_absent():
 
     dataset = service.fetch_dataset(selected, now=NOW)
 
-    assert [market.score for market in dataset.matches[0].markets] == ["1-0"]
+    assert [market.market_key for market in dataset.matches[0].markets] == ["1-0"]
     assert [item.token_id for item in history.calls[0][0]] == ["token-1-0"]
 
 
@@ -431,7 +441,7 @@ def test_fetch_dataset_requests_history_from_entry_utc_minute_start():
         date_mode="custom",
         start_date=date(2026, 7, 1),
         end_date=date(2026, 7, 31),
-        selected_scores=("1-0",),
+        selected_legs=legs("1-0"),
         total_match_stake=10,
     )
 

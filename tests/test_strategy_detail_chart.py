@@ -4,7 +4,8 @@ from polymarket_dashboard.backtest import LegResult, MarketBacktestData
 from polymarket_dashboard.chart import SHANGHAI
 from polymarket_dashboard.models import PricePoint, TradePoint
 from polymarket_dashboard.strategy_detail_chart import (
-    build_score_chart,
+    build_market_chart,
+    build_market_overview_chart,
     minute_execution_ranges,
 )
 
@@ -14,10 +15,83 @@ FINISHED = KICKOFF + timedelta(hours=2)
 CLOSED_TIME = FINISHED + timedelta(hours=1)
 
 
+def test_combined_overview_groups_each_leg_reference_and_minute_range():
+    markets = (
+        MarketBacktestData(
+            market_id="totals-2.5",
+            market_key="2.5",
+            market_label="O/U 2.5",
+            outcome_label="Over",
+            token_id="over-2.5",
+            settlement_value=1.0,
+            prices=(PricePoint(ENTRY, 0.40), PricePoint(KICKOFF, 0.55)),
+            trades=(
+                TradePoint(KICKOFF, 0.51, "BUY", 4.0, "a"),
+                TradePoint(KICKOFF + timedelta(seconds=20), 0.58, "BUY", 6.0, "b"),
+            ),
+        ),
+        MarketBacktestData(
+            market_id="totals-3.5",
+            market_key="3.5",
+            market_label="O/U 3.5",
+            outcome_label="Under",
+            token_id="under-3.5",
+            settlement_value=0.0,
+            prices=(PricePoint(ENTRY, 0.70), PricePoint(KICKOFF, 0.60)),
+            trades=(TradePoint(KICKOFF, 0.62, "BUY", 5.0, "c"),),
+        ),
+    )
+    legs = tuple(
+        LegResult(
+            market_key=market.market_key,
+            market_label=market.market_label,
+            outcome_label=market.outcome_label,
+            stake=10.0,
+            entry_time=ENTRY,
+            entry_price=market.prices[0].probability,
+            shares=25.0,
+            target_price=0.8,
+            exit_type="settlement",
+            exit_time=FINISHED,
+            exit_price=market.settlement_value or 0.0,
+            proceeds=0.0,
+            pnl=-10.0,
+        )
+        for market in markets
+    )
+
+    figure = build_market_overview_chart(
+        markets,
+        legs,
+        kickoff=KICKOFF,
+        finished=FINISHED,
+    )
+
+    groups = {trace.legendgroup for trace in figure.data}
+    assert groups == {"O/U 2.5 · Over", "O/U 3.5 · Under"}
+    assert {trace.name for trace in figure.data if "CLOB" in trace.name} == {
+        "O/U 2.5 · Over CLOB 参考价",
+        "O/U 3.5 · Under CLOB 参考价",
+    }
+    high = next(
+        trace
+        for trace in figure.data
+        if trace.name == "O/U 2.5 · Over BUY 分钟成交区间"
+    )
+    assert tuple(high.y) == (0.58,)
+    assert high.fill == "tonexty"
+    assert high.legendgroup == "O/U 2.5 · Over"
+    assert high.customdata[0] == [0.51, 0.58, 2, 10.0]
+
+
 def test_score_chart_keeps_post_final_prices_through_market_close():
     market = MarketBacktestData(
         market_id="market-1-1",
-        score="1-1",
+        market_key="1-1",
+
+        market_label="1-1",
+
+        outcome_label="Yes",
         token_id="token-1-1",
         settlement_value=1.0,
         prices=(
@@ -39,7 +113,11 @@ def test_score_chart_keeps_post_final_prices_through_market_close():
         ),
     )
     leg = LegResult(
-        score="1-1",
+        market_key="1-1",
+
+        market_label="1-1",
+
+        outcome_label="Yes",
         stake=10.0,
         entry_time=ENTRY,
         entry_price=0.10,
@@ -52,7 +130,7 @@ def test_score_chart_keeps_post_final_prices_through_market_close():
         pnl=90.0,
     )
 
-    view = build_score_chart(
+    view = build_market_chart(
         market,
         leg,
         kickoff=KICKOFF,
@@ -78,7 +156,9 @@ def test_score_chart_keeps_post_final_prices_through_market_close():
 def test_score_chart_filters_to_backtest_window_and_marks_verified_buy_hit():
     market = MarketBacktestData(
         market_id="market-1-0",
-        score="1-0",
+        market_key="1-0",
+        market_label="1-0",
+        outcome_label="Yes",
         token_id="token-1-0",
         settlement_value=1.0,
         prices=(
@@ -94,7 +174,9 @@ def test_score_chart_filters_to_backtest_window_and_marks_verified_buy_hit():
         ),
     )
     leg = LegResult(
-        score="1-0",
+        market_key="1-0",
+        market_label="1-0",
+        outcome_label="Yes",
         stake=10.0,
         entry_time=ENTRY,
         entry_price=0.10,
@@ -108,7 +190,7 @@ def test_score_chart_filters_to_backtest_window_and_marks_verified_buy_hit():
         requested_target_price=0.2995,
     )
 
-    view = build_score_chart(
+    view = build_market_chart(
         market,
         leg,
         kickoff=KICKOFF,
@@ -163,7 +245,9 @@ def test_minute_execution_ranges_compute_low_high_counts_size_and_gaps():
 def test_score_chart_splits_execution_band_at_missing_minutes():
     market = MarketBacktestData(
         market_id="market-1-1",
-        score="1-1",
+        market_key="1-1",
+        market_label="1-1",
+        outcome_label="Yes",
         token_id="token-1-1",
         settlement_value=0.0,
         prices=(PricePoint(ENTRY, 0.10),),
@@ -174,7 +258,9 @@ def test_score_chart_splits_execution_band_at_missing_minutes():
         ),
     )
     leg = LegResult(
-        score="1-1",
+        market_key="1-1",
+        market_label="1-1",
+        outcome_label="Yes",
         stake=10.0,
         entry_time=ENTRY,
         entry_price=0.10,
@@ -187,7 +273,7 @@ def test_score_chart_splits_execution_band_at_missing_minutes():
         pnl=-10.0,
     )
 
-    view = build_score_chart(
+    view = build_market_chart(
         market,
         leg,
         kickoff=KICKOFF,
@@ -216,7 +302,11 @@ def test_score_chart_splits_execution_band_at_missing_minutes():
 def test_score_chart_marks_minutes_and_breaks_at_neutral_or_missing_minutes():
     market = MarketBacktestData(
         market_id="market-1-1",
-        score="1-1",
+        market_key="1-1",
+
+        market_label="1-1",
+
+        outcome_label="Yes",
         token_id="token-1-1",
         settlement_value=0.0,
         prices=(
@@ -228,7 +318,11 @@ def test_score_chart_marks_minutes_and_breaks_at_neutral_or_missing_minutes():
         history_source="Polymarket CLOB /batch-prices-history",
     )
     leg = LegResult(
-        score="1-1",
+        market_key="1-1",
+
+        market_label="1-1",
+
+        outcome_label="Yes",
         stake=10.0,
         entry_time=ENTRY,
         entry_price=0.20,
@@ -241,7 +335,7 @@ def test_score_chart_marks_minutes_and_breaks_at_neutral_or_missing_minutes():
         pnl=-10.0,
     )
 
-    view = build_score_chart(
+    view = build_market_chart(
         market,
         leg,
         kickoff=KICKOFF,
@@ -262,7 +356,9 @@ def test_score_chart_marks_minutes_and_breaks_at_neutral_or_missing_minutes():
 def test_score_chart_aggregates_buy_ranges_and_rejects_neutral_trades():
     market = MarketBacktestData(
         market_id="market-1-1",
-        score="1-1",
+        market_key="1-1",
+        market_label="1-1",
+        outcome_label="Yes",
         token_id="token-1-1",
         settlement_value=0.0,
         prices=(PricePoint(ENTRY, 0.20),),
@@ -274,7 +370,9 @@ def test_score_chart_aggregates_buy_ranges_and_rejects_neutral_trades():
         ),
     )
     leg = LegResult(
-        score="1-1",
+        market_key="1-1",
+        market_label="1-1",
+        outcome_label="Yes",
         stake=10.0,
         entry_time=ENTRY,
         entry_price=0.20,
@@ -287,7 +385,7 @@ def test_score_chart_aggregates_buy_ranges_and_rejects_neutral_trades():
         pnl=20.0,
     )
 
-    view = build_score_chart(
+    view = build_market_chart(
         market,
         leg,
         kickoff=KICKOFF,
@@ -306,7 +404,9 @@ def test_score_chart_aggregates_buy_ranges_and_rejects_neutral_trades():
 def test_score_chart_distinguishes_curve_crossing_without_verified_buy():
     market = MarketBacktestData(
         market_id="market-0-1",
-        score="0-1",
+        market_key="0-1",
+        market_label="0-1",
+        outcome_label="Yes",
         token_id="token-0-1",
         settlement_value=0.0,
         prices=(
@@ -316,7 +416,11 @@ def test_score_chart_distinguishes_curve_crossing_without_verified_buy():
         trades=(),
     )
     leg = LegResult(
-        score="0-1",
+        market_key="0-1",
+
+        market_label="0-1",
+
+        outcome_label="Yes",
         stake=10.0,
         entry_time=ENTRY,
         entry_price=0.10,
@@ -329,7 +433,7 @@ def test_score_chart_distinguishes_curve_crossing_without_verified_buy():
         pnl=-10.0,
     )
 
-    view = build_score_chart(
+    view = build_market_chart(
         market,
         leg,
         kickoff=KICKOFF,
@@ -345,7 +449,11 @@ def test_score_chart_distinguishes_curve_crossing_without_verified_buy():
 def test_score_chart_labels_price_that_never_crosses_target_as_not_hit():
     market = MarketBacktestData(
         market_id="market-2-1",
-        score="2-1",
+        market_key="2-1",
+
+        market_label="2-1",
+
+        outcome_label="Yes",
         token_id="token-2-1",
         settlement_value=0.0,
         prices=(
@@ -357,7 +465,9 @@ def test_score_chart_labels_price_that_never_crosses_target_as_not_hit():
         ),
     )
     leg = LegResult(
-        score="2-1",
+        market_key="2-1",
+        market_label="2-1",
+        outcome_label="Yes",
         stake=10.0,
         entry_time=ENTRY,
         entry_price=0.10,
@@ -370,7 +480,7 @@ def test_score_chart_labels_price_that_never_crosses_target_as_not_hit():
         pnl=-10.0,
     )
 
-    view = build_score_chart(
+    view = build_market_chart(
         market,
         leg,
         kickoff=KICKOFF,
@@ -385,13 +495,19 @@ def test_score_chart_labels_price_that_never_crosses_target_as_not_hit():
 def test_score_chart_one_hundred_percent_without_buy_is_not_immediate():
     market = MarketBacktestData(
         market_id="market-1-1",
-        score="1-1",
+        market_key="1-1",
+        market_label="1-1",
+        outcome_label="Yes",
         token_id="token-1-1",
         settlement_value=0.0,
         prices=(PricePoint(ENTRY, 0.20),),
     )
     leg = LegResult(
-        score="1-1",
+        market_key="1-1",
+
+        market_label="1-1",
+
+        outcome_label="Yes",
         stake=10.0,
         entry_time=ENTRY,
         entry_price=0.20,
@@ -404,7 +520,7 @@ def test_score_chart_one_hundred_percent_without_buy_is_not_immediate():
         pnl=-10.0,
     )
 
-    view = build_score_chart(
+    view = build_market_chart(
         market,
         leg,
         kickoff=KICKOFF,
@@ -420,13 +536,21 @@ def test_score_chart_one_hundred_percent_without_buy_is_not_immediate():
 def test_score_chart_keeps_unreachable_target_visible_above_one_dollar():
     market = MarketBacktestData(
         market_id="market-other",
-        score="other",
+        market_key="other",
+
+        market_label="other",
+
+        outcome_label="Yes",
         token_id="token-other",
         settlement_value=0.0,
         prices=(PricePoint(ENTRY, 0.40), PricePoint(KICKOFF, 0.60)),
     )
     leg = LegResult(
-        score="other",
+        market_key="other",
+
+        market_label="other",
+
+        outcome_label="Yes",
         stake=10.0,
         entry_time=ENTRY,
         entry_price=0.40,
@@ -439,7 +563,7 @@ def test_score_chart_keeps_unreachable_target_visible_above_one_dollar():
         pnl=-10.0,
     )
 
-    view = build_score_chart(
+    view = build_market_chart(
         market,
         leg,
         kickoff=KICKOFF,
@@ -459,13 +583,21 @@ def test_score_chart_keeps_unreachable_target_visible_above_one_dollar():
 def test_compact_score_chart_reduces_chrome_for_paginated_overview():
     market = MarketBacktestData(
         market_id="market-0-0",
-        score="0-0",
+        market_key="0-0",
+
+        market_label="0-0",
+
+        outcome_label="Yes",
         token_id="token-0-0",
         settlement_value=1.0,
         prices=(PricePoint(ENTRY, 0.15),),
     )
     leg = LegResult(
-        score="0-0",
+        market_key="0-0",
+
+        market_label="0-0",
+
+        outcome_label="Yes",
         stake=10.0,
         entry_time=ENTRY,
         entry_price=0.15,
@@ -478,7 +610,7 @@ def test_compact_score_chart_reduces_chrome_for_paginated_overview():
         pnl=10.0 / 0.15 - 10.0,
     )
 
-    view = build_score_chart(
+    view = build_market_chart(
         market,
         leg,
         kickoff=KICKOFF,
@@ -497,14 +629,20 @@ def test_compact_score_chart_reduces_chrome_for_paginated_overview():
 def test_score_chart_names_the_selected_no_outcome():
     market = MarketBacktestData(
         market_id="market-1-1",
-        score="1-1",
+        market_key="1-1",
+
+        market_label="1-1",
+
         outcome_label="No",
         token_id="no-token-1-1",
         settlement_value=1.0,
         prices=(PricePoint(ENTRY, 0.80),),
     )
     leg = LegResult(
-        score="1-1",
+        market_key="1-1",
+
+        market_label="1-1",
+
         outcome_label="No",
         stake=10.0,
         entry_time=ENTRY,
@@ -518,7 +656,7 @@ def test_score_chart_names_the_selected_no_outcome():
         pnl=2.5,
     )
 
-    view = build_score_chart(
+    view = build_market_chart(
         market,
         leg,
         kickoff=KICKOFF,
