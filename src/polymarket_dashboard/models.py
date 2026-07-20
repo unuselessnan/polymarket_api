@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from math import isfinite
 from typing import Any
 
 
@@ -30,6 +31,14 @@ def _float(value: Any) -> float | None:
     return float(value)
 
 
+def _positive_float(value: Any) -> float | None:
+    try:
+        parsed = _float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed is not None and isfinite(parsed) and parsed > 0 else None
+
+
 @dataclass(frozen=True, slots=True)
 class MarketSeries:
     market_id: str
@@ -42,6 +51,7 @@ class MarketSeries:
     token_id: str
     condition_id: str = ""
     closed_time: datetime | None = None
+    min_tick_size: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +86,7 @@ class MarketInfo:
     order_book_enabled: bool
     start_time: datetime | None
     closed_time: datetime | None
+    min_tick_size: float | None
     unavailable_reason: str | None
 
     @classmethod
@@ -105,6 +116,7 @@ class MarketInfo:
             order_book_enabled=bool(payload.get("enableOrderBook")),
             start_time=_datetime(payload.get("startDate")),
             closed_time=_datetime(payload.get("closedTime")),
+            min_tick_size=_positive_float(payload.get("orderPriceMinTickSize")),
             unavailable_reason=unavailable_reason,
         )
 
@@ -130,6 +142,7 @@ class MarketInfo:
             token_id=self.token_ids[outcome_index],
             condition_id=self.condition_id,
             closed_time=self.closed_time,
+            min_tick_size=self.min_tick_size,
         )
 
 

@@ -261,7 +261,7 @@ def test_data_api_client_fetches_public_taker_trades_for_event_window():
     assert rows[0]["side"] == "SELL"
 
 
-def test_data_api_client_fetches_only_sell_trades_for_selected_condition():
+def test_data_api_client_fetches_all_taker_trades_for_selected_condition():
     captured = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -280,7 +280,6 @@ def test_data_api_client_fetches_only_sell_trades_for_selected_condition():
     assert rows == []
     assert captured == {
         "market": "0xcondition",
-        "side": "SELL",
         "start": "1783278000",
         "end": "1783285200",
         "limit": "10000",

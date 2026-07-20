@@ -265,7 +265,7 @@ class DataApiClient:
         end_ts: int,
     ) -> list[dict[str, Any]]:
         return self._get_trades(
-            {"market": condition_id, "side": "SELL"},
+            {"market": condition_id},
             start_ts=start_ts,
             end_ts=end_ts,
         )
