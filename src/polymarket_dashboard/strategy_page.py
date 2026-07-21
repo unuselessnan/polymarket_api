@@ -298,21 +298,32 @@ def _sync_caption(report: SyncReport) -> str:
         f"其他 token {report.ignored_other_token_trade_rows:,} · "
         f"成交中性点 {report.rejected_neutral_trade_points:,} · "
         f"价格中性点 {report.rejected_neutral_points:,} · "
-        f"分钟完整率 {coverage:.1%} · 失败批次 {report.failed_batches} 个"
+        f"分钟完整率 {coverage:.1%} · 失败比赛 {report.failed_matches} 场 · "
+        f"失败批次 {report.failed_batches} 个"
         f"（{report.failed_tokens} 个 token，{report.failed_trade_events} 场成交历史）"
     )
 
 
 def _api_failure_message(report: SyncReport) -> str | None:
     if not (
-        report.failed_batches or report.failed_tokens or report.failed_trade_events
+        report.failed_matches
+        or report.failed_batches
+        or report.failed_tokens
+        or report.failed_trade_events
     ):
         return None
-    return (
+    message = (
         "官方 API 请求失败："
+        f"{report.failed_matches} 场比赛归档失败、"
         f"{report.failed_batches} 个价格批次、{report.failed_tokens} 个价格 token、"
         f"{report.failed_trade_events} 场成交历史不可用；失败数据不会回退或参与回测。"
     )
+    if not report.match_failures:
+        return message
+    visible = report.match_failures[:5]
+    omitted = len(report.match_failures) - len(visible)
+    suffix = f"；另有 {omitted} 场未展开" if omitted else ""
+    return f"{message} 具体失败：{'；'.join(visible)}{suffix}。"
 
 
 def _needs_auto_retry(_report: SyncReport, *, open_matches: int) -> bool:

@@ -9,6 +9,7 @@ from time import sleep
 import pytest
 
 from polymarket_dashboard.archive.service import (
+    ArchiveCollectionError,
     ArchivedMatchBundle,
     ArchiveLoadResult,
     MatchArchiveService,
@@ -1047,6 +1048,48 @@ def test_match_history_and_trade_failures_do_not_break_other_parallel_results():
     assert dataset.matches[0].markets[0].trades_complete is False
     assert dataset.matches[1].markets[0].history_complete is True
     assert dataset.matches[1].markets[0].trades_complete is True
+
+
+def test_terminal_archive_collection_failure_excludes_only_failed_match():
+    class PartlyFailingArchive:
+        def load_complete(self, _competition_id, _kickoff_year, _match_id):
+            return None
+
+        def load_or_collect(self, _competition_id, match, _groups, *, now):
+            del now
+            if match.root_event.id == "root-1":
+                raise ArchiveCollectionError("trade API unavailable")
+            return None
+
+    gamma = FakeGammaClient()
+    gamma.events = multiple_event_payloads(2)
+    service = StrategyDataService(
+        gamma,
+        RecordingHistoryLoader(),
+        RecordingTradeLoader(),
+        max_workers=2,
+        archive_service=PartlyFailingArchive(),
+    )
+    selected = BacktestConfig(
+        competition_ids=("10188",),
+        date_mode="season",
+        selected_legs=legs("1-0"),
+        total_match_stake=10,
+    )
+    progress = []
+
+    dataset = service.fetch_dataset(selected, now=NOW, progress=progress.append)
+
+    assert [match.match_id for match in dataset.matches] == ["root-2"]
+    assert dataset.report.discovered_matches == 2
+    assert dataset.report.updated_matches == 1
+    assert dataset.report.failed_matches == 1
+    assert dataset.report.match_failures == (
+        "Home 1 vs. Away 1：trade API unavailable",
+    )
+    assert [event.phase for event in progress].count("match_failed") == 1
+    assert progress[-1].phase == "complete"
+    assert progress[-1].completed_matches == 2
 
 
 def test_parallel_gamma_detail_failure_aborts_without_complete_progress_event():
