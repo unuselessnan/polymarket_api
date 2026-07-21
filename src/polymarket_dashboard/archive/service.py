@@ -326,8 +326,9 @@ class MatchArchiveService:
         groups: Sequence[EventGroup],
         *,
         now: datetime,
+        refresh: bool = False,
     ) -> ArchiveLoadResult | None:
-        """Return a verified terminal archive, collecting it atomically on a miss."""
+        """Return a terminal archive, atomically collecting a miss or explicit refresh."""
         finished = _finished_time(match, groups)
         if finished is None:
             return None
@@ -339,12 +340,13 @@ class MatchArchiveService:
         with self._lock(key):
             if target.exists():
                 verification = verify_match_partition(target)
-                if verification.valid:
+                if verification.valid and not refresh:
                     return self._read(target, source="archive")
-                warnings.append(
-                    "invalid local archive: "
-                    + ",".join(issue.code for issue in verification.issues)
-                )
+                if not verification.valid:
+                    warnings.append(
+                        "invalid local archive: "
+                        + ",".join(issue.code for issue in verification.issues)
+                    )
             try:
                 collected = self._collect(
                     competition_id,

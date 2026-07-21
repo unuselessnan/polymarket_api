@@ -477,7 +477,17 @@ def _associated_groups(
             if group.game_id is not None and group.game_id == root.game_id
         ]
         if game_matches:
-            return game_matches
+            game_match_ids = {group.id for group in game_matches}
+            return [
+                group
+                for group in available
+                if group.id in game_match_ids
+                or (
+                    group.game_id is None
+                    and group.start_time == root.start_time
+                    and _base_match_title(group.title) == _base_match_title(root.title)
+                )
+            ]
     return [
         group
         for group in available

@@ -91,6 +91,22 @@ def test_gamma_client_retries_three_times_after_server_errors():
     assert sleeps == [0.5, 1.0, 2.0]
 
 
+def test_gamma_client_retries_http_request_timeout_status():
+    statuses = iter([408, 200])
+    sleeps = []
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(next(statuses), json={"id": "654615"})
+
+    client = GammaClient(
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        sleep=sleeps.append,
+    )
+
+    assert client.get_event_by_id("654615") == {"id": "654615"}
+    assert sleeps == [0.5]
+
+
 def test_clob_client_posts_batch_history_without_interval():
     captured = {}
 

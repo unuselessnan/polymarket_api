@@ -68,7 +68,7 @@ def _request_json_with_retry(
         except httpx.HTTPStatusError as error:
             elapsed_ms = round((perf_counter() - started) * 1000)
             status = error.response.status_code
-            retryable = status == 429 or status >= 500
+            retryable = status in {408, 429} or status >= 500
             if not retryable or attempt_number == MAX_REQUEST_ATTEMPTS:
                 logger.error(
                     "api_request api=%s endpoint=%s phase=failure attempt=%s/%s "

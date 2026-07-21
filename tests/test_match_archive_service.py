@@ -151,6 +151,40 @@ def test_terminal_match_is_collected_once_and_then_read_without_api_calls(tmp_pa
     assert len(data.calls) == 1
 
 
+def test_explicit_refresh_atomically_rebuilds_a_verified_partition(tmp_path):
+    clob = RecordingClob()
+    data = RecordingData()
+    service = MatchArchiveService(clob, data, root=tmp_path)
+    match, groups = match_data()
+    first = service.load_or_collect(
+        "epl", match, groups, now=KICKOFF + timedelta(hours=1)
+    )
+    refreshed_root = replace(groups[0], title="Arsenal vs Chelsea (refreshed)")
+    refreshed_match = ResolvedMatch(refreshed_root, match.game_id)
+
+    refreshed = service.load_or_collect(
+        "epl",
+        refreshed_match,
+        (refreshed_root,),
+        now=KICKOFF + timedelta(hours=2),
+        refresh=True,
+    )
+    cached = service.load_or_collect(
+        "epl",
+        refreshed_match,
+        (refreshed_root,),
+        now=KICKOFF + timedelta(hours=3),
+    )
+
+    assert first is not None and refreshed is not None and cached is not None
+    assert refreshed.source == "official_api"
+    assert cached.source == "archive"
+    assert cached.bundle.match.root_event.title == "Arsenal vs Chelsea (refreshed)"
+    assert len(clob.calls) == 2
+    assert len(data.calls) == 2
+    assert verify_match_partition(refreshed.path).valid
+
+
 def test_live_match_never_reads_or_writes_a_disk_partition(tmp_path):
     clob = RecordingClob()
     data = RecordingData()
