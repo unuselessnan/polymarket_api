@@ -38,14 +38,26 @@ from .storage import (
 )
 
 DEFAULT_ARCHIVE_ROOT = Path("D:/poly_data")
+_ROOT_LOCKS_GUARD = threading.Lock()
+_ROOT_LOCKS: dict[str, threading.Lock] = {}
 _PARTITION_LOCKS_GUARD = threading.Lock()
 _PARTITION_LOCKS: dict[tuple[str, str, int, str], threading.Lock] = {}
+
+
+def _archive_root_key(root: Path) -> str:
+    return os.path.normcase(os.path.normpath(str(root.resolve())))
+
+
+def _root_lock(root: Path) -> threading.Lock:
+    key = _archive_root_key(root)
+    with _ROOT_LOCKS_GUARD:
+        return _ROOT_LOCKS.setdefault(key, threading.Lock())
 
 
 def _partition_lock(
     root: Path, competition_id: str, kickoff_year: int, match_id: str
 ) -> threading.Lock:
-    root_key = os.path.normcase(os.path.normpath(str(root.resolve())))
+    root_key = _archive_root_key(root)
     key = (root_key, competition_id, kickoff_year, match_id)
     with _PARTITION_LOCKS_GUARD:
         return _PARTITION_LOCKS.setdefault(key, threading.Lock())
@@ -386,12 +398,13 @@ class MatchArchiveService:
                 )
             try:
                 append_audit_rejections(self.root, collected.rejections)
-                write_match_partition(
-                    self.root,
-                    collected.data,
-                    refresh=target.exists(),
-                )
-                rebuild_catalog(self.root)
+                with _root_lock(self.root):
+                    write_match_partition(
+                        self.root,
+                        collected.data,
+                        refresh=target.exists(),
+                    )
+                    rebuild_catalog(self.root)
                 result = self._read(target, source="official_api")
             except Exception as error:  # noqa: BLE001 - visible write failure
                 warning = "local archive write failed: " + (
@@ -428,24 +441,25 @@ class MatchArchiveService:
         """Find one unambiguous verified archive by Event ID, gameId, or slug."""
         if kind not in {"numeric", "slug"}:
             raise ValueError(f"unsupported archive reference kind: {kind}")
-        try:
-            catalog = read_verified_catalog(self.root)
-        except PartitionIntegrityError:
-            rebuild_catalog(self.root)
-            catalog = read_verified_catalog(self.root)
-        rows = catalog.to_pylist()
-        if kind == "slug":
-            matches = [row for row in rows if row["root_slug"] == value]
-        else:
-            matches = [
-                row
-                for row in rows
-                if row["match_id"] == value or row["game_id"] == value
-            ]
-        identities = {
-            (row["competition"], row["kickoff_year"], row["match_id"])
-            for row in matches
-        }
+        with _root_lock(self.root):
+            try:
+                catalog = read_verified_catalog(self.root)
+            except PartitionIntegrityError:
+                rebuild_catalog(self.root)
+                catalog = read_verified_catalog(self.root)
+            rows = catalog.to_pylist()
+            if kind == "slug":
+                matches = [row for row in rows if row["root_slug"] == value]
+            else:
+                matches = [
+                    row
+                    for row in rows
+                    if row["match_id"] == value or row["game_id"] == value
+                ]
+            identities = {
+                (row["competition"], row["kickoff_year"], row["match_id"])
+                for row in matches
+            }
         if len(identities) != 1:
             return None
         competition_id, kickoff_year, match_id = identities.pop()
