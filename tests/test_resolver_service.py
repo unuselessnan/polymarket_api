@@ -223,3 +223,30 @@ def test_allowed_official_series_rejects_a_root_outside_the_catalog():
         resolve_match_reference(
             "90086997", client, allowed_series_ids=frozenset({"other-series"})
         )
+
+
+def test_ambiguous_numeric_preference_still_validates_selected_official_series():
+    event_root = event_payload("111", "Allowed match", game_id="event-game")
+    event_root["series"] = [{"id": "allowed"}]
+    game_root = event_payload("222", "Disallowed match", game_id="111")
+    game_root["series"] = [{"id": "disallowed"}]
+    client = FakeGammaClient(
+        events_by_id={"111": event_root},
+        game_events={"event-game": [event_root], "111": [game_root]},
+    )
+
+    allowed = resolve_match_reference(
+        "111",
+        client,
+        numeric_preference="event",
+        allowed_series_ids=frozenset({"allowed"}),
+    )
+
+    assert allowed.root_event.id == "111"
+    with pytest.raises(InvalidReference, match="官方足球赛事目录"):
+        resolve_match_reference(
+            "111",
+            client,
+            numeric_preference="game",
+            allowed_series_ids=frozenset({"allowed"}),
+        )

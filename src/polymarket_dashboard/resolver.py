@@ -125,12 +125,13 @@ def resolve_match_reference(
 
     if direct_match and game_match and direct_match.root_event.id != game_match.root_event.id:
         if numeric_preference == "event":
-            return direct_match
-        if numeric_preference == "game":
-            return game_match
-        raise AmbiguousReference(direct_match, game_match)
-
-    match = game_match or direct_match
+            match = direct_match
+        elif numeric_preference == "game":
+            match = game_match
+        else:
+            raise AmbiguousReference(direct_match, game_match)
+    else:
+        match = game_match or direct_match
     if match is None:
         raise InvalidReference("无法定位该足球比赛的主盘口事件。")
     if allowed_series_ids is not None:
