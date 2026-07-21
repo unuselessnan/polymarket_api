@@ -1,0 +1,168 @@
+"""Official-Gamma match-search and authoritative-detail helpers."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, time
+from typing import Any, Protocol
+from zoneinfo import ZoneInfo
+
+from .models import EventGroup, ResolvedMatch
+from .resolver import discover_related_events
+
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+
+class MatchBrowserGammaClient(Protocol):
+    """The official Gamma operations needed for match browsing."""
+
+    def list_events_by_series(
+        self,
+        series_ids: list[str],
+        *,
+        start_time_min: datetime | None = None,
+        start_time_max: datetime | None = None,
+    ) -> list[dict[str, Any]]: ...
+
+    def get_event_by_id(self, event_id: str) -> dict[str, Any] | None: ...
+
+    def list_events_by_game_id(self, game_id: str) -> list[dict[str, Any]]: ...
+
+    def list_related_events(
+        self, event_id: str, *, closed: bool
+    ) -> list[dict[str, Any]]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class MatchSearchScope:
+    competition_id: str
+    start_date: date
+    end_date: date
+
+    def __post_init__(self) -> None:
+        competition_id = self.competition_id.strip()
+        if not competition_id:
+            raise ValueError("competition_id must not be blank")
+        if self.start_date > self.end_date:
+            raise ValueError("start_date must not be after end_date")
+        object.__setattr__(self, "competition_id", competition_id)
+
+
+@dataclass(frozen=True, slots=True)
+class MatchSearchResult:
+    scope_key: str
+    matches: tuple[EventGroup, ...]
+    ignored_events: int
+
+
+def match_search_scope_key(scope: MatchSearchScope) -> str:
+    return f"{scope.competition_id}:{scope.start_date.isoformat()}:{scope.end_date.isoformat()}"
+
+
+def match_search_bounds(scope: MatchSearchScope) -> tuple[datetime, datetime]:
+    start = datetime.combine(scope.start_date, time.min, tzinfo=SHANGHAI).astimezone(UTC)
+    end = datetime.combine(scope.end_date, time(23, 59, 59), tzinfo=SHANGHAI).astimezone(
+        UTC
+    )
+    return start, end
+
+
+def _is_match_root(event: EventGroup) -> bool:
+    return (
+        event.has_market_type("moneyline")
+        and event.start_time is not None
+        and bool(event.game_id)
+        and event.series_slug.startswith("soccer-")
+    )
+
+
+def _is_preferred(candidate: EventGroup, existing: EventGroup) -> bool:
+    candidate_quality = (len(candidate.markets), candidate.volume)
+    existing_quality = (len(existing.markets), existing.volume)
+    return candidate_quality > existing_quality or (
+        candidate_quality == existing_quality and candidate.id < existing.id
+    )
+
+
+def search_matches(
+    client: MatchBrowserGammaClient, scope: MatchSearchScope
+) -> MatchSearchResult:
+    """Fetch and normalize root football matches from official Gamma data."""
+    start_time_min, start_time_max = match_search_bounds(scope)
+    payloads = client.list_events_by_series(
+        [scope.competition_id],
+        start_time_min=start_time_min,
+        start_time_max=start_time_max,
+    )
+    by_game_id: dict[str, EventGroup] = {}
+    ignored_events = 0
+
+    for payload in payloads:
+        try:
+            event = EventGroup.from_api(payload)
+        except (KeyError, TypeError, ValueError):
+            ignored_events += 1
+            continue
+        if not _is_match_root(event):
+            ignored_events += 1
+            continue
+
+        existing = by_game_id.get(event.game_id)
+        if existing is None:
+            by_game_id[event.game_id] = event
+            continue
+
+        ignored_events += 1
+        if _is_preferred(event, existing):
+            by_game_id[event.game_id] = event
+
+    matches = tuple(
+        sorted(by_game_id.values(), key=lambda event: event.start_time, reverse=True)
+    )
+    return MatchSearchResult(
+        scope_key=match_search_scope_key(scope),
+        matches=matches,
+        ignored_events=ignored_events,
+    )
+
+
+def match_status(event: EventGroup, now: datetime) -> str:
+    if event.ended or event.closed:
+        return "已结束"
+    if event.start_time is not None and event.start_time > now:
+        return "未开始"
+    return "进行中"
+
+
+def paginate_matches(
+    matches: tuple[EventGroup, ...], page: int, page_size: int = 20
+) -> tuple[tuple[EventGroup, ...], int, int]:
+    if page_size <= 0:
+        raise ValueError("page_size must be positive")
+    page_count = max(1, (len(matches) + page_size - 1) // page_size)
+    current_page = min(max(page, 0), page_count - 1)
+    start = current_page * page_size
+    return matches[start : start + page_size], current_page, page_count
+
+
+def load_match_detail(
+    client: MatchBrowserGammaClient, event_id: str, expected_game_id: str
+) -> tuple[ResolvedMatch, tuple[EventGroup, ...]]:
+    """Reload a selected root event before finding all related event groups."""
+    payload = client.get_event_by_id(event_id)
+    if payload is None:
+        raise RuntimeError(f"Gamma event detail {event_id} returned no data")
+    try:
+        root_event = EventGroup.from_api(payload)
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError(f"Gamma event detail {event_id} is invalid") from error
+
+    if not root_event.has_market_type("moneyline"):
+        raise ValueError(f"Gamma event detail {event_id} has no moneyline markets")
+    if not root_event.series_slug.startswith("soccer-"):
+        raise ValueError(f"Gamma event detail {event_id} is not a soccer event")
+    if not root_event.game_id or root_event.game_id != expected_game_id:
+        raise ValueError(f"Gamma event detail {event_id} has an unexpected gameId")
+
+    match = ResolvedMatch(root_event=root_event, game_id=root_event.game_id)
+    return match, tuple(discover_related_events(match, client))
