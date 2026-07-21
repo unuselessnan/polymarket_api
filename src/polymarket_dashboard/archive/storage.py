@@ -851,7 +851,7 @@ class VerifiedPartitionReader:
 
     @classmethod
     def open(cls, partition: str | os.PathLike[str]) -> VerifiedPartitionReader:
-        path = Path(partition)
+        path = Path(partition).resolve()
         if any(part.casefold() == ".staging" for part in path.parts):
             raise PartitionIntegrityError("staging_partitions_are_not_readable")
         verification = verify_match_partition(path)
@@ -869,8 +869,30 @@ class VerifiedPartitionReader:
             raise PartitionIntegrityError("staging_partitions_are_not_readable")
         if table_name not in _PARQUET_TABLES:
             raise ValueError(f"unknown_partition_table:{table_name}")
-        with closing(pq.ParquetFile(self.path / f"{table_name}.parquet")) as parquet_file:
-            table = parquet_file.read()
+        filename = f"{table_name}.parquet"
+        files = self.manifest.get("files")
+        metadata = files.get(filename) if isinstance(files, Mapping) else None
+        expected_sha = metadata.get("sha256") if isinstance(metadata, Mapping) else None
+        if not isinstance(expected_sha, str) or not _SHA256.fullmatch(expected_sha):
+            raise PartitionIntegrityError(f"partition_file_metadata_missing:{table_name}")
+        try:
+            parquet_bytes = (self.path / filename).read_bytes()
+        except OSError as error:
+            raise PartitionIntegrityError(
+                f"partition_table_unreadable:{table_name}"
+            ) from error
+        if hashlib.sha256(parquet_bytes).hexdigest() != expected_sha:
+            raise PartitionIntegrityError(f"partition_checksum_mismatch:{table_name}")
+        try:
+            with (
+                pa.BufferReader(parquet_bytes) as buffer,
+                closing(pq.ParquetFile(buffer)) as parquet_file,
+            ):
+                table = parquet_file.read()
+        except (OSError, pa.ArrowException) as error:
+            raise PartitionIntegrityError(
+                f"partition_table_unreadable:{table_name}"
+            ) from error
         if not table.schema.equals(ALL_SCHEMAS[table_name], check_metadata=True):
             raise PartitionIntegrityError(f"partition_schema_mismatch:{table_name}")
         return table
@@ -880,6 +902,11 @@ def read_verified_table(
     partition: str | os.PathLike[str], table_name: str
 ) -> pa.Table:
     """Read one named table only from a complete checksum-valid formal partition."""
+    path = Path(partition)
+    if any(part.casefold() == ".staging" for part in path.parts):
+        raise PartitionIntegrityError("staging_partitions_are_not_readable")
+    if table_name not in _PARQUET_TABLES:
+        raise ValueError(f"unknown_partition_table:{table_name}")
     return VerifiedPartitionReader.open(partition).read_table(table_name)
 
 
