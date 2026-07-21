@@ -314,12 +314,8 @@ def _api_failure_message(report: SyncReport) -> str | None:
     )
 
 
-def _needs_auto_retry(report: SyncReport, *, open_matches: int) -> bool:
-    return bool(
-        open_matches
-        or report.failed_tokens
-        or report.failed_trade_events
-    )
+def _needs_auto_retry(_report: SyncReport, *, open_matches: int) -> bool:
+    return open_matches > 0
 
 
 def _cumulative_figure(report: BacktestReport) -> go.Figure:

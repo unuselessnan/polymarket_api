@@ -151,9 +151,9 @@ render_strategy_page(FakeService(), now_provider=lambda: now)
 '''
 
 
-def test_auto_retry_stays_active_for_ended_sync_failures():
-    assert _needs_auto_retry(_sync_report(price_failures=1), open_matches=0)
-    assert _needs_auto_retry(_sync_report(trade_failures=1), open_matches=0)
+def test_auto_retry_is_reserved_for_open_matches():
+    assert not _needs_auto_retry(_sync_report(price_failures=1), open_matches=0)
+    assert not _needs_auto_retry(_sync_report(trade_failures=1), open_matches=0)
     assert _needs_auto_retry(_sync_report(), open_matches=1)
     assert not _needs_auto_retry(_sync_report(), open_matches=0)
 
@@ -782,7 +782,7 @@ def test_strategy_page_hides_old_sync_audit_after_outcome_changes():
     assert any("尚未获取官方 API 数据" in item.value for item in app.info)
 
 
-def test_strategy_page_clears_stale_results_when_auto_refresh_fails():
+def test_strategy_page_keeps_partial_results_without_full_auto_refresh():
     script = _strategy_results_script().replace(
         'st.session_state["fake_sync_calls"] += 1\n'
         '        st.session_state["last_strategy_mode"] = config.strategy_mode',
@@ -802,25 +802,24 @@ def test_strategy_page_clears_stale_results_when_auto_refresh_fails():
 
     assert app.session_state["fake_sync_calls"] == 1
     assert app.metric
-    assert "strategy_auto_scope::exact_score" in app.session_state
+    assert any("官方 API 请求失败" in item.value for item in app.error)
 
     app.session_state["strategy_last_auto_sync::exact_score"] = datetime(
         2026, 7, 17, 7, 58, tzinfo=UTC
     )
     app.run()
 
-    assert app.session_state["fake_sync_calls"] == 2
-    assert "strategy_dataset::exact_score" not in app.session_state
-    assert "strategy_sync_report::exact_score" not in app.session_state
-    assert not app.metric
-    assert any("自动更新失败" in item.value for item in app.warning)
+    assert app.session_state["fake_sync_calls"] == 1
+    assert "strategy_dataset::exact_score" in app.session_state
+    assert "strategy_sync_report::exact_score" in app.session_state
+    assert app.metric
+    assert any("官方 API 请求失败" in item.value for item in app.error)
 
 
-def test_strategy_page_replaces_results_when_auto_refresh_succeeds():
+def test_strategy_page_refreshes_open_match_results_when_auto_refresh_succeeds():
     script = _strategy_results_script().replace(
-        "failed_tokens=0, failed_batches=0,",
-        'failed_tokens=1 if st.session_state["fake_sync_calls"] == 1 else 0, '
-        'failed_batches=1 if st.session_state["fake_sync_calls"] == 1 else 0,',
+        "open_matches=0,",
+        'open_matches=1 if st.session_state["fake_sync_calls"] == 1 else 0,',
     ).replace(
         'matches=(\n'
         '                make_match("match-1", "Brazil vs. Norway", kickoff),\n'
