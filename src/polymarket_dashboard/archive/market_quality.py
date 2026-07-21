@@ -7,6 +7,7 @@ import re
 from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any
 
 REGULAR_MARKET_FAMILIES = (
@@ -41,13 +42,22 @@ EXACT_FAMILY_COUNTS = {
     "soccer_first_to_score": 3,
 }
 
-_KNOCKOUT_TEXT = re.compile(
+_KNOCKOUT_COMPOUND_TEXT = re.compile(
     r"(?:\bround\s+of\s+(?:16|32)\b|"
     r"\bquarter[ -]?finals?\b|"
     r"\bsemi[ -]?finals?\b|"
-    r"\bfinals?\b(?!\s+scores?\b)|"
     r"\bknock[ -]?out\b|"
     r"\bplay[ -]?offs?\b)",
+    flags=re.IGNORECASE,
+)
+_STAGE_FINAL_TEXT = re.compile(r"\bfinals?\b", flags=re.IGNORECASE)
+_TITLE_FINAL_TEXT = re.compile(
+    r"\bfinals?\b(?!\s+(?:results?|scores?)\b)", flags=re.IGNORECASE
+)
+_DESCRIPTION_FINAL_TEXT = re.compile(
+    r"(?:\b(?:cup|championship|tournament|competition|league)\s+finals?\b"
+    r"(?!\s+(?:results?|scores?)\b)|"
+    r"\bfinals?\s+(?:match|round|stage|tie)\b)",
     flags=re.IGNORECASE,
 )
 
@@ -72,13 +82,22 @@ class MetadataReason:
 
 @dataclass(frozen=True, slots=True)
 class MetadataValidation:
-    accepted: bool
     knockout: bool
-    family_metrics: dict[str, FamilyMetric]
+    family_metrics: Mapping[str, FamilyMetric]
     reasons: tuple[MetadataReason, ...]
 
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "family_metrics", MappingProxyType(dict(self.family_metrics))
+        )
+        object.__setattr__(self, "reasons", tuple(self.reasons))
 
-def _string_array(value: Any) -> tuple[str, ...] | None:
+    @property
+    def accepted(self) -> bool:
+        return not self.reasons
+
+
+def _external_array(value: Any) -> tuple[Any, ...] | None:
     if isinstance(value, str):
         try:
             value = json.loads(value)
@@ -86,7 +105,7 @@ def _string_array(value: Any) -> tuple[str, ...] | None:
             return None
     if not isinstance(value, (list, tuple)):
         return None
-    return tuple("" if item is None else str(item).strip() for item in value)
+    return tuple(value)
 
 
 def classify_market_family(
@@ -119,7 +138,16 @@ def detect_knockout(
         for market in markets
     ):
         return True
-    return any(_KNOCKOUT_TEXT.search(value or "") for value in (stage, description, title))
+    if any(
+        _KNOCKOUT_COMPOUND_TEXT.search(value or "")
+        for value in (stage, description, title)
+    ):
+        return True
+    if _STAGE_FINAL_TEXT.search(stage or ""):
+        return True
+    if _TITLE_FINAL_TEXT.search(title or ""):
+        return True
+    return bool(_DESCRIPTION_FINAL_TEXT.search(description or ""))
 
 
 def validate_market_metadata(
@@ -179,8 +207,8 @@ def validate_market_metadata(
         condition_id = str(
             market.get("conditionId") or market.get("condition_id") or ""
         ).strip()
-        outcomes = _string_array(market.get("outcomes"))
-        tokens = _string_array(market.get("clobTokenIds", market.get("token_ids")))
+        outcomes = _external_array(market.get("outcomes"))
+        tokens = _external_array(market.get("clobTokenIds", market.get("token_ids")))
         if market_id is None:
             reasons.append(MetadataReason(code="missing_market_id"))
         if not condition_id:
@@ -189,8 +217,29 @@ def validate_market_metadata(
             )
         if not outcomes:
             reasons.append(MetadataReason(code="missing_outcomes", market_id=market_id))
-        elif any(not outcome for outcome in outcomes):
-            reasons.append(MetadataReason(code="empty_outcome", market_id=market_id))
+        else:
+            seen_outcomes: set[str] = set()
+            for outcome in outcomes:
+                if outcome is None or outcome == "":
+                    reasons.append(
+                        MetadataReason(code="empty_outcome", market_id=market_id)
+                    )
+                elif not isinstance(outcome, str):
+                    reasons.append(
+                        MetadataReason(code="invalid_outcome", market_id=market_id)
+                    )
+                elif outcome != outcome.strip():
+                    reasons.append(
+                        MetadataReason(
+                            code="noncanonical_outcome", market_id=market_id
+                        )
+                    )
+                elif outcome in seen_outcomes:
+                    reasons.append(
+                        MetadataReason(code="duplicate_outcome", market_id=market_id)
+                    )
+                else:
+                    seen_outcomes.add(outcome)
         if not tokens:
             reasons.append(MetadataReason(code="missing_tokens", market_id=market_id))
         if outcomes is not None and tokens is not None and len(outcomes) != len(tokens):
@@ -201,8 +250,16 @@ def validate_market_metadata(
             )
         if tokens:
             for token_id in tokens:
-                if not token_id:
+                if token_id is None or token_id == "":
                     reasons.append(MetadataReason(code="empty_token", market_id=market_id))
+                elif not isinstance(token_id, str):
+                    reasons.append(
+                        MetadataReason(code="invalid_token", market_id=market_id)
+                    )
+                elif token_id != token_id.strip():
+                    reasons.append(
+                        MetadataReason(code="noncanonical_token", market_id=market_id)
+                    )
                 elif token_id in seen_tokens:
                     reasons.append(
                         MetadataReason(
@@ -226,7 +283,6 @@ def validate_market_metadata(
             reasons.append(MetadataReason(code="market_unavailable", market_id=market_id))
 
     return MetadataValidation(
-        accepted=not reasons,
         knockout=knockout,
         family_metrics=metrics,
         reasons=tuple(reasons),

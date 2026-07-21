@@ -19,6 +19,33 @@ class PriceWindow:
     end_utc: datetime
     expected_minutes: int
 
+    def __post_init__(self) -> None:
+        for field_name, value in (
+            ("start_utc", self.start_utc),
+            ("end_utc", self.end_utc),
+        ):
+            if not isinstance(value, datetime):
+                raise ValueError(f"{field_name}_must_be_datetime")
+            if value.tzinfo is None or value.utcoffset() is None:
+                raise ValueError(f"{field_name}_must_be_timezone_aware")
+            if value.tzinfo is not UTC:
+                raise ValueError(f"{field_name}_must_be_utc")
+            if value.second or value.microsecond:
+                raise ValueError(f"{field_name}_must_be_minute_aligned")
+        if self.end_utc < self.start_utc:
+            raise ValueError("end_precedes_start")
+        if isinstance(self.expected_minutes, bool) or not isinstance(
+            self.expected_minutes, int
+        ):
+            raise ValueError("expected_minutes_must_be_integer")
+        if self.expected_minutes <= 0:
+            raise ValueError("expected_minutes_must_be_positive")
+        inclusive_minutes = int(
+            (self.end_utc - self.start_utc).total_seconds() // 60
+        ) + 1
+        if self.expected_minutes != inclusive_minutes:
+            raise ValueError("expected_minutes_must_match_inclusive_duration")
+
 
 @dataclass(frozen=True, slots=True)
 class NormalizedPricePoint:
@@ -62,7 +89,7 @@ def _utc_minute(value: datetime, *, field_name: str) -> datetime:
 
 
 def build_price_window(*, kickoff: datetime, finished: datetime) -> PriceWindow:
-    start_utc = _utc_minute(kickoff - timedelta(minutes=30), field_name="kickoff")
+    start_utc = _utc_minute(kickoff, field_name="kickoff") - timedelta(minutes=30)
     end_utc = _utc_minute(finished, field_name="finished")
     if end_utc < start_utc:
         raise ValueError("finished_precedes_window_start")
@@ -77,17 +104,24 @@ def build_price_window(*, kickoff: datetime, finished: datetime) -> PriceWindow:
 def _official_timestamp(value: Any) -> int:
     if isinstance(value, bool):
         raise ValueError("invalid_official_timestamp")
-    try:
-        timestamp = int(value)
-    except (TypeError, ValueError, OverflowError) as error:
-        raise ValueError("invalid_official_timestamp") from error
-    if isinstance(value, float) and value != timestamp:
-        raise ValueError("invalid_official_timestamp")
-    return timestamp
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if not value.is_integer():
+            raise ValueError("invalid_official_timestamp")
+        return int(value)
+    if isinstance(value, str):
+        unsigned = value.removeprefix("-")
+        if value != value.strip() or not unsigned.isdigit():
+            raise ValueError("invalid_official_timestamp")
+        return int(value)
+    raise ValueError("invalid_official_timestamp")
 
 
 def _official_price(value: Any) -> Decimal:
-    if isinstance(value, bool):
+    if isinstance(value, bool) or not isinstance(value, (str, int, float, Decimal)):
+        raise ValueError("invalid_official_price")
+    if isinstance(value, str) and (not value or value != value.strip()):
         raise ValueError("invalid_official_price")
     try:
         price = Decimal(str(value))

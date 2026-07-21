@@ -3,6 +3,8 @@ import pytest
 from polymarket_dashboard.archive import (
     KNOCKOUT_ONLY_FAMILIES,
     REGULAR_MARKET_FAMILIES,
+    MetadataReason,
+    MetadataValidation,
     classify_market_family,
     detect_knockout,
     required_market_families,
@@ -88,8 +90,12 @@ def test_knockout_detection_uses_official_families_and_clear_phrases_only():
     assert detect_knockout([], title="World Cup Final")
     assert detect_knockout([], stage="National Finals")
     assert detect_knockout([], title="Promotion play-off")
+    assert detect_knockout([], description="Official market for the World Cup Final")
     assert not detect_knockout([], description="See the final score after the match")
     assert not detect_knockout([], description="Compare the final scores after the match")
+    assert not detect_knockout(
+        [], description="The final result determines settlement"
+    )
     assert not detect_knockout([], title="League matchday 10")
 
 
@@ -108,6 +114,22 @@ def test_complete_regular_and_knockout_market_metadata_is_accepted():
     assert regular_result.family_metrics["soccer_exact_score"].actual_count == 17
     assert knockout_result.accepted
     assert knockout_result.knockout
+
+
+def test_metadata_validation_is_deeply_immutable_and_derives_acceptance():
+    result = validate_market_metadata(complete_markets())
+
+    with pytest.raises(TypeError):
+        result.family_metrics["moneyline"] = result.family_metrics["moneyline"]
+
+    rejected = MetadataValidation(
+        knockout=False,
+        family_metrics={},
+        reasons=(MetadataReason(code="example_failure"),),
+    )
+    assert not rejected.accepted
+    with pytest.raises(TypeError):
+        rejected.family_metrics["moneyline"] = result.family_metrics["moneyline"]
 
 
 def test_knockout_metadata_requires_all_three_knockout_only_families():
@@ -201,3 +223,44 @@ def test_tokens_must_be_unique_across_the_entire_match():
     reason = next(reason for reason in result.reasons if reason.code == "duplicate_token")
     assert reason.market_id == markets[-1]["id"]
     assert reason.token_id == duplicate
+
+
+@pytest.mark.parametrize(
+    ("field", "replacement", "reason_code"),
+    [
+        ("outcomes", [1, "No"], "invalid_outcome"),
+        ("outcomes", [{"label": "Yes"}, "No"], "invalid_outcome"),
+        ("outcomes", [True, "No"], "invalid_outcome"),
+        ("outcomes", [" Yes", "No"], "noncanonical_outcome"),
+        ("outcomes", '["Yes", null]', "empty_outcome"),
+        ("outcomes", '["Yes", false]', "invalid_outcome"),
+        ("clobTokenIds", [1, "unique-token"], "invalid_token"),
+        ("clobTokenIds", [{"id": "token"}, "unique-token"], "invalid_token"),
+        ("clobTokenIds", [False, "unique-token"], "invalid_token"),
+        ("clobTokenIds", [" token", "unique-token"], "noncanonical_token"),
+        ("clobTokenIds", '["unique-token", null]', "empty_token"),
+        ("clobTokenIds", '["unique-token", 123]', "invalid_token"),
+    ],
+)
+def test_native_and_json_mapping_arrays_require_canonical_nonblank_strings(
+    field, replacement, reason_code
+):
+    markets = complete_markets()
+    market = markets[0]
+    market[field] = replacement
+
+    result = validate_market_metadata(markets)
+
+    assert not result.accepted
+    assert reason_code in {reason.code for reason in result.reasons}
+
+
+@pytest.mark.parametrize("outcomes", [["Yes", "Yes"], '["No", "No"]'])
+def test_outcome_labels_must_be_unique_within_each_native_or_json_array(outcomes):
+    markets = complete_markets()
+    markets[0]["outcomes"] = outcomes
+
+    result = validate_market_metadata(markets)
+
+    assert not result.accepted
+    assert "duplicate_outcome" in {reason.code for reason in result.reasons}

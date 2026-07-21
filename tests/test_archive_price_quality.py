@@ -1,10 +1,12 @@
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 
 import pytest
 
 from polymarket_dashboard.archive import (
     NormalizedPricePoint,
+    PriceWindow,
     assess_price_history,
     build_price_window,
 )
@@ -47,6 +49,127 @@ def test_price_window_spans_kickoff_minus_thirty_through_finish_minutes():
     assert window.expected_minutes == 63
 
 
+@pytest.mark.parametrize(
+    ("kickoff", "expected_start"),
+    [
+        (
+            datetime(2026, 3, 8, 3, 15, tzinfo=ZoneInfo("America/New_York")),
+            datetime(2026, 3, 8, 6, 45, tzinfo=UTC),
+        ),
+        (
+            datetime(
+                2026,
+                11,
+                1,
+                1,
+                15,
+                tzinfo=ZoneInfo("America/New_York"),
+                fold=1,
+            ),
+            datetime(2026, 11, 1, 5, 45, tzinfo=UTC),
+        ),
+    ],
+)
+def test_price_window_subtracts_thirty_minutes_on_the_utc_timeline(
+    kickoff, expected_start
+):
+    finished = kickoff.astimezone(UTC) + timedelta(hours=2)
+
+    window = build_price_window(kickoff=kickoff, finished=finished)
+
+    assert window.start_utc == expected_start
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "expected_minutes", "reason"),
+    [
+        (
+            "2026-07-21T12:00:00Z",
+            utc_datetime(1),
+            2,
+            "start_utc_must_be_datetime",
+        ),
+        (
+            datetime(2026, 7, 21, 12, 0),
+            utc_datetime(1),
+            2,
+            "start_utc_must_be_timezone_aware",
+        ),
+        (
+            utc_datetime(0),
+            datetime(2026, 7, 21, 12, 1),
+            2,
+            "end_utc_must_be_timezone_aware",
+        ),
+        (
+            datetime(2026, 7, 21, 8, 0, tzinfo=ZoneInfo("America/New_York")),
+            utc_datetime(1),
+            2,
+            "start_utc_must_be_utc",
+        ),
+        (
+            utc_datetime(0, 1),
+            utc_datetime(1),
+            2,
+            "start_utc_must_be_minute_aligned",
+        ),
+        (
+            utc_datetime(1),
+            utc_datetime(0),
+            1,
+            "end_precedes_start",
+        ),
+        (
+            utc_datetime(0),
+            utc_datetime(1),
+            2.0,
+            "expected_minutes_must_be_integer",
+        ),
+        (
+            utc_datetime(0),
+            utc_datetime(1),
+            0,
+            "expected_minutes_must_be_positive",
+        ),
+        (
+            utc_datetime(0),
+            utc_datetime(2),
+            2,
+            "expected_minutes_must_match_inclusive_duration",
+        ),
+    ],
+)
+def test_direct_price_window_construction_enforces_all_invariants(
+    start, end, expected_minutes, reason
+):
+    with pytest.raises(ValueError, match=reason):
+        PriceWindow(
+            start_utc=start,
+            end_utc=end,
+            expected_minutes=expected_minutes,
+        )
+
+
+@pytest.mark.parametrize(
+    ("kickoff", "finished", "reason"),
+    [
+        (
+            datetime(2026, 7, 21, 12, 30),
+            utc_datetime(2),
+            "kickoff_must_be_timezone_aware",
+        ),
+        (
+            utc_datetime(30),
+            datetime(2026, 7, 21, 13, 2),
+            "finished_must_be_timezone_aware",
+        ),
+    ],
+)
+def test_build_price_window_rejects_naive_datetimes(kickoff, finished, reason):
+    with pytest.raises(ValueError, match=reason):
+        build_price_window(kickoff=kickoff, finished=finished)
+
+
 def test_latest_official_timestamp_wins_before_exact_neutral_filtering():
     window = build_price_window(kickoff=utc_datetime(30), finished=utc_datetime(2))
     rows = [
@@ -66,6 +189,25 @@ def test_latest_official_timestamp_wins_before_exact_neutral_filtering():
     assert result.superseded_count == 2
     assert result.neutral_rejected_count == 2
     assert result.accepted_count == 1
+
+
+@pytest.mark.parametrize(
+    ("field", "malformed", "reason"),
+    [
+        ("t", " 1784635200 ", "invalid_official_timestamp"),
+        ("t", Decimal("1784635200.5"), "invalid_official_timestamp"),
+        ("p", " 0.42 ", "invalid_official_price"),
+    ],
+)
+def test_malformed_official_timestamps_and_prices_are_rejected(
+    field, malformed, reason
+):
+    window = window_for_minutes(1)
+    row = official_row(utc_datetime(0, 5), "0.42")
+    row[field] = malformed
+
+    with pytest.raises(ValueError, match=reason):
+        assess_price_history([row], window=window)
 
 
 def test_coverage_accepts_exactly_ninety_percent_and_rejects_below_it():
