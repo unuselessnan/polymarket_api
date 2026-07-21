@@ -44,7 +44,7 @@ def test_sync_messages_surface_excluded_match_failures():
     assert "失败比赛 1 场" in _sync_caption(report)
     message = _api_failure_message(report)
     assert message is not None
-    assert "1 场比赛归档失败" in message
+    assert "1 场比赛同步失败" in message
     assert "Spain vs. Cabo Verde：timeout" in message
     assert "不会回退或参与回测" in message
 

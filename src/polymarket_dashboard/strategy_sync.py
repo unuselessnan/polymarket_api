@@ -13,6 +13,8 @@ from threading import Lock
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
+import httpx
+
 from .archive.service import (
     ArchiveCollectionError,
     ArchiveLoadResult,
@@ -1324,14 +1326,14 @@ class StrategyDataService:
                         job = future_jobs[future]
                         try:
                             result = future.result()
-                        except ArchiveCollectionError as error:
+                        except (ArchiveCollectionError, httpx.RequestError) as error:
                             match_failures.append(f"{job.root.title}：{error}")
                             completed_matches += 1
                             _report_progress(
                                 progress,
                                 "match_failed",
                                 f"第 {job.match_index} / {match_total} 场"
-                                f"（{job.root.title}）归档失败，已排除：{error}",
+                                f"（{job.root.title}）官方数据同步失败，已排除：{error}",
                                 match_index=job.match_index,
                                 match_total=match_total,
                                 completed_matches=completed_matches,
