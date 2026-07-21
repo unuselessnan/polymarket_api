@@ -1,3 +1,4 @@
+import logging
 from datetime import UTC, datetime
 
 from polymarket_dashboard.models import MarketSeries
@@ -109,6 +110,27 @@ def test_fetch_trade_histories_filters_selected_tokens_and_normalizes_executions
     assert quality.ignored_other_token_rows == 1
     assert quality.rejected_neutral_rows == 3
     assert result.quality["token-0-1"].raw_market_rows == 0
+
+
+def test_fetch_trade_histories_logs_leg_progress_without_api_identifiers(caplog):
+    trade_logger = logging.getLogger("polymarket_dashboard.trades")
+    trade_logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.INFO, logger="polymarket_dashboard.trades"):
+            fetch_trade_histories(
+                (score_series("1-0"), score_series("0-1")),
+                start_ts=1783278000,
+                end_ts=1783285200,
+                client=FakeTradeClient(),
+            )
+    finally:
+        trade_logger.removeHandler(caplog.handler)
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("phase=start" in message and "leg=1-0" in message for message in messages)
+    assert any("phase=success" in message and "leg=0-1" in message for message in messages)
+    assert all("token-" not in message for message in messages)
+    assert all("condition-" not in message for message in messages)
 
 
 def test_fetch_trade_histories_preserves_market_failure_for_retry():

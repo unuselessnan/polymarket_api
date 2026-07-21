@@ -1,16 +1,18 @@
 from datetime import UTC, date, datetime, timedelta
+from types import SimpleNamespace
 
 from streamlit.testing.v1 import AppTest
 
 from polymarket_dashboard.backtest import MarketBacktestData
 from polymarket_dashboard.models import PricePoint, TradePoint
 from polymarket_dashboard.strategy_page import (
+    _advance_sync_progress,
     _api_failure_message,
     _history_quality_caption,
     _needs_auto_retry,
     _sync_caption,
 )
-from polymarket_dashboard.strategy_sync import SyncReport
+from polymarket_dashboard.strategy_sync import SyncProgressEvent, SyncReport
 
 
 def _by_label(elements, label):
@@ -568,6 +570,82 @@ class FakeService:
 
 render_strategy_page(FakeService(), now_provider=lambda: now)
 '''
+
+
+def test_strategy_page_renders_live_sync_diagnostics():
+    script = _strategy_results_script().replace(
+        "StrategyDataset, SyncReport, sync_scope_key",
+        "StrategyDataset, SyncProgressEvent, SyncReport, sync_scope_key",
+    ).replace(
+        "def fetch_dataset(self, config, *, now):",
+        '''def fetch_dataset(self, config, *, now, progress=None):
+        if progress is None:
+            raise RuntimeError("missing progress callback")
+        progress(SyncProgressEvent(
+            phase="match_detail", message="第 1 / 1 场：正在获取官方盘口详情",
+            match_index=1, match_total=1,
+        ))
+        progress(SyncProgressEvent(
+            phase="complete", message="同步完成，共处理 1 场比赛",
+            match_index=1, match_total=1,
+        ))''',
+    )
+    app = AppTest.from_string(script, default_timeout=10).run()
+    app.multiselect[0].set_value([app.multiselect[0].options[0]])
+    app.run()
+
+    _by_label(app.button, "同步并回测").click()
+    app.run()
+
+    assert not app.exception
+    statuses = app.get("status")
+    assert statuses
+    assert statuses[0].state == "complete"
+    assert statuses[0].label == "同步完成，共处理 1 场比赛"
+    assert app.get("progress")
+    assert any(
+        "第 1 / 1 场：正在获取官方盘口详情" in item.value
+        for item in app.markdown
+    )
+
+
+def test_sync_progress_uses_completed_count_and_never_regresses_on_stage_events():
+    completed, value = _advance_sync_progress(
+        SyncProgressEvent(
+            phase="match_complete",
+            message="third match completed first",
+            match_index=3,
+            match_total=6,
+            completed_matches=1,
+        ),
+        completed_matches=0,
+    )
+    completed, stage_value = _advance_sync_progress(
+        SyncProgressEvent(
+            phase="price_history",
+            message="first match is still fetching",
+            match_index=1,
+            match_total=6,
+            completed_matches=0,
+        ),
+        completed_matches=completed,
+    )
+
+    assert completed == 1
+    assert value == 1 / 6
+    assert stage_value == value
+
+
+def test_sync_progress_accepts_legacy_session_event_without_completed_count():
+    legacy_event = SimpleNamespace(match_total=6)
+
+    completed, value = _advance_sync_progress(
+        legacy_event,
+        completed_matches=2,
+    )
+
+    assert completed == 2
+    assert value == 2 / 6
 
 
 def test_strategy_page_exposes_seventeen_scores_linked_budgets_and_long_results():

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
@@ -34,6 +35,7 @@ from .strategy_sync import (
     StrategyDataService,
     StrategyDataset,
     StrategyScope,
+    SyncProgressEvent,
     SyncReport,
     TotalsDiscoveryResult,
     sync_scope_key,
@@ -78,6 +80,24 @@ MATCH_SUMMARY_HEADERS = (
     "整场 ROI",
 )
 MATCH_SUMMARY_WIDTHS = (1.5, 1.6, 1.7, 2.2, 1.0, 1.2, 1.5, 1.0, 1.0, 1.0)
+
+
+def _advance_sync_progress(
+    event: SyncProgressEvent,
+    *,
+    completed_matches: int,
+) -> tuple[int, float]:
+    """Advance progress by finished matches, independent of match index order."""
+    completed_matches = max(
+        completed_matches,
+        getattr(event, "completed_matches", 0),
+    )
+    if event.match_total <= 0:
+        return completed_matches, 0.0
+    return (
+        completed_matches,
+        min(1.0, completed_matches / event.match_total),
+    )
 
 
 def _score_label(score: str) -> str:
@@ -1002,6 +1022,7 @@ def render_strategy_page(
     auto_scope_state_key = f"strategy_auto_scope::{strategy_kind}"
     last_auto_state_key = f"strategy_last_auto_sync::{strategy_kind}"
     auto_error_state_key = f"strategy_auto_error::{strategy_kind}"
+    diagnostics_state_key = f"strategy_sync_diagnostics::{strategy_kind}"
     sync_clicked = st.button("同步并回测", type="primary")
     if sync_clicked:
         if config is None:
@@ -1009,9 +1030,46 @@ def render_strategy_page(
                 "请完成赛事、日期、官方盘口扫描和盘口腿选择，并提供有效预算。"
             )
         else:
+            sync_status = st.status("准备从 Polymarket 官方 API 同步…", expanded=True)
+            progress_bar = st.progress(0.0, text="准备同步")
+            diagnostic_lines: list[str] = []
+            completed_match_count = 0
+            st.session_state[diagnostics_state_key] = diagnostic_lines
+
+            def report_progress(event: SyncProgressEvent) -> None:
+                nonlocal completed_match_count
+                timestamp = datetime.now(UTC).strftime("%H:%M:%S")
+                diagnostic_lines.append(f"[{timestamp}] {event.message}")
+                st.session_state[diagnostics_state_key] = list(diagnostic_lines[-50:])
+                completed_match_count, progress_value = _advance_sync_progress(
+                    event,
+                    completed_matches=completed_match_count,
+                )
+                progress_bar.progress(progress_value, text=event.message)
+                sync_status.update(label=event.message, state="running", expanded=True)
+                sync_status.write(diagnostic_lines[-1])
+
             try:
-                with st.spinner("正在从 Polymarket 官方 API 获取数据…"):
+                fetch_parameters = inspect.signature(service.fetch_dataset).parameters
+                if "progress" in fetch_parameters:
+                    dataset = service.fetch_dataset(
+                        config,
+                        now=now,
+                        progress=report_progress,
+                    )
+                else:
                     dataset = service.fetch_dataset(config, now=now)
+                final_message = (
+                    diagnostic_lines[-1].split("] ", 1)[-1]
+                    if diagnostic_lines
+                    else "同步完成"
+                )
+                progress_bar.progress(1.0, text=final_message)
+                sync_status.update(
+                    label=final_message,
+                    state="complete",
+                    expanded=False,
+                )
                 st.session_state[dataset_state_key] = dataset
                 st.session_state[report_state_key] = dataset.report
                 st.session_state.pop(auto_error_state_key, None)
@@ -1022,12 +1080,27 @@ def render_strategy_page(
                     st.session_state.pop(auto_scope_state_key, None)
                     st.session_state.pop(last_auto_state_key, None)
             except Exception as error:  # noqa: BLE001 - never fall back to stale data
+                timestamp = datetime.now(UTC).strftime("%H:%M:%S")
+                diagnostic_lines.append(
+                    f"[{timestamp}] 同步失败：{error.__class__.__name__}: {error}"
+                )
+                st.session_state[diagnostics_state_key] = list(diagnostic_lines[-50:])
+                sync_status.update(
+                    label="同步失败，请展开查看最后阶段",
+                    state="error",
+                    expanded=True,
+                )
                 st.session_state.pop(dataset_state_key, None)
                 st.session_state.pop(report_state_key, None)
                 st.session_state.pop(auto_error_state_key, None)
                 st.session_state[auto_scope_state_key] = sync_scope_key(config)
                 st.session_state[last_auto_state_key] = now
                 st.error(f"同步失败：{error}")
+
+    diagnostic_lines = st.session_state.get(diagnostics_state_key)
+    if diagnostic_lines:
+        with st.expander("最近一次同步诊断（仅当前会话）", expanded=False):
+            st.code("\n".join(diagnostic_lines), language=None)
 
     dataset = st.session_state.get(dataset_state_key)
     sync_report = st.session_state.get(report_state_key)

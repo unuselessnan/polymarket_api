@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
+from time import perf_counter
 from typing import Any, Protocol
 
 from .history import NEUTRAL_PRICES
 from .models import MarketSeries, TradePoint
+
+logger = logging.getLogger(__name__)
 
 
 class MarketTradeClient(Protocol):
@@ -49,9 +53,27 @@ def fetch_trade_histories(
     trades: dict[str, tuple[TradePoint, ...]] = {}
     failures: dict[str, str] = {}
     quality: dict[str, TradeQuality] = {}
-    for item in series:
+    leg_total = len(series)
+    for leg_index, item in enumerate(series, start=1):
+        started = perf_counter()
+        logger.info(
+            "trade_leg phase=start leg=%s outcome=%s index=%s/%s",
+            item.label,
+            item.outcome_label,
+            leg_index,
+            leg_total,
+        )
         if not item.condition_id:
             failures[item.token_id] = "缺少 conditionId"
+            logger.error(
+                "trade_leg phase=failure leg=%s outcome=%s index=%s/%s "
+                "error=MissingConditionId elapsed_ms=%s",
+                item.label,
+                item.outcome_label,
+                leg_index,
+                leg_total,
+                round((perf_counter() - started) * 1000),
+            )
             continue
         try:
             rows = client.get_market_trades(
@@ -61,6 +83,16 @@ def fetch_trade_histories(
             )
         except Exception as error:  # noqa: BLE001 - preserve other score successes
             failures[item.token_id] = str(error) or error.__class__.__name__
+            logger.error(
+                "trade_leg phase=failure leg=%s outcome=%s index=%s/%s "
+                "error=%s elapsed_ms=%s",
+                item.label,
+                item.outcome_label,
+                leg_index,
+                leg_total,
+                error.__class__.__name__,
+                round((perf_counter() - started) * 1000),
+            )
             continue
 
         selected_rows = [
@@ -96,6 +128,14 @@ def fetch_trade_histories(
             ),
             ignored_other_token_rows=len(rows) - len(selected_rows),
             rejected_neutral_rows=len(buy_rows) - len(accepted_rows),
+        )
+        logger.info(
+            "trade_leg phase=success leg=%s outcome=%s index=%s/%s elapsed_ms=%s",
+            item.label,
+            item.outcome_label,
+            leg_index,
+            leg_total,
+            round((perf_counter() - started) * 1000),
         )
     return TradeFetchResult(
         trades=trades,

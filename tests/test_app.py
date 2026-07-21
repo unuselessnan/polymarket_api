@@ -175,15 +175,36 @@ def test_history_loaders_call_the_official_fetcher_without_streamlit_data_cache(
     assert calls == [([], 1, 2, 1, clob), ([], 1, 2, 1, clob)]
 
 
-def test_strategy_service_has_no_repository_and_uses_direct_history_loader(monkeypatch):
+def test_strategy_service_captures_api_clients_before_workers_run(monkeypatch):
     gamma = object()
+    clob = object()
+    data = object()
     monkeypatch.setattr(app_module, "_gamma_client", lambda: gamma)
+    monkeypatch.setattr(app_module, "_clob_client", lambda: clob)
+    monkeypatch.setattr(app_module, "_data_api_client", lambda: data)
 
     service = app_module._build_strategy_service()
 
     assert not hasattr(service, "repository")
     assert service.gamma_client is gamma
-    assert service.history_loader is app_module._strategy_history_loader
+    assert service.max_workers == 6
+    assert service.history_loader.func is app_module._strategy_history_loader
+    assert service.history_loader.keywords == {"client": clob}
+    assert service.trade_loader.func is app_module._trade_loader
+    assert service.trade_loader.keywords == {"client": data}
+
+
+def test_strategy_service_replaces_legacy_session_instance(monkeypatch):
+    legacy_service = object()
+    replacement = object()
+    session_state = {"strategy_direct_api_service": legacy_service}
+    monkeypatch.setattr(app_module.st, "session_state", session_state)
+    monkeypatch.setattr(app_module, "_build_strategy_service", lambda: replacement)
+
+    service = app_module._strategy_service()
+
+    assert service is replacement
+    assert session_state["strategy_direct_api_service"] is replacement
 
 
 def test_direct_history_loader_preserves_quality_metadata(monkeypatch):

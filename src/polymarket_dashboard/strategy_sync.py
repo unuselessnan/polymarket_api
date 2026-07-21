@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
+from queue import Empty, Queue
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
@@ -79,6 +81,41 @@ class SyncReport:
 
 
 @dataclass(frozen=True, slots=True)
+class SyncProgressEvent:
+    """Session-only progress state; never stores prices, trades, or token identifiers."""
+
+    phase: str
+    message: str
+    match_index: int = 0
+    match_total: int = 0
+    completed_matches: int = 0
+
+
+ProgressCallback = Callable[[SyncProgressEvent], None]
+
+
+def _report_progress(
+    progress: ProgressCallback | None,
+    phase: str,
+    message: str,
+    *,
+    match_index: int = 0,
+    match_total: int = 0,
+    completed_matches: int = 0,
+) -> None:
+    if progress is not None:
+        progress(
+            SyncProgressEvent(
+                phase=phase,
+                message=message,
+                match_index=match_index,
+                match_total=match_total,
+                completed_matches=completed_matches,
+            )
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class StrategyDataset:
     scope_key: str
     matches: tuple[MatchBacktestData, ...]
@@ -95,6 +132,24 @@ class CompetitionInfo:
     season_start: datetime | None
     active: bool
     updated_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class _MatchSyncJob:
+    match_index: int
+    match_total: int
+    root: EventGroup
+    strategy_group: EventGroup
+    competition: CompetitionInfo | None
+
+
+@dataclass(frozen=True, slots=True)
+class _MatchSyncResult:
+    match_index: int
+    root_title: str
+    match: MatchBacktestData | None
+    report: SyncReport
+    open_matches: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -321,10 +376,14 @@ class StrategyDataService:
         gamma_client: StrategyGammaClient,
         history_loader: HistoryLoader,
         trade_loader: TradeLoader,
+        max_workers: int = 6,
     ) -> None:
+        if max_workers <= 0:
+            raise ValueError("max_workers must be greater than zero")
         self.gamma_client = gamma_client
         self.history_loader = history_loader
         self.trade_loader = trade_loader
+        self.max_workers = max_workers
         self._competition_catalog: list[CompetitionInfo] = []
 
     def discover_totals(
@@ -486,19 +545,18 @@ class StrategyDataService:
         self._competition_catalog = list(competitions)
         return list(competitions)
 
-    def fetch_dataset(self, config: BacktestConfig, *, now: datetime) -> StrategyDataset:
-        """Fetch a complete strategy dataset from official APIs into session memory."""
-        start_time, end_time = _date_bounds(config)
-        payloads = self.gamma_client.list_events_by_series(
-            list(config.competition_ids),
-            start_time_min=start_time,
-            start_time_max=end_time,
-        )
-        competitions = {
-            competition.series_id: competition
-            for competition in self.load_competitions(now=now)
-        }
-        groups = [EventGroup.from_api(payload) for payload in payloads]
+    def _fetch_single_match_dataset(
+        self,
+        config: BacktestConfig,
+        *,
+        now: datetime,
+        groups: tuple[EventGroup, ...],
+        competitions: dict[str, CompetitionInfo],
+        match_index: int,
+        match_total: int,
+        progress: ProgressCallback | None = None,
+    ) -> StrategyDataset:
+        """Fetch one pre-associated match without mutating shared sync state."""
         roots = [group for group in groups if group.has_market_type("moneyline")]
         market_type = _strategy_market_type(config)
         strategy_groups = [
@@ -532,6 +590,14 @@ class StrategyDataService:
             if strategy_group is None or root.start_time is None:
                 continue
             used_strategy_ids.add(strategy_group.id)
+            _report_progress(
+                progress,
+                "match_detail",
+                f"第 {match_index} / {match_total} 场（{root.title}）："
+                "正在获取官方盘口详情",
+                match_index=match_index,
+                match_total=match_total,
+            )
             strategy_group = self._complete_strategy_group(strategy_group, config)
             competition = next(
                 (
@@ -608,6 +674,14 @@ class StrategyDataService:
 
             if history_series:
                 history_end = max(target for target, _complete in history_targets.values())
+                _report_progress(
+                    progress,
+                    "price_history",
+                    f"第 {match_index} / {match_total} 场（{root.title}）：正在拉取 "
+                    f"{len(history_series)} 个盘口的 CLOB 价格历史",
+                    match_index=match_index,
+                    match_total=match_total,
+                )
                 try:
                     history_result = self.history_loader(
                         history_series,
@@ -629,6 +703,14 @@ class StrategyDataService:
 
             trade_end = finished_time if ended else now
             if series and trade_end is not None and trade_end > window_start:
+                _report_progress(
+                    progress,
+                    "trade_history",
+                    f"第 {match_index} / {match_total} 场（{root.title}）：正在拉取 "
+                    f"{len(series)} 个盘口的 Data API 成交",
+                    match_index=match_index,
+                    match_total=match_total,
+                )
                 try:
                     trade_result = self.trade_loader(
                         tuple(series),
@@ -763,6 +845,13 @@ class StrategyDataService:
                     markets=tuple(market_data),
                 )
             )
+            _report_progress(
+                progress,
+                "match_complete",
+                f"第 {match_index} / {match_total} 场（{root.title}）同步完成",
+                match_index=match_index,
+                match_total=match_total,
+            )
 
         report = SyncReport(
             discovered_matches=discovered_matches,
@@ -781,9 +870,233 @@ class StrategyDataService:
             expected_minutes=expected_minutes,
             missing_minutes=missing_minutes,
         )
-        return StrategyDataset(
+        dataset = StrategyDataset(
             scope_key=sync_scope_key(config),
             matches=tuple(matches),
             report=report,
             open_matches=open_matches,
         )
+        _report_progress(
+            progress,
+            "complete",
+            f"同步完成，共处理 {updated_matches} 场比赛",
+            match_index=match_total,
+            match_total=match_total,
+        )
+        return dataset
+
+    def _sync_match(
+        self,
+        job: _MatchSyncJob,
+        config: BacktestConfig,
+        *,
+        now: datetime,
+        progress_events: Queue[SyncProgressEvent],
+    ) -> _MatchSyncResult:
+        """Run one match in a worker and return an immutable result."""
+
+        def queue_stage(event: SyncProgressEvent) -> None:
+            if event.phase not in {"match_complete", "complete"}:
+                progress_events.put(event)
+
+        competitions = (
+            {job.competition.series_id: job.competition}
+            if job.competition is not None
+            else {}
+        )
+        assigned_groups = (
+            (job.root,)
+            if job.root.id == job.strategy_group.id
+            else (job.root, job.strategy_group)
+        )
+        dataset = self._fetch_single_match_dataset(
+            config,
+            now=now,
+            groups=assigned_groups,
+            competitions=competitions,
+            match_index=job.match_index,
+            match_total=job.match_total,
+            progress=queue_stage,
+        )
+        return _MatchSyncResult(
+            match_index=job.match_index,
+            root_title=job.root.title,
+            match=dataset.matches[0] if dataset.matches else None,
+            report=dataset.report,
+            open_matches=dataset.open_matches,
+        )
+
+    @staticmethod
+    def _merge_reports(results: list[_MatchSyncResult]) -> SyncReport:
+        reports = [result.report for result in results]
+        return SyncReport(
+            discovered_matches=sum(item.discovered_matches for item in reports),
+            updated_matches=sum(item.updated_matches for item in reports),
+            downloaded_price_points=sum(
+                item.downloaded_price_points for item in reports
+            ),
+            failed_tokens=sum(item.failed_tokens for item in reports),
+            failed_batches=sum(item.failed_batches for item in reports),
+            downloaded_trade_points=sum(
+                item.downloaded_trade_points for item in reports
+            ),
+            failed_trade_events=sum(item.failed_trade_events for item in reports),
+            raw_trade_rows=sum(item.raw_trade_rows for item in reports),
+            selected_token_trade_rows=sum(
+                item.selected_token_trade_rows for item in reports
+            ),
+            ignored_sell_trade_rows=sum(
+                item.ignored_sell_trade_rows for item in reports
+            ),
+            ignored_other_token_trade_rows=sum(
+                item.ignored_other_token_trade_rows for item in reports
+            ),
+            rejected_neutral_trade_points=sum(
+                item.rejected_neutral_trade_points for item in reports
+            ),
+            rejected_neutral_points=sum(
+                item.rejected_neutral_points for item in reports
+            ),
+            expected_minutes=sum(item.expected_minutes for item in reports),
+            missing_minutes=sum(item.missing_minutes for item in reports),
+        )
+
+    @staticmethod
+    def _publish_queued_progress(
+        progress_events: Queue[SyncProgressEvent],
+        progress: ProgressCallback | None,
+        *,
+        completed_matches: int,
+    ) -> None:
+        while True:
+            try:
+                event = progress_events.get_nowait()
+            except Empty:
+                return
+            if progress is not None:
+                progress(replace(event, completed_matches=completed_matches))
+
+    def fetch_dataset(
+        self,
+        config: BacktestConfig,
+        *,
+        now: datetime,
+        progress: ProgressCallback | None = None,
+    ) -> StrategyDataset:
+        """Fetch independent matches concurrently and aggregate on this thread."""
+        start_time, end_time = _date_bounds(config)
+        _report_progress(progress, "catalog", "正在获取 Gamma 比赛列表…")
+        payloads = self.gamma_client.list_events_by_series(
+            list(config.competition_ids),
+            start_time_min=start_time,
+            start_time_max=end_time,
+        )
+        competitions = {
+            competition.series_id: competition
+            for competition in self.load_competitions(now=now)
+        }
+        groups = [EventGroup.from_api(payload) for payload in payloads]
+        roots = [group for group in groups if group.has_market_type("moneyline")]
+        market_type = _strategy_market_type(config)
+        strategy_groups = [
+            group for group in groups if group.has_market_type(market_type)
+        ]
+
+        match_total = len(roots)
+        jobs: list[_MatchSyncJob] = []
+        used_strategy_ids: set[str] = set()
+        for match_index, root in enumerate(roots, start=1):
+            strategy_group = next(
+                iter(_associated_groups(root, strategy_groups, used_strategy_ids)),
+                None,
+            )
+            if strategy_group is None or root.start_time is None:
+                continue
+            used_strategy_ids.add(strategy_group.id)
+            competition = next(
+                (
+                    item
+                    for item in competitions.values()
+                    if item.slug == root.series_slug
+                ),
+                None,
+            )
+            if competition is None and len(config.competition_ids) == 1:
+                competition = competitions.get(config.competition_ids[0])
+            jobs.append(
+                _MatchSyncJob(
+                    match_index=match_index,
+                    match_total=match_total,
+                    root=root,
+                    strategy_group=strategy_group,
+                    competition=competition,
+                )
+            )
+
+        progress_events: Queue[SyncProgressEvent] = Queue()
+        results: list[_MatchSyncResult] = []
+        completed_matches = 0
+        if jobs:
+            with ThreadPoolExecutor(
+                max_workers=self.max_workers,
+                thread_name_prefix="strategy-sync",
+            ) as executor:
+                pending: set[Future[_MatchSyncResult]] = {
+                    executor.submit(
+                        self._sync_match,
+                        job,
+                        config,
+                        now=now,
+                        progress_events=progress_events,
+                    )
+                    for job in jobs
+                }
+                while pending:
+                    done, pending = wait(
+                        pending,
+                        timeout=0.05,
+                        return_when=FIRST_COMPLETED,
+                    )
+                    self._publish_queued_progress(
+                        progress_events,
+                        progress,
+                        completed_matches=completed_matches,
+                    )
+                    for future in done:
+                        result = future.result()
+                        results.append(result)
+                        completed_matches += 1
+                        _report_progress(
+                            progress,
+                            "match_complete",
+                            f"第 {result.match_index} / {match_total} 场"
+                            f"（{result.root_title}）同步完成",
+                            match_index=result.match_index,
+                            match_total=match_total,
+                            completed_matches=completed_matches,
+                        )
+                    self._publish_queued_progress(
+                        progress_events,
+                        progress,
+                        completed_matches=completed_matches,
+                    )
+
+        results.sort(key=lambda item: item.match_index)
+        report = self._merge_reports(results)
+        dataset = StrategyDataset(
+            scope_key=sync_scope_key(config),
+            matches=tuple(
+                result.match for result in results if result.match is not None
+            ),
+            report=report,
+            open_matches=sum(result.open_matches for result in results),
+        )
+        _report_progress(
+            progress,
+            "complete",
+            f"同步完成，共处理 {report.updated_matches} 场比赛",
+            match_index=match_total,
+            match_total=match_total,
+            completed_matches=match_total,
+        )
+        return dataset

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import UTC, datetime
+from functools import partial
 
 import httpx
 import pandas as pd
@@ -19,6 +20,7 @@ from polymarket_dashboard.dashboard import (
     history_window,
     markets_for_type,
 )
+from polymarket_dashboard.diagnostics import configure_runtime_logging
 from polymarket_dashboard.history import HistoryFetchResult, fetch_price_histories
 from polymarket_dashboard.interactive_chart import render_interactive_chart
 from polymarket_dashboard.models import EventGroup, MarketSeries, ResolvedMatch
@@ -425,14 +427,18 @@ def _data_api_client() -> DataApiClient:
 def _build_strategy_service() -> StrategyDataService:
     return StrategyDataService(
         _gamma_client(),
-        _strategy_history_loader,
-        _trade_loader,
+        partial(_strategy_history_loader, client=_clob_client()),
+        partial(_trade_loader, client=_data_api_client()),
     )
 
 
 def _strategy_service() -> StrategyDataService:
     key = "strategy_direct_api_service"
-    if key not in st.session_state:
+    cached = st.session_state.get(key)
+    if (
+        not isinstance(cached, StrategyDataService)
+        or getattr(cached, "max_workers", None) != 6
+    ):
         st.session_state[key] = _build_strategy_service()
     return st.session_state[key]
 
@@ -450,14 +456,19 @@ def _history_loader(
 
 
 def _strategy_history_loader(
-    series: list[MarketSeries], start_ts: int, end_ts: int, _closed: bool
+    series: list[MarketSeries],
+    start_ts: int,
+    end_ts: int,
+    _closed: bool,
+    *,
+    client: ClobClient | None = None,
 ) -> HistoryFetchResult:
     return fetch_price_histories(
         series,
         start_ts=start_ts,
         end_ts=end_ts,
         fidelity=1,
-        client=_clob_client(),
+        client=client or _clob_client(),
     )
 
 
@@ -466,12 +477,14 @@ def _trade_loader(
     start_ts: int,
     end_ts: int,
     _closed: bool,
+    *,
+    client: DataApiClient | None = None,
 ) -> TradeFetchResult:
     return fetch_trade_histories(
         series,
         start_ts=start_ts,
         end_ts=end_ts,
-        client=_data_api_client(),
+        client=client or _data_api_client(),
     )
 
 
@@ -513,6 +526,7 @@ def _render_header() -> None:
 
 
 def main() -> None:
+    configure_runtime_logging()
     st.set_page_config(
         page_title="Polymarket 足球盘口分析",
         page_icon=None,

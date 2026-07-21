@@ -2,13 +2,151 @@
 
 from __future__ import annotations
 
+import logging
+import re
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from time import perf_counter
 from typing import Any
 
 import httpx
+
+logger = logging.getLogger(__name__)
+MAX_REQUEST_ATTEMPTS = 4
+HTTP_MAX_CONNECTIONS = 12
+HTTP_MAX_KEEPALIVE_CONNECTIONS = 6
+
+
+def _http_limits() -> httpx.Limits:
+    return httpx.Limits(
+        max_connections=HTTP_MAX_CONNECTIONS,
+        max_keepalive_connections=HTTP_MAX_KEEPALIVE_CONNECTIONS,
+    )
+
+
+def _safe_endpoint(path: str) -> str:
+    """Return a diagnostic endpoint name without API identifiers or parameters."""
+    patterns = (
+        (r"^/events/slug/[^/]+$", "/events/slug/:slug"),
+        (r"^/events/[^/]+$", "/events/:id"),
+        (r"^/series/[^/]+$", "/series/:id"),
+        (r"^/tags/slug/[^/]+$", "/tags/slug/:slug"),
+    )
+    for pattern, replacement in patterns:
+        if re.fullmatch(pattern, path):
+            return replacement
+    return path
+
+
+def _request_json_with_retry(
+    *,
+    api: str,
+    path: str,
+    request: Callable[[], httpx.Response],
+    sleep: Callable[[float], None],
+) -> Any:
+    delays = (0.5, 1.0, 2.0)
+    endpoint = _safe_endpoint(path)
+    for attempt in range(MAX_REQUEST_ATTEMPTS):
+        attempt_number = attempt + 1
+        started = perf_counter()
+        logger.info(
+            "api_request api=%s endpoint=%s phase=start attempt=%s/%s",
+            api,
+            endpoint,
+            attempt_number,
+            MAX_REQUEST_ATTEMPTS,
+        )
+        try:
+            response = request()
+            response.raise_for_status()
+            payload = response.json()
+        except httpx.HTTPStatusError as error:
+            elapsed_ms = round((perf_counter() - started) * 1000)
+            status = error.response.status_code
+            retryable = status == 429 or status >= 500
+            if not retryable or attempt_number == MAX_REQUEST_ATTEMPTS:
+                logger.error(
+                    "api_request api=%s endpoint=%s phase=failure attempt=%s/%s "
+                    "status=%s elapsed_ms=%s",
+                    api,
+                    endpoint,
+                    attempt_number,
+                    MAX_REQUEST_ATTEMPTS,
+                    status,
+                    elapsed_ms,
+                )
+                raise
+            retry_after = error.response.headers.get("Retry-After")
+            delay = float(retry_after) if retry_after else delays[attempt]
+            logger.warning(
+                "api_request api=%s endpoint=%s phase=retry attempt=%s/%s "
+                "status=%s elapsed_ms=%s backoff_s=%s",
+                api,
+                endpoint,
+                attempt_number,
+                MAX_REQUEST_ATTEMPTS,
+                status,
+                elapsed_ms,
+                delay,
+            )
+            sleep(delay)
+        except httpx.RequestError as error:
+            elapsed_ms = round((perf_counter() - started) * 1000)
+            if attempt_number == MAX_REQUEST_ATTEMPTS:
+                logger.error(
+                    "api_request api=%s endpoint=%s phase=failure attempt=%s/%s "
+                    "error=%s elapsed_ms=%s",
+                    api,
+                    endpoint,
+                    attempt_number,
+                    MAX_REQUEST_ATTEMPTS,
+                    error.__class__.__name__,
+                    elapsed_ms,
+                )
+                raise
+            delay = delays[attempt]
+            logger.warning(
+                "api_request api=%s endpoint=%s phase=retry attempt=%s/%s "
+                "error=%s elapsed_ms=%s backoff_s=%s",
+                api,
+                endpoint,
+                attempt_number,
+                MAX_REQUEST_ATTEMPTS,
+                error.__class__.__name__,
+                elapsed_ms,
+                delay,
+            )
+            sleep(delay)
+        except Exception as error:
+            elapsed_ms = round((perf_counter() - started) * 1000)
+            logger.error(
+                "api_request api=%s endpoint=%s phase=failure attempt=%s/%s "
+                "error=%s elapsed_ms=%s",
+                api,
+                endpoint,
+                attempt_number,
+                MAX_REQUEST_ATTEMPTS,
+                error.__class__.__name__,
+                elapsed_ms,
+            )
+            raise
+        else:
+            elapsed_ms = round((perf_counter() - started) * 1000)
+            logger.info(
+                "api_request api=%s endpoint=%s phase=success attempt=%s/%s "
+                "status=%s elapsed_ms=%s",
+                api,
+                endpoint,
+                attempt_number,
+                MAX_REQUEST_ATTEMPTS,
+                response.status_code,
+                elapsed_ms,
+            )
+            return payload
+    raise RuntimeError("unreachable")
 
 
 class GammaClient:
@@ -23,28 +161,19 @@ class GammaClient:
         self.http_client = http_client or httpx.Client(
             timeout=httpx.Timeout(60, connect=5),
             headers={"User-Agent": "polymarket-football-dashboard/0.1"},
+            limits=_http_limits(),
         )
         self.sleep = sleep
 
     def _get(self, path: str, *, params: dict[str, Any] | None = None) -> Any:
-        delays = (0.5, 1.0, 2.0)
-        for attempt in range(4):
-            try:
-                response = self.http_client.get(f"{self.base_url}{path}", params=params)
-                response.raise_for_status()
-                return response.json()
-            except httpx.HTTPStatusError as error:
-                retryable = error.response.status_code == 429 or error.response.status_code >= 500
-                if not retryable or attempt == 3:
-                    raise
-                retry_after = error.response.headers.get("Retry-After")
-                delay = float(retry_after) if retry_after else delays[attempt]
-                self.sleep(delay)
-            except httpx.RequestError:
-                if attempt == 3:
-                    raise
-                self.sleep(delays[attempt])
-        raise RuntimeError("unreachable")
+        return _request_json_with_retry(
+            api="gamma",
+            path=path,
+            request=lambda: self.http_client.get(
+                f"{self.base_url}{path}", params=params
+            ),
+            sleep=self.sleep,
+        )
 
     def get_event_by_id(self, event_id: str) -> dict[str, Any] | None:
         try:
@@ -164,28 +293,19 @@ class ClobClient:
         self.http_client = http_client or httpx.Client(
             timeout=httpx.Timeout(60, connect=5),
             headers={"User-Agent": "polymarket-football-dashboard/0.1"},
+            limits=_http_limits(),
         )
         self.sleep = sleep
 
     def _post(self, path: str, *, json: dict[str, Any]) -> Any:
-        delays = (0.5, 1.0, 2.0)
-        for attempt in range(4):
-            try:
-                response = self.http_client.post(f"{self.base_url}{path}", json=json)
-                response.raise_for_status()
-                return response.json()
-            except httpx.HTTPStatusError as error:
-                retryable = error.response.status_code == 429 or error.response.status_code >= 500
-                if not retryable or attempt == 3:
-                    raise
-                retry_after = error.response.headers.get("Retry-After")
-                delay = float(retry_after) if retry_after else delays[attempt]
-                self.sleep(delay)
-            except httpx.RequestError:
-                if attempt == 3:
-                    raise
-                self.sleep(delays[attempt])
-        raise RuntimeError("unreachable")
+        return _request_json_with_retry(
+            api="clob",
+            path=path,
+            request=lambda: self.http_client.post(
+                f"{self.base_url}{path}", json=json
+            ),
+            sleep=self.sleep,
+        )
 
     def get_batch_price_history(
         self,
@@ -221,28 +341,19 @@ class DataApiClient:
         self.http_client = http_client or httpx.Client(
             timeout=httpx.Timeout(60, connect=5),
             headers={"User-Agent": "polymarket-football-dashboard/0.1"},
+            limits=_http_limits(),
         )
         self.sleep = sleep
 
     def _get(self, path: str, *, params: dict[str, Any]) -> Any:
-        delays = (0.5, 1.0, 2.0)
-        for attempt in range(4):
-            try:
-                response = self.http_client.get(f"{self.base_url}{path}", params=params)
-                response.raise_for_status()
-                return response.json()
-            except httpx.HTTPStatusError as error:
-                retryable = error.response.status_code == 429 or error.response.status_code >= 500
-                if not retryable or attempt == 3:
-                    raise
-                retry_after = error.response.headers.get("Retry-After")
-                delay = float(retry_after) if retry_after else delays[attempt]
-                self.sleep(delay)
-            except httpx.RequestError:
-                if attempt == 3:
-                    raise
-                self.sleep(delays[attempt])
-        raise RuntimeError("unreachable")
+        return _request_json_with_retry(
+            api="data",
+            path=path,
+            request=lambda: self.http_client.get(
+                f"{self.base_url}{path}", params=params
+            ),
+            sleep=self.sleep,
+        )
 
     def get_event_trades(
         self,

@@ -1,10 +1,51 @@
 import json
+import logging
 from datetime import UTC, datetime
 
 import httpx
 import pytest
 
+import polymarket_dashboard.api as api_module
 from polymarket_dashboard.api import ClobClient, DataApiClient, GammaClient
+
+
+def test_default_http_clients_size_connection_pools_for_match_concurrency(monkeypatch):
+    captured = []
+    sentinel = object()
+
+    def record_client(**kwargs):
+        captured.append(kwargs)
+        return sentinel
+
+    monkeypatch.setattr(api_module.httpx, "Client", record_client)
+
+    clients = (GammaClient(), ClobClient(), DataApiClient())
+
+    assert all(client.http_client is sentinel for client in clients)
+    assert len(captured) == 3
+    assert all(options["limits"].max_connections >= 6 for options in captured)
+    assert all(options["limits"].max_keepalive_connections >= 6 for options in captured)
+
+
+def test_gamma_client_logs_safe_request_attempts_retries_and_success(caplog):
+    statuses = iter([500, 200])
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(next(statuses), json={"id": "654615"})
+
+    client = GammaClient(
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        sleep=lambda _seconds: None,
+    )
+
+    with caplog.at_level(logging.INFO, logger="polymarket_dashboard.api"):
+        assert client.get_event_by_id("654615") == {"id": "654615"}
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("phase=start" in message and "attempt=1/4" in message for message in messages)
+    assert any("phase=retry" in message and "status=500" in message for message in messages)
+    assert any("phase=success" in message and "attempt=2/4" in message for message in messages)
+    assert all("654615" not in message for message in messages)
 
 
 def test_gamma_client_lists_open_and_closed_game_events_without_duplicates():

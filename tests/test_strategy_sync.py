@@ -1,5 +1,7 @@
 from copy import deepcopy
 from datetime import UTC, date, datetime, timedelta
+from threading import Barrier, Event, Lock, get_ident
+from time import sleep
 
 import pytest
 
@@ -7,10 +9,15 @@ from polymarket_dashboard.backtest import (
     EXACT_SCORE_KEYS,
     BacktestConfig,
     StrategyLegConfig,
+    run_backtest,
 )
 from polymarket_dashboard.history import HistoryFetchResult
 from polymarket_dashboard.models import PricePoint, TradePoint
-from polymarket_dashboard.strategy_sync import StrategyDataService, sync_scope_key
+from polymarket_dashboard.strategy_sync import (
+    StrategyDataService,
+    SyncProgressEvent,
+    sync_scope_key,
+)
 from polymarket_dashboard.trades import TradeFetchResult, TradeQuality
 
 NOW = datetime(2026, 7, 17, 8, tzinfo=UTC)
@@ -170,6 +177,33 @@ def event_payloads(*, ended=True, closed=True):
     return [root, exact]
 
 
+def multiple_event_payloads(count: int):
+    payloads = []
+    for index in range(1, count + 1):
+        root, exact = deepcopy(event_payloads())
+        game_id = f"game-{index}"
+        root.update(
+            id=f"root-{index}",
+            title=f"Home {index} vs. Away {index}",
+            slug=f"match-{index}",
+            gameId=game_id,
+        )
+        exact.update(
+            id=f"exact-{index}",
+            title=f"Home {index} vs. Away {index} - Exact Score",
+            slug=f"match-{index}-exact-score",
+            gameId=game_id,
+        )
+        for market in exact["markets"]:
+            market["id"] = f'{market["id"]}-{index}'
+            market["conditionId"] = f'{market["conditionId"]}-{index}'
+            market["clobTokenIds"] = market["clobTokenIds"].replace(
+                '"token-', f'"token-{index}-'
+            ).replace('"no-', f'"no-{index}-')
+        payloads.extend((root, exact))
+    return payloads
+
+
 class RecordingHistoryLoader:
     def __init__(self):
         self.calls = []
@@ -292,6 +326,255 @@ def test_fetch_dataset_reads_everything_directly_without_a_repository():
     assert [market.prices for market in second.matches[0].markets] == [
         market.prices for market in first.matches[0].markets
     ]
+
+
+def test_fetch_dataset_reports_live_match_sync_stages():
+    gamma = FakeGammaClient()
+    gamma.events = event_payloads()
+    service = StrategyDataService(
+        gamma,
+        RecordingHistoryLoader(),
+        RecordingTradeLoader(),
+    )
+    selected = BacktestConfig(
+        competition_ids=("10188",),
+        date_mode="custom",
+        start_date=date(2026, 7, 1),
+        end_date=date(2026, 7, 31),
+        selected_legs=legs("1-0", "0-1"),
+        total_match_stake=20,
+    )
+    progress: list[SyncProgressEvent] = []
+
+    service.fetch_dataset(selected, now=NOW, progress=progress.append)
+
+    assert [event.phase for event in progress] == [
+        "catalog",
+        "match_detail",
+        "price_history",
+        "trade_history",
+        "match_complete",
+        "complete",
+    ]
+    assert all(event.match_total == 1 for event in progress[1:])
+    assert progress[1].match_index == 1
+    assert "1 / 1" in progress[1].message
+    assert "2" in progress[2].message
+    assert "2" in progress[3].message
+
+
+def test_strategy_data_service_rejects_non_positive_worker_count():
+    gamma = FakeGammaClient()
+
+    with pytest.raises(ValueError, match="max_workers"):
+        StrategyDataService(gamma, empty_history, empty_trades, max_workers=0)
+
+
+def test_fetch_dataset_overlaps_matches_without_exceeding_worker_limit():
+    class OverlapGammaClient(FakeGammaClient):
+        def __init__(self):
+            super().__init__()
+            self._lock = Lock()
+            self._second_started = Event()
+            self.active = 0
+            self.max_active = 0
+            self.detail_calls = 0
+
+        def get_event_by_id(self, event_id):
+            with self._lock:
+                self.active += 1
+                self.max_active = max(self.max_active, self.active)
+                self.detail_calls += 1
+                call_number = self.detail_calls
+                if call_number == 2:
+                    self._second_started.set()
+            try:
+                if call_number == 1 and not self._second_started.wait(timeout=1):
+                    raise AssertionError("a second match never overlapped the first")
+                return super().get_event_by_id(event_id)
+            finally:
+                with self._lock:
+                    self.active -= 1
+
+    gamma = OverlapGammaClient()
+    gamma.events = multiple_event_payloads(5)
+    service = StrategyDataService(
+        gamma,
+        empty_history,
+        empty_trades,
+        max_workers=2,
+    )
+    selected = BacktestConfig(
+        competition_ids=("10188",),
+        date_mode="season",
+        selected_legs=legs("1-0"),
+        total_match_stake=10,
+    )
+
+    dataset = service.fetch_dataset(selected, now=NOW)
+
+    assert len(dataset.matches) == 5
+    assert gamma.max_active == 2
+
+
+def test_fetch_dataset_sorts_out_of_order_results_and_reports_on_caller_thread():
+    completion_barrier = Barrier(3)
+
+    def delayed_history(series, _start_ts, _end_ts, _closed):
+        match_number = int(series[0].event_id.removeprefix("exact-"))
+        completion_barrier.wait(timeout=1)
+        sleep((3 - match_number) * 0.04)
+        return HistoryFetchResult(
+            histories={
+                item.token_id: (PricePoint(KICKOFF - timedelta(minutes=30), 0.3),)
+                for item in series
+            },
+            failures={},
+        )
+
+    gamma = FakeGammaClient()
+    gamma.events = multiple_event_payloads(3)
+    service = StrategyDataService(
+        gamma,
+        delayed_history,
+        empty_trades,
+        max_workers=3,
+    )
+    selected = BacktestConfig(
+        competition_ids=("10188",),
+        date_mode="season",
+        selected_legs=legs("1-0"),
+        total_match_stake=10,
+    )
+    caller_thread = get_ident()
+    callback_threads = []
+    progress: list[SyncProgressEvent] = []
+
+    def record_progress(event):
+        callback_threads.append(get_ident())
+        progress.append(event)
+
+    dataset = service.fetch_dataset(selected, now=NOW, progress=record_progress)
+
+    match_complete = [
+        event for event in progress if event.phase == "match_complete"
+    ]
+    assert [match.match_id for match in dataset.matches] == [
+        "root-1",
+        "root-2",
+        "root-3",
+    ]
+    assert dataset.report.discovered_matches == 3
+    assert dataset.report.updated_matches == 3
+    assert dataset.report.downloaded_price_points == 3
+    assert [event.match_index for event in match_complete] == [3, 2, 1]
+    assert [event.completed_matches for event in match_complete] == [1, 2, 3]
+    assert callback_threads and set(callback_threads) == {caller_thread}
+
+
+def test_parallel_dataset_statistics_and_backtest_equal_serial_worker_mode():
+    selected = BacktestConfig(
+        competition_ids=("10188",),
+        date_mode="season",
+        selected_legs=legs("1-0", "0-1"),
+        total_match_stake=20,
+    )
+    serial_gamma = FakeGammaClient()
+    serial_gamma.events = multiple_event_payloads(3)
+    parallel_gamma = FakeGammaClient()
+    parallel_gamma.events = multiple_event_payloads(3)
+    serial_service = StrategyDataService(
+        serial_gamma,
+        RecordingHistoryLoader(),
+        RecordingTradeLoader(),
+        max_workers=1,
+    )
+    parallel_service = StrategyDataService(
+        parallel_gamma,
+        RecordingHistoryLoader(),
+        RecordingTradeLoader(),
+        max_workers=3,
+    )
+
+    serial_dataset = serial_service.fetch_dataset(selected, now=NOW)
+    parallel_dataset = parallel_service.fetch_dataset(selected, now=NOW)
+
+    assert parallel_dataset == serial_dataset
+    assert run_backtest(parallel_dataset.matches, selected) == run_backtest(
+        serial_dataset.matches,
+        selected,
+    )
+
+
+def test_match_history_and_trade_failures_do_not_break_other_parallel_results():
+    def partly_failing_history(series, _start_ts, _end_ts, _closed):
+        if series[0].event_id == "exact-1":
+            raise RuntimeError("history unavailable")
+        return HistoryFetchResult(
+            histories={
+                item.token_id: (PricePoint(KICKOFF - timedelta(minutes=30), 0.3),)
+                for item in series
+            },
+            failures={},
+        )
+
+    def partly_failing_trades(series, _start_ts, _end_ts, _closed):
+        if series[0].event_id == "exact-1":
+            raise RuntimeError("trades unavailable")
+        return TradeFetchResult(
+            trades={item.token_id: () for item in series},
+            failures={},
+        )
+
+    gamma = FakeGammaClient()
+    gamma.events = multiple_event_payloads(2)
+    service = StrategyDataService(
+        gamma,
+        partly_failing_history,
+        partly_failing_trades,
+        max_workers=2,
+    )
+    selected = BacktestConfig(
+        competition_ids=("10188",),
+        date_mode="season",
+        selected_legs=legs("1-0"),
+        total_match_stake=10,
+    )
+
+    dataset = service.fetch_dataset(selected, now=NOW)
+
+    assert [match.match_id for match in dataset.matches] == ["root-1", "root-2"]
+    assert dataset.report.failed_tokens == 1
+    assert dataset.report.failed_trade_events == 1
+    assert dataset.report.downloaded_price_points == 1
+    assert dataset.matches[0].markets[0].history_complete is False
+    assert dataset.matches[0].markets[0].trades_complete is False
+    assert dataset.matches[1].markets[0].history_complete is True
+    assert dataset.matches[1].markets[0].trades_complete is True
+
+
+def test_parallel_gamma_detail_failure_aborts_without_complete_progress_event():
+    gamma = FakeGammaClient()
+    gamma.events = multiple_event_payloads(3)
+    gamma.event_details["exact-2"] = RuntimeError("Gamma unavailable")
+    service = StrategyDataService(
+        gamma,
+        empty_history,
+        empty_trades,
+        max_workers=3,
+    )
+    selected = BacktestConfig(
+        competition_ids=("10188",),
+        date_mode="season",
+        selected_legs=legs("1-0"),
+        total_match_stake=10,
+    )
+    progress = []
+
+    with pytest.raises(RuntimeError, match="Gamma unavailable"):
+        service.fetch_dataset(selected, now=NOW, progress=progress.append)
+
+    assert not any(event.phase == "complete" for event in progress)
 
 
 def test_fetch_dataset_maps_unique_yes_outcome_when_gamma_orders_no_first():
