@@ -1,10 +1,13 @@
+import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
+from threading import Event, current_thread
 
 import pyarrow.parquet as pq
 
+from polymarket_dashboard.archive import storage as storage_module
 from polymarket_dashboard.archive.schemas import REJECTIONS_SCHEMA
 from polymarket_dashboard.archive.storage import (
     RejectionRecord,
@@ -68,6 +71,97 @@ def test_audit_quantizes_repeating_coverage_and_preserves_exact_counts(tmp_path)
     assert row["coverage"] == Decimal("0.993377483443708609")
     assert row["accepted_count"] == 150
     assert row["expected_minutes"] == 151
+
+
+def test_audit_reader_closes_parquet_handle_before_returning(tmp_path, monkeypatch):
+    result = append_audit_rejections(tmp_path, [rejection()])
+    original_parquet_file = storage_module.pq.ParquetFile
+    opened = []
+
+    class TrackingParquetFile:
+        def __init__(self, *args, **kwargs):
+            self.delegate = original_parquet_file(*args, **kwargs)
+            self.closed = False
+            opened.append(self)
+
+        @property
+        def schema_arrow(self):
+            return self.delegate.schema_arrow
+
+        def read(self):
+            return self.delegate.read()
+
+        def close(self):
+            self.closed = True
+            self.delegate.close()
+
+    monkeypatch.setattr(storage_module.pq, "ParquetFile", TrackingParquetFile)
+
+    table = read_audit_rejections(tmp_path)
+
+    assert table.num_rows == 1
+    assert opened
+    assert all(parquet_file.closed for parquet_file in opened)
+    assert result.path.exists()
+
+
+def test_audit_reader_blocks_replacement_until_its_handle_is_closed(
+    tmp_path, monkeypatch
+):
+    first = append_audit_rejections(tmp_path, [rejection()])
+    original_verified_reader = storage_module._verified_audit_table
+    reader_started = Event()
+    release_reader = Event()
+    writer_started = Event()
+    replace_started = Event()
+
+    def blocking_verified_reader(path):
+        if current_thread().name.startswith("audit-reader"):
+            held_reader = storage_module.pq.ParquetFile(path)
+            try:
+                held_reader.read()
+                reader_started.set()
+                assert release_reader.wait(timeout=5)
+            finally:
+                held_reader.close()
+        return original_verified_reader(path)
+
+    def tracked_replace(source, destination):
+        replace_started.set()
+        os.replace(source, destination)
+
+    def write_second_record():
+        writer_started.set()
+        return append_audit_rejections(
+            tmp_path, [rejection(2)], replace=tracked_replace
+        )
+
+    monkeypatch.setattr(
+        storage_module, "_verified_audit_table", blocking_verified_reader
+    )
+    with (
+        ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="audit-reader"
+        ) as reader_executor,
+        ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="audit-writer"
+        ) as writer_executor,
+    ):
+        read_future = reader_executor.submit(read_audit_rejections, tmp_path)
+        assert reader_started.wait(timeout=5)
+        write_future = writer_executor.submit(write_second_record)
+        assert writer_started.wait(timeout=5)
+        try:
+            assert not replace_started.wait(timeout=1)
+        finally:
+            release_reader.set()
+
+        assert read_future.result(timeout=5).num_rows == 1
+        assert write_future.result(timeout=5).row_count == 2
+
+    assert replace_started.is_set()
+    assert read_audit_rejections(tmp_path).num_rows == 2
+    assert first.path.exists()
 
 
 def test_concurrent_audit_appends_do_not_lose_rows_and_duplicate_keys_update(tmp_path):

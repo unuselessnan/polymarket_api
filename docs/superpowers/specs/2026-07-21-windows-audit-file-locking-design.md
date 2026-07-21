@@ -50,8 +50,9 @@ real filesystem failures remain visible.
   the shared lock, then verify both rows are present.
 - Retain the existing concurrent-writer, atomicity, schema, and Decimal
   coverage tests.
-- Run the focused audit tests, the original three-attempt reproduction, the
-  complete pytest suite, Ruff, and a read-only validation of `D:\poly_data`.
+- Run the focused audit tests, the controlled public-reader/writer
+  reproduction, the complete pytest suite, Ruff, and a read-only validation
+  of `D:\poly_data`.
 - Restart the single Streamlit listener on port 8501 only after verification.
 
 ## Compatibility
