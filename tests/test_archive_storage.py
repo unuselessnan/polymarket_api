@@ -9,6 +9,7 @@ from decimal import Decimal
 import pyarrow.parquet as pq
 import pytest
 
+import polymarket_dashboard.archive.storage as archive_storage
 from polymarket_dashboard.archive.schemas import ALL_SCHEMAS, CATALOG_SCHEMA, SCHEMA_VERSION
 from polymarket_dashboard.archive.storage import (
     ArchiveReader,
@@ -455,3 +456,95 @@ def test_verified_reader_refuses_corrupt_incomplete_and_staging_partitions(tmp_p
         reader.read_table("epl", 2026, "event-123", "prices")
     with pytest.raises(PartitionIntegrityError, match="catalog_partition_invalid"):
         reader.list_catalog()
+
+
+def test_verified_partition_reader_verifies_once_for_multiple_table_reads(
+    tmp_path, monkeypatch
+):
+    partition = write_match_partition(tmp_path, sample_data()).path
+    verify_calls = 0
+    original_verify = archive_storage.verify_match_partition
+
+    def counting_verify(path):
+        nonlocal verify_calls
+        verify_calls += 1
+        return original_verify(path)
+
+    monkeypatch.setattr(archive_storage, "verify_match_partition", counting_verify)
+
+    reader = archive_storage.VerifiedPartitionReader.open(partition)
+
+    assert reader.read_table("match").num_rows == 1
+    assert reader.read_table("prices").num_rows == 1
+    assert verify_calls == 1
+
+
+def test_verified_partition_reader_rejects_tampered_partition_when_opened(tmp_path):
+    partition = write_match_partition(tmp_path, sample_data()).path
+    with (partition / "prices.parquet").open("ab") as stream:
+        stream.write(b"tampered")
+
+    with pytest.raises(PartitionIntegrityError, match="partition_invalid"):
+        archive_storage.VerifiedPartitionReader.open(partition)
+
+
+def test_verified_partition_reader_rejects_file_replaced_after_open(tmp_path):
+    partition = write_match_partition(tmp_path / "original", sample_data()).path
+    replacement = write_match_partition(
+        tmp_path / "replacement", sample_data(price="0.91")
+    ).path
+    reader = archive_storage.VerifiedPartitionReader.open(partition)
+
+    shutil.copyfile(replacement / "prices.parquet", partition / "prices.parquet")
+
+    with pytest.raises(PartitionIntegrityError, match="checksum_mismatch:prices"):
+        reader.read_table("prices")
+
+
+def test_verified_partition_reader_uses_immutable_opened_checksum_snapshot(tmp_path):
+    partition = write_match_partition(tmp_path / "original", sample_data()).path
+    replacement = write_match_partition(
+        tmp_path / "replacement", sample_data(price="0.91")
+    ).path
+    replacement_path = replacement / "prices.parquet"
+    reader = archive_storage.VerifiedPartitionReader.open(partition)
+
+    reader.manifest["files"]["prices.parquet"]["sha256"] = hashlib.sha256(
+        replacement_path.read_bytes()
+    ).hexdigest()
+    shutil.copyfile(replacement_path, partition / "prices.parquet")
+
+    with pytest.raises(PartitionIntegrityError, match="checksum_mismatch:prices"):
+        reader.read_table("prices")
+
+
+def test_verified_partition_reader_resolves_relative_path_before_cwd_changes(
+    tmp_path, monkeypatch
+):
+    partition = write_match_partition(tmp_path / "archive", sample_data()).path
+    monkeypatch.chdir(tmp_path)
+    relative_partition = partition.relative_to(tmp_path)
+
+    reader = archive_storage.VerifiedPartitionReader.open(relative_partition)
+    monkeypatch.chdir(tmp_path.parent)
+
+    assert reader.path == partition.resolve()
+    assert reader.read_table("prices").num_rows == 1
+
+
+def test_read_verified_table_rejects_unknown_table_before_verification(
+    tmp_path, monkeypatch
+):
+    verify_calls = 0
+
+    def unexpected_verify(path):
+        nonlocal verify_calls
+        verify_calls += 1
+        raise AssertionError(f"unexpected verification: {path}")
+
+    monkeypatch.setattr(archive_storage, "verify_match_partition", unexpected_verify)
+
+    with pytest.raises(ValueError, match="unknown_partition_table:unknown"):
+        read_verified_table(tmp_path, "unknown")
+
+    assert verify_calls == 0
