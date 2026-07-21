@@ -404,6 +404,8 @@ def test_fetch_dataset_reads_everything_directly_without_a_repository():
 
     assert first.scope_key == sync_scope_key(selected)
     assert first.report.downloaded_price_points == 4
+    assert first.report.archive_matches == 0
+    assert first.report.official_api_matches == 1
     assert first.report.downloaded_trade_points == 2
     assert first.report.raw_trade_rows == 10
     assert first.report.selected_token_trade_rows == 8
@@ -486,7 +488,8 @@ def test_terminal_archive_hit_skips_detail_history_and_trades_and_omits_rejected
         end_date=date(2026, 7, 31),
     )
 
-    dataset = service.fetch_dataset(selected, now=NOW)
+    progress = []
+    dataset = service.fetch_dataset(selected, now=NOW, progress=progress.append)
 
     assert archive.calls == [("10188", 2026, "636329")]
     assert gamma.event_detail_calls == []
@@ -494,6 +497,11 @@ def test_terminal_archive_hit_skips_detail_history_and_trades_and_omits_rejected
     assert trades.calls == []
     assert [market.market_key for market in dataset.matches[0].markets] == ["1-0"]
     assert dataset.matches[0].markets[0].prices[0].probability == 0.3
+    assert dataset.report.archive_matches == 1
+    assert dataset.report.official_api_matches == 0
+    progress_text = "\n".join(event.message for event in progress)
+    assert "正在读取本地归档盘口" in progress_text
+    assert "正在获取官方盘口详情" not in progress_text
 
 
 def test_terminal_strategy_miss_collects_all_related_events_then_reuses_archive(tmp_path):
