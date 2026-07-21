@@ -155,6 +155,7 @@ class EventGroup:
     slug: str
     game_id: str | None
     series_slug: str
+    series_ids: tuple[str, ...]
     start_time: datetime | None
     finished_time: datetime | None
     closed: bool
@@ -175,6 +176,11 @@ class EventGroup:
             slug=str(payload.get("slug") or ""),
             game_id=str(payload["gameId"]) if payload.get("gameId") is not None else None,
             series_slug=str(payload.get("seriesSlug") or ""),
+            series_ids=tuple(
+                str(item["id"])
+                for item in payload.get("series") or []
+                if isinstance(item, dict) and item.get("id") not in (None, "")
+            ),
             start_time=_datetime(payload.get("startTime") or payload.get("startDate")),
             finished_time=_datetime(payload.get("finishedTimestamp")),
             closed=bool(payload.get("closed")),

@@ -6,7 +6,6 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from functools import partial
 
-import httpx
 import pandas as pd
 import streamlit as st
 
@@ -23,14 +22,9 @@ from polymarket_dashboard.dashboard import (
 from polymarket_dashboard.diagnostics import configure_runtime_logging
 from polymarket_dashboard.history import HistoryFetchResult, fetch_price_histories
 from polymarket_dashboard.interactive_chart import render_interactive_chart
+from polymarket_dashboard.match_browser_page import render_match_browser_page
 from polymarket_dashboard.models import EventGroup, MarketSeries, ResolvedMatch
-from polymarket_dashboard.resolver import (
-    AmbiguousReference,
-    InvalidReference,
-    discover_related_events,
-    parse_match_reference,
-    resolve_match_reference,
-)
+from polymarket_dashboard.resolver import discover_related_events, resolve_match_reference
 from polymarket_dashboard.strategy_page import render_strategy_page
 from polymarket_dashboard.strategy_sync import StrategyDataService
 from polymarket_dashboard.trades import TradeFetchResult, fetch_trade_histories
@@ -492,22 +486,18 @@ def _trade_loader(
 def _load_dashboard(
     reference: str, *, numeric_preference: str | None = None
 ) -> tuple[ResolvedMatch, list[EventGroup]]:
+    now = datetime.now(UTC)
+    allowed_series_ids = frozenset(
+        competition.series_id
+        for competition in _strategy_service().load_competitions(now=now)
+    )
     match = resolve_match_reference(
         reference,
         _gamma_client(),
         numeric_preference=numeric_preference,  # type: ignore[arg-type]
+        allowed_series_ids=allowed_series_ids,
     )
     return match, discover_related_events(match, _gamma_client())
-
-
-def _store_dashboard(
-    reference: str, match: ResolvedMatch, groups: list[EventGroup]
-) -> None:
-    st.session_state["loaded_reference"] = reference
-    st.session_state["resolved_match"] = match
-    st.session_state["event_groups"] = groups
-    st.session_state.pop("ambiguous_reference", None)
-    st.session_state.pop("ambiguous_matches", None)
 
 
 def _render_header() -> None:
@@ -520,8 +510,9 @@ def _render_header() -> None:
         unsafe_allow_html=True,
     )
     st.markdown(
-        '<p class="dashboard-copy">输入 Event ID、gameId、事件 slug 或 Polymarket 赛事链接。'
-        "系统会定位主比赛、发现同场关联盘口，并按官方一分钟历史绘制隐含概率。</p>",
+        '<p class="dashboard-copy">选择官方足球赛事与日期范围后查询比赛；'
+        "选择一场比赛即可查看同场关联盘口和官方一分钟历史。"
+        "Event ID、gameId、slug 和 Polymarket 链接保留在高级查询中。</p>",
         unsafe_allow_html=True,
     )
 
@@ -547,69 +538,12 @@ def main() -> None:
         render_strategy_page(_strategy_service())
         return
 
-    input_col, button_col = st.columns([5, 1], vertical_alignment="bottom")
-    with input_col:
-        reference = st.text_input(
-            "比赛标识",
-            value="90086997",
-            help="支持 Event ID、gameId、事件 slug 和包含 /event/{slug} 的 Polymarket URL。",
-            placeholder="例如：90086997",
-        )
-    with button_col:
-        load_clicked = st.button("加载比赛", type="primary", use_container_width=True)
-
-    if load_clicked:
-        try:
-            parse_match_reference(reference)
-            skeleton = st.empty()
-            skeleton.markdown('<div class="skeleton"></div>', unsafe_allow_html=True)
-            match, groups = _load_dashboard(reference)
-            skeleton.empty()
-            _store_dashboard(reference, match, groups)
-        except AmbiguousReference as error:
-            st.session_state["ambiguous_reference"] = reference
-            st.session_state["ambiguous_matches"] = (
-                error.event_match,
-                error.game_match,
-            )
-        except (InvalidReference, httpx.HTTPError, ValueError) as error:
-            st.error(str(error))
-
-    if st.session_state.get("ambiguous_reference"):
-        event_match, game_match = st.session_state["ambiguous_matches"]
-        st.warning("该数字同时匹配 Event ID 与另一场比赛的 gameId，请确认。")
-        choice = st.radio(
-            "选择比赛",
-            options=("event", "game"),
-            format_func=lambda value: (
-                f"Event ID：{event_match.root_event.title}"
-                if value == "event"
-                else f"gameId：{game_match.root_event.title}"
-            ),
-            horizontal=True,
-        )
-        if st.button("使用所选比赛", type="primary"):
-            try:
-                match, groups = _load_dashboard(
-                    st.session_state["ambiguous_reference"],
-                    numeric_preference=choice,
-                )
-                _store_dashboard(reference, match, groups)
-                st.rerun()
-            except (InvalidReference, httpx.HTTPError, ValueError) as error:
-                st.error(str(error))
-
-    if "resolved_match" in st.session_state:
-        render_dashboard(
-            st.session_state["resolved_match"],
-            st.session_state["event_groups"],
-            history_loader=_history_loader,
-        )
-    elif not load_clicked and not st.session_state.get("ambiguous_reference"):
-        st.markdown(
-            '<div class="empty-rule">加载比赛后，这里将显示盘口分组、概率折线和市场明细。</div>',
-            unsafe_allow_html=True,
-        )
+    render_match_browser_page(
+        _strategy_service(),
+        _gamma_client(),
+        lambda match, groups: render_dashboard(match, groups, history_loader=_history_loader),
+        _load_dashboard,
+    )
 
 
 if __name__ == "__main__":

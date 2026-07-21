@@ -102,6 +102,7 @@ def resolve_match_reference(
     client: GammaResolverClient,
     *,
     numeric_preference: Literal["event", "game"] | None = None,
+    allowed_series_ids: frozenset[str] | None = None,
 ) -> ResolvedMatch:
     """Resolve a reference to the root football event for a game."""
     reference = parse_match_reference(raw)
@@ -124,15 +125,19 @@ def resolve_match_reference(
 
     if direct_match and game_match and direct_match.root_event.id != game_match.root_event.id:
         if numeric_preference == "event":
-            return direct_match
-        if numeric_preference == "game":
-            return game_match
-        raise AmbiguousReference(direct_match, game_match)
-
-    match = game_match or direct_match
+            match = direct_match
+        elif numeric_preference == "game":
+            match = game_match
+        else:
+            raise AmbiguousReference(direct_match, game_match)
+    else:
+        match = game_match or direct_match
     if match is None:
         raise InvalidReference("无法定位该足球比赛的主盘口事件。")
-    if not match.root_event.series_slug.startswith("soccer-"):
+    if allowed_series_ids is not None:
+        if not set(match.root_event.series_ids).intersection(allowed_series_ids):
+            raise InvalidReference("该比赛不在官方足球赛事目录中。")
+    elif not match.root_event.series_slug.startswith("soccer-"):
         raise InvalidReference("第一版仅支持足球比赛。")
     return match
 

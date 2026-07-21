@@ -7,7 +7,8 @@ from streamlit.testing.v1 import AppTest
 import polymarket_dashboard.app as app_module
 from polymarket_dashboard.app import _format_time, _market_rows
 from polymarket_dashboard.history import HistoryFetchResult, HistoryQuality
-from polymarket_dashboard.models import EventGroup, PricePoint
+from polymarket_dashboard.models import EventGroup, PricePoint, ResolvedMatch
+from polymarket_dashboard.strategy_sync import CompetitionInfo
 
 APP_PATH = Path(__file__).parents[1] / "src" / "polymarket_dashboard" / "app.py"
 PROJECT_PATH = Path(__file__).parents[1] / "pyproject.toml"
@@ -226,6 +227,43 @@ def test_strategy_service_reuses_current_default_worker_session_instance(monkeyp
     assert service is current_service
 
 
+def test_direct_loader_passes_official_catalog_series_to_the_resolver(monkeypatch):
+    root = EventGroup.from_api(
+        {
+            "id": "101",
+            "title": "Premier League match",
+            "gameId": "game-101",
+            "seriesSlug": "premier-league-2026",
+            "series": [{"id": "10188"}],
+            "markets": [],
+        }
+    )
+    captured = {}
+
+    class Service:
+        def load_competitions(self, *, now):
+            return [
+                CompetitionInfo(
+                    "10188", "epl", "Premier League", "epl", None, True, now
+                )
+            ]
+
+    def fake_resolve(reference, client, *, numeric_preference, allowed_series_ids):
+        captured["allowed_series_ids"] = allowed_series_ids
+        return ResolvedMatch(root, "game-101")
+
+    monkeypatch.setattr(app_module, "_strategy_service", lambda: Service())
+    monkeypatch.setattr(app_module, "_gamma_client", lambda: object())
+    monkeypatch.setattr(app_module, "resolve_match_reference", fake_resolve)
+    monkeypatch.setattr(app_module, "discover_related_events", lambda match, client: [])
+
+    match, groups = app_module._load_dashboard("premier-league-2026")
+
+    assert match.root_event.id == "101"
+    assert groups == []
+    assert captured["allowed_series_ids"] == frozenset({"10188"})
+
+
 def test_direct_history_loader_preserves_quality_metadata(monkeypatch):
     source = HistoryFetchResult(
         histories={
@@ -255,22 +293,28 @@ def test_direct_history_loader_preserves_quality_metadata(monkeypatch):
     assert result.quality["token"].rejected_neutral_points == 3
 
 
-def test_app_initial_state_and_blank_reference_error():
-    app = AppTest.from_file(str(APP_PATH), default_timeout=10).run()
+def test_app_initial_state_uses_the_competition_date_browser_without_a_search():
+    script = r'''
+from datetime import UTC, datetime
+import polymarket_dashboard.app as app_module
+from polymarket_dashboard.strategy_sync import CompetitionInfo
+
+class Service:
+    def load_competitions(self, *, now):
+        return [CompetitionInfo("10188", "epl", "Premier League", "epl", None, True, now)]
+
+app_module._strategy_service = lambda: Service()
+app_module._gamma_client = lambda: object()
+app_module.main()
+'''
+    app = AppTest.from_string(script, default_timeout=10).run()
 
     assert not app.exception
     assert app.radio[0].label == "功能页"
     assert app.radio[0].options == ["单场盘口", "策略回测"]
-    assert app.text_input[0].label == "比赛标识"
-    assert app.text_input[0].value == "90086997"
-    assert app.button[0].label == "加载比赛"
-
-    app.text_input[0].set_value("")
-    app.button[0].click()
-    app.run()
-
-    assert not app.exception
-    assert "请输入" in app.error[0].value
+    assert app.selectbox[0].label == "赛事"
+    assert app.date_input[0].label == "日期范围"
+    assert app.button[0].label == "查询比赛"
 
 
 def test_render_dashboard_exposes_group_market_and_selection_controls():
