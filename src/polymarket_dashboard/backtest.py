@@ -3,11 +3,20 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
-from decimal import ROUND_CEILING, Decimal, InvalidOperation
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
 from typing import Literal
 
-from .history import NEUTRAL_PRICES
+from .execution_rules import (
+    accepted_buy_trades,
+    latest_accepted_entry_point,
+    limit_price_is_unreachable,
+    maker_sell_prices,
+    price_reaches_limit,
+)
+from .execution_rules import (
+    maximum_legal_limit_price as _maximum_legal_limit_price,
+)
 from .models import PricePoint, TradePoint
 
 EXACT_SCORE_KEYS = tuple(
@@ -237,30 +246,8 @@ def _target_percent(config: BacktestConfig, market_key: str) -> float:
 
 
 def maximum_legal_limit_price(min_tick_size: float | None) -> Decimal | None:
-    """Return the highest valid CLOB order price for a known positive tick."""
-    if min_tick_size is None:
-        return None
-    tick = Decimal(str(min_tick_size))
-    if not tick.is_finite() or tick <= 0:
-        return None
-    return Decimal("1") - tick
-
-
-def limit_price_is_unreachable(
-    target_price: float,
-    min_tick_size: float | None,
-) -> bool:
-    """Return whether a target cannot be posted on the market's price grid."""
-    maximum = maximum_legal_limit_price(min_tick_size)
-    target = Decimal(str(target_price))
-    if maximum is None:
-        return target > Decimal("1")
-    return target > maximum
-
-
-def price_reaches_limit(price: float, target_price: float) -> bool:
-    """Compare execution and limit prices without binary-float tolerance."""
-    return Decimal(str(price)) >= Decimal(str(target_price))
+    """Keep the historical public import while sharing the implementation."""
+    return _maximum_legal_limit_price(min_tick_size)
 
 
 def _limit_prices(
@@ -268,19 +255,17 @@ def _limit_prices(
     config: BacktestConfig,
     entry_price: float,
 ) -> tuple[float, float]:
-    if market.min_tick_size is None:
-        raise ValueError(f"{market.market_label} 缺少有效最小价格步长")
-    tick = Decimal(str(market.min_tick_size))
-    if not tick.is_finite() or tick <= 0:
-        raise ValueError(f"{market.market_label} 缺少有效最小价格步长")
-    requested = (
-        Decimal(str(entry_price))
-        * Decimal(str(_target_percent(config, market.market_key)))
-        / Decimal("100")
-    )
-    limit_price = (
-        (requested / tick).to_integral_value(rounding=ROUND_CEILING) * tick
-    )
+    try:
+        requested, limit_price = maker_sell_prices(
+            entry_price,
+            _target_percent(config, market.market_key),
+            market.min_tick_size,
+        )
+    except ValueError as error:
+        raise ValueError(
+            f"{market.market_label} 缺少有效最小价格步长"
+        ) from error
+
     return float(requested), float(limit_price)
 
 
@@ -289,21 +274,12 @@ def _valid_entry_prices(
     match: MatchBacktestData,
     config: BacktestConfig,
 ) -> tuple[PricePoint, ...]:
-    entry_at = match.kickoff - timedelta(minutes=config.entry_minutes_before_kickoff)
-    entry_minute = int(entry_at.timestamp()) // 60
-    points = tuple(
-        sorted(
-            (
-                point
-                for point in market.prices
-                if int(point.timestamp_utc.timestamp()) // 60 == entry_minute
-                and point.probability > 0
-                and Decimal(str(point.probability)) not in NEUTRAL_PRICES
-            ),
-            key=lambda point: point.timestamp_utc,
-        )
+    point = latest_accepted_entry_point(
+        market.prices,
+        match.kickoff,
+        config.entry_minutes_before_kickoff,
     )
-    return points[-1:]
+    return (point,) if point is not None else ()
 
 
 def _portfolio_entries(
@@ -364,12 +340,11 @@ def _take_profit_hit_time(
         return None
     hit = next(
         (
-            trade
-            for trade in sorted(market.trades, key=lambda item: item.timestamp_utc)
-            if trade.side == "BUY"
-            and Decimal(str(trade.price)) not in NEUTRAL_PRICES
-            and entry_time <= trade.timestamp_utc <= finished
-            and price_reaches_limit(trade.price, target_price)
+            trade for trade in accepted_buy_trades(
+                market.trades,
+                entry_time=entry_time,
+                finished_time=finished,
+            ) if price_reaches_limit(trade.price, target_price)
         ),
         None,
     )
