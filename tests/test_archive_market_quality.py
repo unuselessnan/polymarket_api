@@ -86,8 +86,10 @@ def test_knockout_detection_uses_official_families_and_clear_phrases_only():
     assert detect_knockout([], stage="Round of 16")
     assert detect_knockout([], description="UEFA quarter-final")
     assert detect_knockout([], title="World Cup Final")
+    assert detect_knockout([], stage="National Finals")
     assert detect_knockout([], title="Promotion play-off")
     assert not detect_knockout([], description="See the final score after the match")
+    assert not detect_knockout([], description="Compare the final scores after the match")
     assert not detect_knockout([], title="League matchday 10")
 
 
@@ -158,6 +160,16 @@ def test_exact_score_requires_exactly_seventeen_official_market_rows(exact_score
         ),
         (
             lambda market: market.update(clobTokenIds=["", market["clobTokenIds"][1]]),
+            "empty_token",
+        ),
+        (
+            lambda market: market.update(outcomes=[None, market["outcomes"][1]]),
+            "empty_outcome",
+        ),
+        (
+            lambda market: market.update(
+                clobTokenIds=[None, market["clobTokenIds"][1]]
+            ),
             "empty_token",
         ),
         (lambda market: market.update(enableOrderBook=False), "order_book_unavailable"),

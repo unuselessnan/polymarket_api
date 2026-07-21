@@ -45,7 +45,7 @@ _KNOCKOUT_TEXT = re.compile(
     r"(?:\bround\s+of\s+(?:16|32)\b|"
     r"\bquarter[ -]?finals?\b|"
     r"\bsemi[ -]?finals?\b|"
-    r"\bfinals?\b(?!\s+score\b)|"
+    r"\bfinals?\b(?!\s+scores?\b)|"
     r"\bknock[ -]?out\b|"
     r"\bplay[ -]?offs?\b)",
     flags=re.IGNORECASE,
@@ -86,7 +86,7 @@ def _string_array(value: Any) -> tuple[str, ...] | None:
             return None
     if not isinstance(value, (list, tuple)):
         return None
-    return tuple(str(item).strip() for item in value)
+    return tuple("" if item is None else str(item).strip() for item in value)
 
 
 def classify_market_family(
