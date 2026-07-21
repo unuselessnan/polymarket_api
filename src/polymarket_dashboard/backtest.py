@@ -27,6 +27,7 @@ StrategyMode = Literal["equal_stake", "equal_payout"]
 ExitType = Literal["take_profit", "settlement"]
 StrategyKind = Literal["exact_score", "totals"]
 OutcomeLabel = Literal["Yes", "No", "Over", "Under"]
+MIN_HISTORY_COVERAGE_RATIO = Decimal("0.80")
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,6 +148,22 @@ class MatchBacktestData:
     final_score: str | None
     ended: bool
     markets: tuple[MarketBacktestData, ...]
+
+
+def history_quality_exclusion_reason(market: MarketBacktestData) -> str | None:
+    """Return a shared exclusion reason when official minute history is too sparse."""
+    expected = market.history_expected_minutes
+    missing = market.history_missing_minutes
+    if expected <= 0 or missing <= 0:
+        return None
+    coverage = Decimal(expected - missing) / Decimal(expected)
+    if coverage >= MIN_HISTORY_COVERAGE_RATIO:
+        return None
+    missing_ratio = Decimal(missing) / Decimal(expected)
+    return (
+        f"{market.market_label} 历史分钟缺失超过 20%"
+        f"（缺失 {missing:,} / {expected:,} 分钟，缺失率 {float(missing_ratio):.1%}）"
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -406,6 +423,17 @@ def _backtest_match(
     if not available_keys:
         labels = ", ".join(leg.label for leg in config.selected_legs)
         raise ValueError(f"官方未提供已选盘口：{labels}")
+    quality_exclusions = {
+        key: reason
+        for key in available_keys
+        if (reason := history_quality_exclusion_reason(markets[key])) is not None
+    }
+    if quality_exclusions:
+        available_keys = tuple(
+            key for key in available_keys if key not in quality_exclusions
+        )
+        if not available_keys:
+            raise ValueError("；".join(quality_exclusions.values()))
     incomplete = [
         key for key in available_keys if not markets[key].history_complete
     ]

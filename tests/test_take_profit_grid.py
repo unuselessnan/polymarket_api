@@ -39,6 +39,8 @@ def _market(
     tick: float = 0.001,
     trades: tuple[TradePoint, ...] = (),
     outcome: str = "Yes",
+    history_expected_minutes: int = 0,
+    history_missing_minutes: int = 0,
 ) -> MarketBacktestData:
     return MarketBacktestData(
         market_id=f"market-{key}",
@@ -50,6 +52,8 @@ def _market(
         prices=(_point(-60, entry_price),),
         min_tick_size=tick,
         trades=trades,
+        history_expected_minutes=history_expected_minutes,
+        history_missing_minutes=history_missing_minutes,
     )
 
 
@@ -152,6 +156,82 @@ def test_grid_keeps_a_fixed_sample_when_matches_have_different_caps() -> None:
     assert by_coefficient[249] == pytest.approx(27.45)
     assert by_coefficient[250] == pytest.approx(15.0)
     assert by_coefficient[495] == pytest.approx(15.0)
+
+
+def test_grid_excludes_markets_with_more_than_twenty_percent_missing_history() -> None:
+    report = run_take_profit_grid(
+        [
+            _match(
+                "sparse-history",
+                _market(
+                    "1-1",
+                    entry_price=0.2,
+                    trades=(_trade(-30, 0.8),),
+                    history_expected_minutes=10,
+                    history_missing_minutes=3,
+                ),
+            ),
+            _match(
+                "complete-history",
+                _market(
+                    "1-1",
+                    entry_price=0.2,
+                    trades=(_trade(-30, 0.8),),
+                    history_expected_minutes=10,
+                    history_missing_minutes=0,
+                ),
+            ),
+        ],
+        _config(_leg("1-1")),
+    )
+
+    series = report.series[0]
+    assert series.valid_matches == 1
+    assert [item.match_id for item in report.exclusions] == ["sparse-history"]
+    assert "历史分钟缺失超过 20%" in report.exclusions[0].reason
+
+
+def test_grid_includes_markets_with_exactly_twenty_percent_missing_history() -> None:
+    report = run_take_profit_grid(
+        [
+            _match(
+                "boundary-history",
+                _market(
+                    "1-1",
+                    entry_price=0.2,
+                    trades=(_trade(-30, 0.8),),
+                    history_expected_minutes=10,
+                    history_missing_minutes=2,
+                ),
+            )
+        ],
+        _config(_leg("1-1")),
+    )
+
+    assert report.series[0].valid_matches == 1
+    assert not report.exclusions
+
+
+def test_grid_omits_curve_when_all_samples_exceed_missing_threshold() -> None:
+    report = run_take_profit_grid(
+        [
+            _match(
+                "sparse-history",
+                _market(
+                    "1-1",
+                    entry_price=0.2,
+                    trades=(_trade(-30, 0.8),),
+                    history_expected_minutes=10,
+                    history_missing_minutes=3,
+                ),
+            )
+        ],
+        _config(_leg("1-1")),
+    )
+
+    assert report.series[0].valid_matches == 0
+    assert report.series[0].points == ()
+    assert report.exclusions[0].match_id == "sparse-history"
 
 
 def test_grid_reports_invalid_official_data_instead_of_dropping_it_silently() -> None:

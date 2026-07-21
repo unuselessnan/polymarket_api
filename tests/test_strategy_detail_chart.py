@@ -204,11 +204,18 @@ def test_score_chart_filters_to_backtest_window_and_marks_verified_buy_hit():
     assert tuple(traces["BUY taker 每分钟可卖区间"].y) == (0.32,)
     assert tuple(traces["首个达标 BUY taker"].y) == (0.32,)
     assert tuple(traces["回测退出"].y) == (0.30,)
+    target_line = traces["maker SELL 止盈限价"]
+    assert target_line.x[0] == ENTRY.astimezone(SHANGHAI)
+    assert target_line.x[-1] == FINISHED.astimezone(SHANGHAI)
+    assert len(target_line.x) > 2
+    assert set(target_line.y) == {0.30}
+    assert "理论 $0.2995" in target_line.hovertemplate
     assert view.status_code == "limit_filled"
     assert view.status_label == "BUY taker 已触发 maker SELL 限价"
     assert view.figure.layout.height == 620
     assert view.figure.layout.yaxis.tickprefix == "$"
-    assert any(shape.type == "line" and shape.y0 == 0.30 for shape in view.figure.layout.shapes)
+    assert view.figure.layout.hovermode == "x unified"
+    assert view.figure.layout.xaxis.showspikes
     assert any(annotation.text == "开赛" for annotation in view.figure.layout.annotations)
     assert any(
         "理论 $0.2995" in annotation.text
@@ -707,6 +714,11 @@ def test_compact_score_chart_reduces_chrome_for_paginated_overview():
     assert view.figure.layout.dragmode == "pan"
     assert view.figure.layout.xaxis.title.text is None
     assert "title" not in view.figure.to_plotly_json()["layout"]
+    target_line = next(
+        trace for trace in view.figure.data if trace.name == "maker SELL 止盈限价"
+    )
+    assert set(target_line.y) == {0.45}
+    assert target_line.showlegend is False
 
 
 def test_score_chart_names_the_selected_no_outcome():
