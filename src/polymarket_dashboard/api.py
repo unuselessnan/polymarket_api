@@ -15,8 +15,8 @@ import httpx
 
 logger = logging.getLogger(__name__)
 MAX_REQUEST_ATTEMPTS = 4
-HTTP_MAX_CONNECTIONS = 12
-HTTP_MAX_KEEPALIVE_CONNECTIONS = 6
+HTTP_MAX_CONNECTIONS = 96
+HTTP_MAX_KEEPALIVE_CONNECTIONS = 72
 
 
 def _http_limits() -> httpx.Limits:

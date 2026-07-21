@@ -23,8 +23,10 @@ def test_default_http_clients_size_connection_pools_for_match_concurrency(monkey
 
     assert all(client.http_client is sentinel for client in clients)
     assert len(captured) == 3
-    assert all(options["limits"].max_connections >= 6 for options in captured)
-    assert all(options["limits"].max_keepalive_connections >= 6 for options in captured)
+    assert all(options["limits"].max_connections == 96 for options in captured)
+    assert all(
+        options["limits"].max_keepalive_connections == 72 for options in captured
+    )
 
 
 def test_gamma_client_logs_safe_request_attempts_retries_and_success(caplog):

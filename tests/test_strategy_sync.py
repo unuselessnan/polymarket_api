@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import UTC, date, datetime, timedelta
 from threading import Barrier, Event, Lock, get_ident
@@ -485,6 +486,68 @@ def test_strategy_data_service_rejects_non_positive_worker_count():
 
     with pytest.raises(ValueError, match="max_workers"):
         StrategyDataService(gamma, empty_history, empty_trades, max_workers=0)
+
+
+def test_strategy_data_service_defaults_to_documented_worker_capacity():
+    service = StrategyDataService(FakeGammaClient(), empty_history, empty_trades)
+
+    assert StrategyDataService.default_max_workers == 72
+    assert service.max_workers == StrategyDataService.default_max_workers
+
+
+def test_fetch_dataset_limits_pool_to_number_of_jobs(monkeypatch):
+    observed_workers = []
+
+    class RecordingExecutor:
+        def __init__(self, **kwargs):
+            observed_workers.append(kwargs["max_workers"])
+            self._executor = ThreadPoolExecutor(**kwargs)
+
+        def __enter__(self):
+            self._executor.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._executor.__exit__(*args)
+
+        def submit(self, *args, **kwargs):
+            return self._executor.submit(*args, **kwargs)
+
+    monkeypatch.setattr(
+        "polymarket_dashboard.strategy_sync.ThreadPoolExecutor", RecordingExecutor
+    )
+    gamma = FakeGammaClient()
+    gamma.events = event_payloads()
+    service = StrategyDataService(gamma, empty_history, empty_trades, max_workers=2)
+    selected = BacktestConfig(
+        competition_ids=("10188",),
+        date_mode="season",
+        selected_legs=legs("1-0"),
+        total_match_stake=10,
+    )
+
+    service.fetch_dataset(selected, now=NOW)
+
+    assert observed_workers == [1]
+
+
+def test_fetch_dataset_skips_executor_when_no_jobs(monkeypatch):
+    monkeypatch.setattr(
+        "polymarket_dashboard.strategy_sync.ThreadPoolExecutor",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("should not construct")),
+    )
+    gamma = FakeGammaClient()
+    service = StrategyDataService(gamma, empty_history, empty_trades)
+    selected = BacktestConfig(
+        competition_ids=("10188",),
+        date_mode="season",
+        selected_legs=legs("1-0"),
+        total_match_stake=10,
+    )
+
+    dataset = service.fetch_dataset(selected, now=NOW)
+
+    assert dataset.matches == ()
 
 
 def test_fetch_dataset_overlaps_matches_without_exceeding_worker_limit():

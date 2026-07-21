@@ -187,15 +187,17 @@ def test_strategy_service_captures_api_clients_before_workers_run(monkeypatch):
 
     assert not hasattr(service, "repository")
     assert service.gamma_client is gamma
-    assert service.max_workers == 6
+    assert service.max_workers == 72
     assert service.history_loader.func is app_module._strategy_history_loader
     assert service.history_loader.keywords == {"client": clob}
     assert service.trade_loader.func is app_module._trade_loader
     assert service.trade_loader.keywords == {"client": data}
 
 
-def test_strategy_service_replaces_legacy_session_instance(monkeypatch):
-    legacy_service = object()
+def test_strategy_service_replaces_six_worker_session_instance(monkeypatch):
+    legacy_service = app_module.StrategyDataService(
+        object(), lambda *_args: None, lambda *_args: None, max_workers=6
+    )
     replacement = object()
     session_state = {"strategy_direct_api_service": legacy_service}
     monkeypatch.setattr(app_module.st, "session_state", session_state)
@@ -205,6 +207,23 @@ def test_strategy_service_replaces_legacy_session_instance(monkeypatch):
 
     assert service is replacement
     assert session_state["strategy_direct_api_service"] is replacement
+
+
+def test_strategy_service_reuses_current_default_worker_session_instance(monkeypatch):
+    current_service = app_module.StrategyDataService(
+        object(), lambda *_args: None, lambda *_args: None
+    )
+    session_state = {"strategy_direct_api_service": current_service}
+    monkeypatch.setattr(app_module.st, "session_state", session_state)
+    monkeypatch.setattr(
+        app_module,
+        "_build_strategy_service",
+        lambda: (_ for _ in ()).throw(AssertionError("should not rebuild")),
+    )
+
+    service = app_module._strategy_service()
+
+    assert service is current_service
 
 
 def test_direct_history_loader_preserves_quality_metadata(monkeypatch):

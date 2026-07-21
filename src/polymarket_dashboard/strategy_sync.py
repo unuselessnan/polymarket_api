@@ -26,6 +26,7 @@ from .trades import TradeFetchResult
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 MAX_FALLBACK_MATCH_DURATION = timedelta(hours=3)
+DEFAULT_MAX_WORKERS = 72
 
 HistoryLoader = Callable[
     [list[MarketSeries], int, int, bool],
@@ -370,13 +371,14 @@ class StrategyDataService:
     """Keep only this session's catalog while fetching market data on demand."""
 
     catalog_ttl = timedelta(hours=24)
+    default_max_workers = DEFAULT_MAX_WORKERS
 
     def __init__(
         self,
         gamma_client: StrategyGammaClient,
         history_loader: HistoryLoader,
         trade_loader: TradeLoader,
-        max_workers: int = 6,
+        max_workers: int = DEFAULT_MAX_WORKERS,
     ) -> None:
         if max_workers <= 0:
             raise ValueError("max_workers must be greater than zero")
@@ -1065,7 +1067,7 @@ class StrategyDataService:
         completed_matches = 0
         if jobs:
             with ThreadPoolExecutor(
-                max_workers=self.max_workers,
+                max_workers=min(len(jobs), self.max_workers),
                 thread_name_prefix="strategy-sync",
             ) as executor:
                 pending: set[Future[_MatchSyncResult]] = {

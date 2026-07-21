@@ -437,7 +437,8 @@ def _strategy_service() -> StrategyDataService:
     cached = st.session_state.get(key)
     if (
         not isinstance(cached, StrategyDataService)
-        or getattr(cached, "max_workers", None) != 6
+        or getattr(cached, "max_workers", None)
+        != StrategyDataService.default_max_workers
     ):
         st.session_state[key] = _build_strategy_service()
     return st.session_state[key]
