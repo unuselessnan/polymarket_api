@@ -30,6 +30,96 @@ def _sync_report(*, price_failures=0, trade_failures=0):
     )
 
 
+def test_take_profit_grid_figure_has_requested_axes_and_one_trace_per_score():
+    from polymarket_dashboard.strategy_page import _take_profit_grid_figure
+    from polymarket_dashboard.take_profit_grid import (
+        TakeProfitGridPoint,
+        TakeProfitGridReport,
+        TakeProfitGridSeries,
+    )
+
+    report = TakeProfitGridReport(
+        series=(
+            TakeProfitGridSeries(
+                market_key="1-1",
+                market_label="1-1",
+                outcome_label="Yes",
+                valid_matches=2,
+                excluded_matches=1,
+                cap_percentage=103,
+                points=(
+                    TakeProfitGridPoint(101, -1.0),
+                    TakeProfitGridPoint(102, 0.5),
+                    TakeProfitGridPoint(103, 1.25),
+                ),
+            ),
+            TakeProfitGridSeries(
+                market_key="0-0",
+                market_label="0-0",
+                outcome_label="No",
+                valid_matches=3,
+                excluded_matches=0,
+                cap_percentage=102,
+                points=(
+                    TakeProfitGridPoint(101, 2.0),
+                    TakeProfitGridPoint(102, 3.0),
+                ),
+            ),
+            TakeProfitGridSeries(
+                market_key="other",
+                market_label="其他比分",
+                outcome_label="Yes",
+                valid_matches=0,
+                excluded_matches=3,
+                cap_percentage=None,
+                points=(),
+            ),
+        ),
+        exclusions=(),
+    )
+
+    figure = _take_profit_grid_figure(report)
+
+    assert figure.layout.xaxis.title.text == "止盈系数（%）"
+    assert figure.layout.yaxis.title.text == "每场平均盈利（$）"
+    assert len(figure.data) == 2
+    assert figure.data[0].name == "1-1 · Yes · 2 场"
+    assert figure.data[1].name == "0-0 · No · 3 场"
+    assert list(figure.data[0].x) == [101, 102, 103]
+    assert list(figure.data[0].y) == [-1.0, 0.5, 1.25]
+    assert figure.data[0].line.shape == "hv"
+    assert "有效比赛 2 场" in figure.data[0].hovertemplate
+    assert any(shape.y0 == 0 and shape.y1 == 0 for shape in figure.layout.shapes)
+
+
+def test_take_profit_grid_figure_marks_a_single_coefficient_curve():
+    from polymarket_dashboard.strategy_page import _take_profit_grid_figure
+    from polymarket_dashboard.take_profit_grid import (
+        TakeProfitGridPoint,
+        TakeProfitGridReport,
+        TakeProfitGridSeries,
+    )
+
+    report = TakeProfitGridReport(
+        series=(
+            TakeProfitGridSeries(
+                market_key="1-1",
+                market_label="1-1",
+                outcome_label="Yes",
+                valid_matches=1,
+                excluded_matches=0,
+                cap_percentage=101,
+                points=(TakeProfitGridPoint(101, 1.0),),
+            ),
+        ),
+        exclusions=(),
+    )
+
+    figure = _take_profit_grid_figure(report)
+
+    assert figure.data[0].mode == "markers"
+
+
 def _detail_content_script() -> str:
     return r'''
 from datetime import UTC, datetime, timedelta
@@ -649,6 +739,63 @@ def test_sync_progress_accepts_legacy_session_event_without_completed_count():
     assert value == 2 / 6
 
 
+def test_exact_score_page_renders_grid_after_sync_without_another_api_request():
+    app = AppTest.from_string(_strategy_results_script(), default_timeout=10).run()
+    app.multiselect[0].set_value(["世界杯（FIFA World Cup）"])
+    app.run()
+
+    assert not app.get("plotly_chart")
+
+    _by_label(app.button, "同步并回测").click()
+    app.run()
+
+    assert not app.exception
+    assert app.session_state["fake_sync_calls"] == 1
+    assert len(app.get("plotly_chart")) == 2
+    assert any("止盈系数网格测试" in item.value for item in app.markdown)
+
+    app.run()
+
+    assert app.session_state["fake_sync_calls"] == 1
+    assert len(app.get("plotly_chart")) == 2
+
+
+def test_totals_page_does_not_render_the_exact_score_grid():
+    app = AppTest.from_string(_strategy_results_script(), default_timeout=10).run()
+    _by_label(app.radio, "策略类型").set_value("总球数")
+    app.multiselect[0].set_value(["世界杯（FIFA World Cup）"])
+    app.run()
+
+    _by_label(app.button, "同步并回测").click()
+    app.run()
+
+    assert not app.exception
+    assert app.session_state["fake_sync_calls"] == 1
+    assert not any("止盈系数网格测试" in item.value for item in app.markdown)
+
+
+def test_exact_score_page_warns_when_the_legal_cap_is_below_grid_start():
+    script = _strategy_results_script().replace(
+        "min_tick_size=0.001,",
+        "min_tick_size=0.01,",
+        1,
+    ).replace(
+        "PricePoint(match_kickoff - timedelta(minutes=60), 0.1)",
+        "PricePoint(match_kickoff - timedelta(minutes=60), 0.999)",
+        1,
+    )
+    app = AppTest.from_string(script, default_timeout=10).run()
+    app.multiselect[0].set_value(["世界杯（FIFA World Cup）"])
+    app.run()
+
+    _by_label(app.button, "同步并回测").click()
+    app.run()
+
+    assert not app.exception
+    assert any("低于网格起点 101%" in item.value for item in app.warning)
+    assert len(app.get("plotly_chart")) == 1
+
+
 def test_strategy_page_exposes_seventeen_scores_linked_budgets_and_long_results():
     app = AppTest.from_string(_strategy_results_script(), default_timeout=10).run()
 
@@ -722,7 +869,12 @@ def test_strategy_page_exposes_seventeen_scores_linked_budgets_and_long_results(
     assert app.session_state["last_total_stake"] == 120.0
     assert "strategy_auto_scope::exact_score" not in app.session_state
     assert len(app.metric) == 8
-    assert len(app.dataframe) == 2
+    assert len(app.dataframe) == 3
+    assert "网格测试数据排除" in app.expander[-1].label
+    assert "官方 outcome 与所选方向不匹配" in set(
+        app.dataframe[0].value["排除原因"]
+    )
+    assert len(app.get("plotly_chart")) == 2
     detail_buttons = [button for button in app.button if button.label == "查看明细"]
     assert len(detail_buttons) == 2
     assert all(not button.disabled for button in detail_buttons)

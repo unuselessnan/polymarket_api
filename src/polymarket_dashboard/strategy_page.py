@@ -39,6 +39,7 @@ from .strategy_sync import (
     SyncReport,
     sync_scope_key,
 )
+from .take_profit_grid import TakeProfitGridReport, run_take_profit_grid
 
 SCORE_ENABLED_KEY = "strategy_score_enabled::"
 SCORE_OUTCOME_KEY = "strategy_score_outcome::"
@@ -336,6 +337,43 @@ def _cumulative_figure(report: BacktestReport) -> go.Figure:
         hovermode="x unified",
         height=360,
         margin={"l": 20, "r": 20, "t": 55, "b": 20},
+    )
+    return figure
+
+
+def _take_profit_grid_figure(report: TakeProfitGridReport) -> go.Figure:
+    figure = go.Figure()
+    for series in report.series:
+        if not series.points:
+            continue
+        figure.add_trace(
+            go.Scatter(
+                x=[point.take_profit_percentage for point in series.points],
+                y=[point.average_pnl for point in series.points],
+                mode="markers" if len(series.points) == 1 else "lines",
+                line={"shape": "hv"},
+                name=(
+                    f"{series.market_label} · {series.outcome_label} · "
+                    f"{series.valid_matches} 场"
+                ),
+                hovertemplate=(
+                    f"{series.market_label} · {series.outcome_label}"
+                    "<br>止盈系数 %{x:.0f}%"
+                    "<br>每场平均盈利 $%{y:.2f}"
+                    f"<br>有效比赛 {series.valid_matches} 场"
+                    "<extra></extra>"
+                ),
+            )
+        )
+    figure.add_hline(y=0, line_color="#64748b", line_dash="dash", line_width=1)
+    figure.update_layout(
+        title="精确比分止盈系数网格测试",
+        xaxis_title="止盈系数（%）",
+        yaxis_title="每场平均盈利（$）",
+        hovermode="closest",
+        height=420,
+        margin={"l": 20, "r": 20, "t": 55, "b": 20},
+        legend={"orientation": "h", "y": -0.2},
     )
     return figure
 
@@ -1109,6 +1147,58 @@ def render_strategy_page(
         return
 
     _render_summary(report)
+    if strategy_kind == "exact_score":
+        grid_report = run_take_profit_grid(localized_matches, config)
+        st.markdown("#### 精确比分止盈系数网格测试")
+        st.caption(
+            "每个已选比分与官方 outcome 独立计算；每场投入使用当前平均单腿投入 "
+            f"${config.average_stake:,.2f}。止盈系数从 101% 按 1% 递增至该比分"
+            "有效样本中的最高官方合法封顶；每场超过自身 1-tick 上限后按官方结算。"
+            "纵轴为固定有效样本的每场平均盈利，负值表示平均亏损；平均盈利相同的"
+            "连续整数系数会无损合并为阶梯线段。"
+        )
+        plotted_series = [series for series in grid_report.series if series.points]
+        if plotted_series:
+            st.plotly_chart(
+                _take_profit_grid_figure(grid_report),
+                width="stretch",
+            )
+        for series in grid_report.series:
+            if series.points:
+                continue
+            label = _market_outcome_label(
+                series.market_label,
+                series.outcome_label,
+            )
+            if series.valid_matches == 0:
+                st.warning(
+                    f"{label} 没有可用于网格测试的完整有效比赛；"
+                    f"已排除 {series.excluded_matches} 场。"
+                )
+            else:
+                st.warning(
+                    f"{label} 的最高合法整数止盈系数为 "
+                    f"{series.cap_percentage}%，低于网格起点 101%。"
+                )
+        if grid_report.exclusions:
+            with st.expander(
+                f"网格测试数据排除（{len(grid_report.exclusions):,} 条比分 × 比赛记录）",
+                expanded=False,
+            ):
+                st.dataframe(
+                    pd.DataFrame(
+                        [
+                            {
+                                "比分": item.market_label,
+                                "比赛 ID": item.match_id,
+                                "排除原因": item.reason,
+                            }
+                            for item in grid_report.exclusions
+                        ]
+                    ),
+                    hide_index=True,
+                    width="stretch",
+                )
     st.markdown("#### 按赛事统计")
     st.dataframe(_competition_frame(report), hide_index=True, width="stretch")
     st.markdown("#### 赛事 × 盘口止盈明细")
