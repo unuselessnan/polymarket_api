@@ -132,6 +132,28 @@ def test_advanced_direct_lookup_retains_numeric_ambiguity_selection():
     assert app.button[0].label == "返回比赛列表"
 
 
+def test_new_direct_load_failure_clears_a_previous_ambiguity_choice():
+    script = SCRIPT.replace(
+        '    root = EventGroup.from_api(payload("direct", "direct-game"))',
+        '    if reference == "bad":\n'
+        '        raise ValueError("direct unavailable")\n'
+        '    root = EventGroup.from_api(payload("direct", "direct-game"))',
+    )
+    app = AppTest.from_string(script, default_timeout=10).run()
+    app.text_input[0].set_value("ambiguous")
+    next(button for button in app.button if button.label == "加载比赛").click()
+    app.run()
+    assert app.radio[0].label == "选择比赛"
+
+    app.text_input[0].set_value("bad")
+    next(button for button in app.button if button.label == "加载比赛").click()
+    app.run()
+
+    assert "比赛加载失败：direct unavailable" in app.error[0].value
+    assert not app.radio
+    assert not any(button.label == "使用所选比赛" for button in app.button)
+
+
 def test_catalog_failure_and_empty_catalog_clear_browser_state():
     script = r'''
 import streamlit as st

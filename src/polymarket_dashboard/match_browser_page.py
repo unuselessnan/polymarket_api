@@ -182,6 +182,7 @@ def _render_advanced(direct_loader: DirectLoader) -> None:
             help="支持 Event ID、gameId、事件 slug 与 Polymarket /event/{slug} URL。",
         )
         if st.button("加载比赛", key="match_browser_direct_load", type="primary"):
+            _clear_ambiguity()
             try:
                 parse_match_reference(reference)
                 match, groups = direct_loader(reference)
@@ -193,6 +194,7 @@ def _render_advanced(direct_loader: DirectLoader) -> None:
                 st.session_state[_AMBIGUOUS_MATCHES_KEY] = (error.event_match, error.game_match)
             except Exception as error:
                 _clear_detail()
+                _clear_ambiguity()
                 st.error(f"比赛加载失败：{error}")
 
         reference = st.session_state.get(_AMBIGUOUS_REFERENCE_KEY)
@@ -216,6 +218,7 @@ def _render_advanced(direct_loader: DirectLoader) -> None:
                     return
                 except Exception as error:
                     _clear_detail()
+                    _clear_ambiguity()
                     st.error(f"比赛加载失败：{error}")
 
 
