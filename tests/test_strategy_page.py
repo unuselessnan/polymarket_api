@@ -110,17 +110,15 @@ render_strategy_page(FakeService(), now_provider=lambda: now)
 '''
 
 
-def _totals_strategy_script(*, failure: bool = False) -> str:
-    failure_rows = '("event-2 totals API failure",)' if failure else "()"
-    return rf'''
+def _totals_strategy_script() -> str:
+    return r'''
 from datetime import UTC, datetime
 
 import streamlit as st
 
 from polymarket_dashboard.strategy_page import render_strategy_page
 from polymarket_dashboard.strategy_sync import (
-    CompetitionInfo, StrategyDataset, SyncReport, TotalsDiscoveryResult,
-    TotalsLineCoverage, sync_scope_key, totals_discovery_scope_key,
+    CompetitionInfo, StrategyDataset, SyncReport, sync_scope_key,
 )
 
 now = datetime(2026, 7, 17, 8, tzinfo=UTC)
@@ -132,18 +130,6 @@ class FakeService:
             series_id="11433", sport_code="fifwc", title="FIFA World Cup",
             slug="soccer-fifwc", season_start=None, active=True, updated_at=now,
         )]
-
-    def discover_totals(self, scope, *, now):
-        st.session_state["last_totals_discovery_scope"] = totals_discovery_scope_key(scope)
-        return TotalsDiscoveryResult(
-            scope_key=totals_discovery_scope_key(scope),
-            lines=(
-                TotalsLineCoverage("2.5", "O/U 2.5", 2, 2),
-                TotalsLineCoverage("3.5", "O/U 3.5", 1, 2),
-            ),
-            discovered_matches=2,
-            failures={failure_rows},
-        )
 
     def fetch_dataset(self, config, *, now):
         st.session_state["totals_fetch_calls"] += 1
@@ -213,22 +199,27 @@ def test_strategy_page_preserves_custom_dates_while_the_control_is_hidden():
     assert app.date_input[0].value == chosen_range
 
 
-def test_totals_page_scans_official_lines_defaults_to_25_over_and_syncs_legs():
+def test_totals_page_uses_fixed_lines_without_discovery_and_syncs_legs():
     app = AppTest.from_string(_totals_strategy_script(), default_timeout=10).run()
     app.multiselect[0].set_value(["世界杯（FIFA World Cup）"])
     _by_label(app.radio, "策略类型").set_value("总球数")
     app.run()
 
-    _by_label(app.button, "扫描官方总球数盘口").click()
-    app.run()
-
     assert not app.exception
-    assert [item.label for item in app.checkbox] == ["O/U 2.5", "O/U 3.5"]
+    assert [item.label for item in app.checkbox] == [
+        "O/U 0.5",
+        "O/U 1.5",
+        "O/U 2.5",
+        "O/U 3.5",
+        "O/U 4.5",
+        "O/U 5.5",
+    ]
+    assert not any(item.label == "扫描官方总球数盘口" for item in app.button)
     assert {item.label for item in app.checkbox if item.value} == {"O/U 2.5"}
-    assert _by_label(app.radio, "O/U 2.5 方向").value == "Over"
-    assert _by_label(app.radio, "O/U 3.5 方向").value == "Over"
-    assert any("2/2" in item.value for item in app.markdown)
-    assert any("1/2" in item.value for item in app.markdown)
+    assert all(
+        _by_label(app.radio, f"O/U {line} 方向").value == "Over"
+        for line in ("0.5", "1.5", "2.5", "3.5", "4.5", "5.5")
+    )
 
     _by_label(app.checkbox, "O/U 3.5").set_value(True)
     _by_label(app.radio, "O/U 3.5 方向").set_value("Under")
@@ -246,43 +237,37 @@ def test_totals_page_scans_official_lines_defaults_to_25_over_and_syncs_legs():
         ("3.5", "O/U 3.5", "Under", 300.0),
     )
 
-    _by_label(app.radio, "策略类型").set_value("精确比分")
-    app.run()
-    assert {item.label for item in app.checkbox if item.value} == {"1-1"}
-    assert _by_label(app.number_input, "本场总投入（$）").value == 10.0
+
+
+def test_totals_scope_change_preserves_fixed_settings_and_clears_dataset():
+    app = AppTest.from_string(_totals_strategy_script(), default_timeout=10).run()
+    app.multiselect[0].set_value(["世界杯（FIFA World Cup）"])
     _by_label(app.radio, "策略类型").set_value("总球数")
     app.run()
+    _by_label(app.checkbox, "O/U 3.5").set_value(True)
+    _by_label(app.radio, "O/U 3.5 方向").set_value("Under")
+    app.run()
+    _by_label(app.button, "同步并回测").click()
+    app.run()
+    assert "strategy_dataset::totals" in app.session_state
+
+    app.date_input[0].set_value((date(2026, 6, 1), date(2026, 6, 30)))
+    app.run()
+
+    assert [item.label for item in app.checkbox] == [
+        "O/U 0.5",
+        "O/U 1.5",
+        "O/U 2.5",
+        "O/U 3.5",
+        "O/U 4.5",
+        "O/U 5.5",
+    ]
     assert {item.label for item in app.checkbox if item.value} == {
         "O/U 2.5",
         "O/U 3.5",
     }
     assert _by_label(app.radio, "O/U 3.5 方向").value == "Under"
-    assert _by_label(app.number_input, "本场总投入（$）").value == 20.0
-    assert "strategy_dataset::totals" in app.session_state
-
-    app.date_input[0].set_value((date(2026, 6, 1), date(2026, 6, 30)))
-    app.run()
-    assert not app.checkbox
-    assert "strategy_totals_discovery" not in app.session_state
     assert "strategy_dataset::totals" not in app.session_state
-
-
-def test_totals_page_shows_scan_failures_and_blocks_backtest():
-    app = AppTest.from_string(
-        _totals_strategy_script(failure=True), default_timeout=10
-    ).run()
-    app.multiselect[0].set_value(["世界杯（FIFA World Cup）"])
-    _by_label(app.radio, "策略类型").set_value("总球数")
-    app.run()
-    _by_label(app.button, "扫描官方总球数盘口").click()
-    app.run()
-
-    assert any("event-2 totals API failure" in item.value for item in app.error)
-    assert {item.label for item in app.checkbox if item.value} == {"O/U 2.5"}
-    _by_label(app.button, "同步并回测").click()
-    app.run()
-    assert app.session_state["totals_fetch_calls"] == 0
-    assert any("官方盘口扫描" in item.value for item in app.warning)
 
 
 def test_match_detail_content_renders_combined_and_four_leg_charts_with_full_table():
