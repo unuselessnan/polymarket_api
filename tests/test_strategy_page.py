@@ -620,6 +620,15 @@ def make_match(match_id, title, match_kickoff):
                 min_tick_size=0.001,
                 prices=(PricePoint(match_kickoff - timedelta(minutes=60), 0.2),),
             ),
+            MarketBacktestData(
+                market_id=f"{match_id}-market-2.5", market_key="2.5",
+                market_label="O/U 2.5", outcome_label="Over",
+                token_id=f"{match_id}-token-2.5-over", settlement_value=0.0,
+                min_tick_size=0.001,
+                prices=(PricePoint(match_kickoff - timedelta(minutes=30), 0.3),),
+                trades=(TradePoint(match_kickoff - timedelta(minutes=20), 0.6,
+                                   "BUY", 100.0, f"{match_id}-total-trade"),),
+            ),
         ),
     )
 
@@ -739,11 +748,15 @@ def test_sync_progress_accepts_legacy_session_event_without_completed_count():
     assert value == 2 / 6
 
 
-def test_exact_score_page_renders_grid_after_sync_without_another_api_request():
+def test_strategy_page_keeps_single_backtest_and_grid_as_separate_actions():
     app = AppTest.from_string(_strategy_results_script(), default_timeout=10).run()
     app.multiselect[0].set_value(["世界杯（FIFA World Cup）"])
     app.run()
 
+    assert [button.label for button in app.button[:2]] == [
+        "同步并回测",
+        "运行网格测试",
+    ]
     assert not app.get("plotly_chart")
 
     _by_label(app.button, "同步并回测").click()
@@ -751,27 +764,98 @@ def test_exact_score_page_renders_grid_after_sync_without_another_api_request():
 
     assert not app.exception
     assert app.session_state["fake_sync_calls"] == 1
-    assert len(app.get("plotly_chart")) == 2
-    assert any("止盈系数网格测试" in item.value for item in app.markdown)
+    assert len(app.get("plotly_chart")) == 1
+    assert not any("止盈系数网格测试" in item.value for item in app.markdown)
 
+    _by_label(app.button, "运行网格测试").click()
     app.run()
 
     assert app.session_state["fake_sync_calls"] == 1
-    assert len(app.get("plotly_chart")) == 2
+    assert len(app.get("plotly_chart")) == 1
+    assert any("止盈系数网格测试" in item.value for item in app.markdown)
+    assert not any("按赛事统计" in item.value for item in app.markdown)
 
 
-def test_totals_page_does_not_render_the_exact_score_grid():
+def test_totals_page_grid_action_auto_syncs_and_only_renders_the_grid():
     app = AppTest.from_string(_strategy_results_script(), default_timeout=10).run()
     _by_label(app.radio, "策略类型").set_value("总球数")
     app.multiselect[0].set_value(["世界杯（FIFA World Cup）"])
     app.run()
 
-    _by_label(app.button, "同步并回测").click()
+    _by_label(app.button, "运行网格测试").click()
     app.run()
 
     assert not app.exception
     assert app.session_state["fake_sync_calls"] == 1
-    assert not any("止盈系数网格测试" in item.value for item in app.markdown)
+    assert len(app.get("plotly_chart")) == 1
+    assert any("止盈系数网格测试" in item.value for item in app.markdown)
+    assert not any("按赛事统计" in item.value for item in app.markdown)
+
+
+def test_take_profit_change_invalidates_backtest_but_reuses_synced_data():
+    app = AppTest.from_string(_strategy_results_script(), default_timeout=10).run()
+    app.multiselect[0].set_value(["世界杯（FIFA World Cup）"])
+    app.run()
+
+    _by_label(app.button, "同步并回测").click()
+    app.run()
+    assert app.session_state["fake_sync_calls"] == 1
+    assert len(app.get("plotly_chart")) == 1
+
+    _by_label(app.number_input, "1-1 止盈（%）").set_value(400.0)
+    app.run()
+
+    assert app.session_state["fake_sync_calls"] == 1
+    assert not app.get("plotly_chart")
+    assert any("配置已更改" in item.value for item in app.info)
+
+    _by_label(app.button, "同步并回测").click()
+    app.run()
+
+    assert app.session_state["fake_sync_calls"] == 1
+    assert len(app.get("plotly_chart")) == 1
+
+
+def test_take_profit_change_does_not_invalidate_the_grid_result():
+    app = AppTest.from_string(_strategy_results_script(), default_timeout=10).run()
+    app.multiselect[0].set_value(["世界杯（FIFA World Cup）"])
+    app.run()
+
+    _by_label(app.button, "运行网格测试").click()
+    app.run()
+    assert app.session_state["fake_sync_calls"] == 1
+    assert any("止盈系数网格测试" in item.value for item in app.markdown)
+
+    _by_label(app.number_input, "1-1 止盈（%）").set_value(400.0)
+    app.run()
+
+    assert app.session_state["fake_sync_calls"] == 1
+    assert len(app.get("plotly_chart")) == 1
+    assert any("止盈系数网格测试" in item.value for item in app.markdown)
+
+
+def test_average_stake_change_invalidates_grid_but_reuses_synced_data():
+    app = AppTest.from_string(_strategy_results_script(), default_timeout=10).run()
+    app.multiselect[0].set_value(["世界杯（FIFA World Cup）"])
+    app.run()
+
+    _by_label(app.button, "运行网格测试").click()
+    app.run()
+    assert app.session_state["fake_sync_calls"] == 1
+    assert len(app.get("plotly_chart")) == 1
+
+    _by_label(app.number_input, "平均每盘口腿投入（$）").set_value(20.0)
+    app.run()
+
+    assert app.session_state["fake_sync_calls"] == 1
+    assert not app.get("plotly_chart")
+    assert any("配置已更改" in item.value for item in app.info)
+
+    _by_label(app.button, "运行网格测试").click()
+    app.run()
+
+    assert app.session_state["fake_sync_calls"] == 1
+    assert len(app.get("plotly_chart")) == 1
 
 
 def test_exact_score_page_warns_when_the_legal_cap_is_below_grid_start():
@@ -788,12 +872,12 @@ def test_exact_score_page_warns_when_the_legal_cap_is_below_grid_start():
     app.multiselect[0].set_value(["世界杯（FIFA World Cup）"])
     app.run()
 
-    _by_label(app.button, "同步并回测").click()
+    _by_label(app.button, "运行网格测试").click()
     app.run()
 
     assert not app.exception
     assert any("低于网格起点 101%" in item.value for item in app.warning)
-    assert len(app.get("plotly_chart")) == 1
+    assert not app.get("plotly_chart")
 
 
 def test_strategy_page_exposes_seventeen_scores_linked_budgets_and_long_results():
@@ -869,12 +953,8 @@ def test_strategy_page_exposes_seventeen_scores_linked_budgets_and_long_results(
     assert app.session_state["last_total_stake"] == 120.0
     assert "strategy_auto_scope::exact_score" not in app.session_state
     assert len(app.metric) == 8
-    assert len(app.dataframe) == 3
-    assert "网格测试数据排除" in app.expander[-1].label
-    assert "官方 outcome 与所选方向不匹配" in set(
-        app.dataframe[0].value["排除原因"]
-    )
-    assert len(app.get("plotly_chart")) == 2
+    assert len(app.dataframe) == 2
+    assert len(app.get("plotly_chart")) == 1
     detail_buttons = [button for button in app.button if button.label == "查看明细"]
     assert len(detail_buttons) == 2
     assert all(not button.disabled for button in detail_buttons)
@@ -931,7 +1011,7 @@ def test_strategy_page_hides_old_sync_audit_after_outcome_changes():
 
     assert not any(item.value.startswith("官方 API 直取 ") for item in app.caption)
     assert not app.metric
-    assert any("尚未获取官方 API 数据" in item.value for item in app.info)
+    assert any("尚未获取官方数据" in item.value for item in app.info)
 
 
 def test_strategy_page_keeps_partial_results_without_full_auto_refresh():
@@ -999,7 +1079,7 @@ def test_strategy_page_clears_results_when_open_match_auto_refresh_fails():
     assert any("自动更新失败" in item.value for item in app.warning)
 
 
-def test_strategy_page_refreshes_open_match_results_when_auto_refresh_succeeds():
+def test_strategy_page_invalidates_results_when_open_match_refresh_succeeds():
     script = _strategy_results_script().replace(
         "open_matches=0,",
         'open_matches=1 if st.session_state["fake_sync_calls"] == 1 else 0,',
@@ -1033,10 +1113,8 @@ def test_strategy_page_refreshes_open_match_results_when_auto_refresh_succeeds()
 
     assert app.session_state["fake_sync_calls"] == 2
     assert "strategy_auto_scope::exact_score" not in app.session_state
-    assert any(
-        button.key == "strategy_match_detail::match-2"
-        for button in app.button
-    )
+    assert not app.metric
+    assert any("数据已准备" in item.value for item in app.info)
     assert not any(
         button.key == "strategy_match_detail::match-1"
         for button in app.button

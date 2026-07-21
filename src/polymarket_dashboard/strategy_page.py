@@ -319,6 +319,105 @@ def _needs_auto_retry(_report: SyncReport, *, open_matches: int) -> bool:
     return open_matches > 0
 
 
+def _action_config_matches(
+    current: BacktestConfig,
+    snapshot: BacktestConfig,
+    action: str,
+) -> bool:
+    if action == "backtest":
+        return current == snapshot
+    return (
+        sync_scope_key(current) == sync_scope_key(snapshot)
+        and current.average_stake == snapshot.average_stake
+        and current.entry_minutes_before_kickoff
+        == snapshot.entry_minutes_before_kickoff
+    )
+
+
+def _sync_strategy_dataset(
+    service: StrategyDataService,
+    config: BacktestConfig,
+    *,
+    now: datetime,
+    dataset_state_key: str,
+    report_state_key: str,
+    auto_scope_state_key: str,
+    last_auto_state_key: str,
+    auto_error_state_key: str,
+    diagnostics_state_key: str,
+) -> StrategyDataset | None:
+    """Fetch official data with the page's visible progress and failure contract."""
+    sync_status = st.status("准备从 Polymarket 官方 API 同步…", expanded=False)
+    progress_bar = st.progress(0.0, text="准备同步")
+    diagnostic_lines: list[str] = []
+    completed_match_count = 0
+    st.session_state[diagnostics_state_key] = diagnostic_lines
+
+    def report_progress(event: SyncProgressEvent) -> None:
+        nonlocal completed_match_count
+        timestamp = datetime.now(UTC).strftime("%H:%M:%S")
+        diagnostic_lines.append(f"[{timestamp}] {event.message}")
+        st.session_state[diagnostics_state_key] = list(diagnostic_lines[-50:])
+        completed_match_count, progress_value = _advance_sync_progress(
+            event,
+            completed_matches=completed_match_count,
+        )
+        progress_bar.progress(progress_value, text=event.message)
+        sync_status.update(label=event.message, state="running", expanded=False)
+        sync_status.write(diagnostic_lines[-1])
+
+    try:
+        fetch_parameters = inspect.signature(service.fetch_dataset).parameters
+        if "progress" in fetch_parameters:
+            dataset = service.fetch_dataset(
+                config,
+                now=now,
+                progress=report_progress,
+            )
+        else:
+            dataset = service.fetch_dataset(config, now=now)
+        final_message = (
+            diagnostic_lines[-1].split("] ", 1)[-1]
+            if diagnostic_lines
+            else "同步完成"
+        )
+        progress_bar.progress(1.0, text=final_message)
+        sync_status.update(
+            label=final_message,
+            state="complete",
+            expanded=False,
+        )
+        st.session_state[dataset_state_key] = dataset
+        st.session_state[report_state_key] = dataset.report
+        st.session_state.pop(auto_error_state_key, None)
+        if _needs_auto_retry(dataset.report, open_matches=dataset.open_matches):
+            st.session_state[auto_scope_state_key] = sync_scope_key(config)
+            st.session_state[last_auto_state_key] = now
+        else:
+            st.session_state.pop(auto_scope_state_key, None)
+            st.session_state.pop(last_auto_state_key, None)
+        return dataset
+    except Exception as error:  # noqa: BLE001 - never fall back to stale data
+        timestamp = datetime.now(UTC).strftime("%H:%M:%S")
+        diagnostic_lines.append(
+            f"[{timestamp}] 同步失败：{error.__class__.__name__}: {error}"
+        )
+        st.session_state[diagnostics_state_key] = list(diagnostic_lines[-50:])
+        sync_status.update(
+            label="同步失败，请展开查看最后阶段",
+            state="error",
+            expanded=False,
+        )
+        sync_status.write(diagnostic_lines[-1])
+        st.session_state.pop(dataset_state_key, None)
+        st.session_state.pop(report_state_key, None)
+        st.session_state.pop(auto_error_state_key, None)
+        st.session_state[auto_scope_state_key] = sync_scope_key(config)
+        st.session_state[last_auto_state_key] = now
+        st.error(f"同步失败：{error}")
+        return None
+
+
 def _cumulative_figure(report: BacktestReport) -> go.Figure:
     cumulative = 0.0
     x: list[datetime] = []
@@ -367,7 +466,7 @@ def _take_profit_grid_figure(report: TakeProfitGridReport) -> go.Figure:
         )
     figure.add_hline(y=0, line_color="#64748b", line_dash="dash", line_width=1)
     figure.update_layout(
-        title="精确比分止盈系数网格测试",
+        title="止盈系数网格测试",
         xaxis_title="止盈系数（%）",
         yaxis_title="每场平均盈利（$）",
         hovermode="closest",
@@ -376,6 +475,62 @@ def _take_profit_grid_figure(report: TakeProfitGridReport) -> go.Figure:
         legend={"orientation": "h", "y": -0.2},
     )
     return figure
+
+
+def _render_take_profit_grid(
+    matches: list[MatchBacktestData],
+    config: BacktestConfig,
+) -> None:
+    grid_report = run_take_profit_grid(matches, config)
+    st.markdown("#### 止盈系数网格测试")
+    st.caption(
+        "每个已选盘口与官方 outcome 独立计算；每场投入使用当前平均单腿投入 "
+        f"${config.average_stake:,.2f}。止盈系数从 101% 按 1% 递增至该盘口"
+        "有效样本中的最高官方合法封顶；每场超过自身 1-tick 上限后按官方结算。"
+        "纵轴为固定有效样本的每场平均盈利，负值表示平均亏损；平均盈利相同的"
+        "连续整数系数会无损合并为阶梯线段。"
+    )
+    if any(series.points for series in grid_report.series):
+        st.plotly_chart(
+            _take_profit_grid_figure(grid_report),
+            width="stretch",
+        )
+    for series in grid_report.series:
+        if series.points:
+            continue
+        label = _market_outcome_label(
+            series.market_label,
+            series.outcome_label,
+        )
+        if series.valid_matches == 0:
+            st.warning(
+                f"{label} 没有可用于网格测试的完整有效比赛；"
+                f"已排除 {series.excluded_matches} 场。"
+            )
+        else:
+            st.warning(
+                f"{label} 的最高合法整数止盈系数为 "
+                f"{series.cap_percentage}%，低于网格起点 101%。"
+            )
+    if grid_report.exclusions:
+        with st.expander(
+            f"网格测试数据排除（{len(grid_report.exclusions):,} 条盘口 × 比赛记录）",
+            expanded=False,
+        ):
+            st.dataframe(
+                pd.DataFrame(
+                    [
+                        {
+                            "盘口": item.market_label,
+                            "比赛 ID": item.match_id,
+                            "排除原因": item.reason,
+                        }
+                        for item in grid_report.exclusions
+                    ]
+                ),
+                hide_index=True,
+                width="stretch",
+            )
 
 
 def _competition_frame(report: BacktestReport) -> pd.DataFrame:
@@ -778,8 +933,9 @@ def render_strategy_page(
     """Render direct-API controls and session-memory portfolio results."""
     st.subheader("多赛事盘口策略回测")
     st.caption(
-        "数据在点击同步时从 Polymarket 官方 API 直取，仅保留在当前页面会话；"
-        "支持精确比分与全场总球数，各腿独立选择官方 outcome 和止盈。maker SELL "
+        "终场比赛优先读取 D:\\poly_data 中验证通过的官方归档，缺失时从 Polymarket 官方 API "
+        "完整同步并归档；进行中比赛只保留在当前页面会话。支持精确比分与全场总球数，"
+        "各腿独立选择官方 outcome 和止盈。maker SELL "
         "限价按官方 tick 向上取整，并受 1-tick 合法上限约束；止盈只由同一 token "
         "的真实 BUY taker 成交验证，CLOB 历史仅作参考。"
         "结果不含手续费、点差和滑点。"
@@ -797,7 +953,9 @@ def render_strategy_page(
     )
     now = now_provider()
     try:
-        competitions = service.load_competitions(now=now)
+        catalog_message = "正在加载 Polymarket 官方赛事目录，首次启动可能需要几十秒…"
+        with st.spinner(catalog_message, show_time=True):
+            competitions = service.load_competitions(now=now)
     except Exception as error:  # noqa: BLE001 - surface catalog failure in the page
         st.error(f"赛事目录加载失败：{error}")
         return
@@ -997,78 +1155,46 @@ def render_strategy_page(
     last_auto_state_key = f"strategy_last_auto_sync::{strategy_kind}"
     auto_error_state_key = f"strategy_auto_error::{strategy_kind}"
     diagnostics_state_key = f"strategy_sync_diagnostics::{strategy_kind}"
-    sync_clicked = st.button("同步并回测", type="primary")
-    if sync_clicked:
+    action_state_key = f"strategy_active_action::{strategy_kind}"
+    action_config_state_key = f"strategy_action_config::{strategy_kind}"
+    backtest_column, grid_column = st.columns(2)
+    sync_clicked = backtest_column.button("同步并回测", type="primary")
+    grid_clicked = grid_column.button("运行网格测试")
+    requested_action = (
+        "backtest" if sync_clicked else "grid" if grid_clicked else None
+    )
+    if requested_action is not None:
         if config is None:
+            st.session_state.pop(action_state_key, None)
+            st.session_state.pop(action_config_state_key, None)
             st.warning("请完成赛事、日期和盘口腿选择，并提供有效预算。")
         else:
-            sync_status = st.status("准备从 Polymarket 官方 API 同步…", expanded=False)
-            progress_bar = st.progress(0.0, text="准备同步")
-            diagnostic_lines: list[str] = []
-            completed_match_count = 0
-            st.session_state[diagnostics_state_key] = diagnostic_lines
-
-            def report_progress(event: SyncProgressEvent) -> None:
-                nonlocal completed_match_count
-                timestamp = datetime.now(UTC).strftime("%H:%M:%S")
-                diagnostic_lines.append(f"[{timestamp}] {event.message}")
-                st.session_state[diagnostics_state_key] = list(diagnostic_lines[-50:])
-                completed_match_count, progress_value = _advance_sync_progress(
-                    event,
-                    completed_matches=completed_match_count,
+            dataset = st.session_state.get(dataset_state_key)
+            dataset_matches_scope = (
+                isinstance(dataset, StrategyDataset)
+                and dataset.scope_key == sync_scope_key(config)
+            )
+            if dataset_matches_scope:
+                st.session_state[action_state_key] = requested_action
+                st.session_state[action_config_state_key] = config
+            else:
+                dataset = _sync_strategy_dataset(
+                    service,
+                    config,
+                    now=now,
+                    dataset_state_key=dataset_state_key,
+                    report_state_key=report_state_key,
+                    auto_scope_state_key=auto_scope_state_key,
+                    last_auto_state_key=last_auto_state_key,
+                    auto_error_state_key=auto_error_state_key,
+                    diagnostics_state_key=diagnostics_state_key,
                 )
-                progress_bar.progress(progress_value, text=event.message)
-                sync_status.update(label=event.message, state="running", expanded=False)
-                sync_status.write(diagnostic_lines[-1])
-
-            try:
-                fetch_parameters = inspect.signature(service.fetch_dataset).parameters
-                if "progress" in fetch_parameters:
-                    dataset = service.fetch_dataset(
-                        config,
-                        now=now,
-                        progress=report_progress,
-                    )
+                if dataset is None:
+                    st.session_state.pop(action_state_key, None)
+                    st.session_state.pop(action_config_state_key, None)
                 else:
-                    dataset = service.fetch_dataset(config, now=now)
-                final_message = (
-                    diagnostic_lines[-1].split("] ", 1)[-1]
-                    if diagnostic_lines
-                    else "同步完成"
-                )
-                progress_bar.progress(1.0, text=final_message)
-                sync_status.update(
-                    label=final_message,
-                    state="complete",
-                    expanded=False,
-                )
-                st.session_state[dataset_state_key] = dataset
-                st.session_state[report_state_key] = dataset.report
-                st.session_state.pop(auto_error_state_key, None)
-                if _needs_auto_retry(dataset.report, open_matches=dataset.open_matches):
-                    st.session_state[auto_scope_state_key] = sync_scope_key(config)
-                    st.session_state[last_auto_state_key] = now
-                else:
-                    st.session_state.pop(auto_scope_state_key, None)
-                    st.session_state.pop(last_auto_state_key, None)
-            except Exception as error:  # noqa: BLE001 - never fall back to stale data
-                timestamp = datetime.now(UTC).strftime("%H:%M:%S")
-                diagnostic_lines.append(
-                    f"[{timestamp}] 同步失败：{error.__class__.__name__}: {error}"
-                )
-                st.session_state[diagnostics_state_key] = list(diagnostic_lines[-50:])
-                sync_status.update(
-                    label="同步失败，请展开查看最后阶段",
-                    state="error",
-                    expanded=False,
-                )
-                sync_status.write(diagnostic_lines[-1])
-                st.session_state.pop(dataset_state_key, None)
-                st.session_state.pop(report_state_key, None)
-                st.session_state.pop(auto_error_state_key, None)
-                st.session_state[auto_scope_state_key] = sync_scope_key(config)
-                st.session_state[last_auto_state_key] = now
-                st.error(f"同步失败：{error}")
+                    st.session_state[action_state_key] = requested_action
+                    st.session_state[action_config_state_key] = config
 
     diagnostic_lines = st.session_state.get(diagnostics_state_key)
     if diagnostic_lines:
@@ -1103,6 +1229,8 @@ def render_strategy_page(
             st.session_state[report_state_key] = report
             st.session_state[last_auto_state_key] = refresh_now
             st.session_state.pop(auto_error_state_key, None)
+            st.session_state.pop(action_state_key, None)
+            st.session_state.pop(action_config_state_key, None)
             if not _needs_auto_retry(report, open_matches=dataset.open_matches):
                 st.session_state.pop(auto_scope_state_key, None)
                 st.session_state.pop(last_auto_state_key, None)
@@ -1110,6 +1238,8 @@ def render_strategy_page(
         except Exception as error:  # noqa: BLE001 - never retain stale API data
             st.session_state.pop(dataset_state_key, None)
             st.session_state.pop(report_state_key, None)
+            st.session_state.pop(action_state_key, None)
+            st.session_state.pop(action_config_state_key, None)
             st.session_state[last_auto_state_key] = refresh_now
             st.session_state[auto_error_state_key] = str(error)
             st.rerun()
@@ -1120,12 +1250,24 @@ def render_strategy_page(
     if auto_error:
         st.warning(f"自动更新失败，当前不展示旧数据：{auto_error}")
     dataset = st.session_state.get(dataset_state_key)
+    active_action = st.session_state.get(action_state_key)
+    action_config = st.session_state.get(action_config_state_key)
 
     if config is None:
-        st.info("完成盘口配置后，点击“同步并回测”从官方 API 获取数据。")
+        st.info("完成盘口配置后，点击“同步并回测”或“运行网格测试”。")
         return
     if not isinstance(dataset, StrategyDataset) or dataset.scope_key != sync_scope_key(config):
-        st.info("当前条件尚未获取官方 API 数据，请点击“同步并回测”。")
+        st.info("当前条件尚未获取官方数据；任一操作按钮都可以自动同步。")
+        return
+    if active_action not in {"backtest", "grid"} or not isinstance(
+        action_config, BacktestConfig
+    ):
+        st.info("数据已准备，请选择“同步并回测”或“运行网格测试”。")
+        return
+    if not _action_config_matches(config, action_config, active_action):
+        st.session_state.pop(action_state_key, None)
+        st.session_state.pop(action_config_state_key, None)
+        st.info("当前配置已更改，请重新运行对应的回测或网格测试。")
         return
     matches = list(dataset.matches)
     bilingual_by_id = {
@@ -1141,64 +1283,16 @@ def render_strategy_page(
         )
         for match in matches
     ]
-    report = run_backtest(localized_matches, config)
+    if active_action == "grid":
+        _render_take_profit_grid(localized_matches, action_config)
+        return
+
+    report = run_backtest(localized_matches, action_config)
     if not report.matches and not report.exclusions:
         st.info("当前范围还没有可回测的已结束比赛，请先同步数据。")
         return
 
     _render_summary(report)
-    if strategy_kind == "exact_score":
-        grid_report = run_take_profit_grid(localized_matches, config)
-        st.markdown("#### 精确比分止盈系数网格测试")
-        st.caption(
-            "每个已选比分与官方 outcome 独立计算；每场投入使用当前平均单腿投入 "
-            f"${config.average_stake:,.2f}。止盈系数从 101% 按 1% 递增至该比分"
-            "有效样本中的最高官方合法封顶；每场超过自身 1-tick 上限后按官方结算。"
-            "纵轴为固定有效样本的每场平均盈利，负值表示平均亏损；平均盈利相同的"
-            "连续整数系数会无损合并为阶梯线段。"
-        )
-        plotted_series = [series for series in grid_report.series if series.points]
-        if plotted_series:
-            st.plotly_chart(
-                _take_profit_grid_figure(grid_report),
-                width="stretch",
-            )
-        for series in grid_report.series:
-            if series.points:
-                continue
-            label = _market_outcome_label(
-                series.market_label,
-                series.outcome_label,
-            )
-            if series.valid_matches == 0:
-                st.warning(
-                    f"{label} 没有可用于网格测试的完整有效比赛；"
-                    f"已排除 {series.excluded_matches} 场。"
-                )
-            else:
-                st.warning(
-                    f"{label} 的最高合法整数止盈系数为 "
-                    f"{series.cap_percentage}%，低于网格起点 101%。"
-                )
-        if grid_report.exclusions:
-            with st.expander(
-                f"网格测试数据排除（{len(grid_report.exclusions):,} 条比分 × 比赛记录）",
-                expanded=False,
-            ):
-                st.dataframe(
-                    pd.DataFrame(
-                        [
-                            {
-                                "比分": item.market_label,
-                                "比赛 ID": item.match_id,
-                                "排除原因": item.reason,
-                            }
-                            for item in grid_report.exclusions
-                        ]
-                    ),
-                    hide_index=True,
-                    width="stretch",
-                )
     st.markdown("#### 按赛事统计")
     st.dataframe(_competition_frame(report), hide_index=True, width="stretch")
     st.markdown("#### 赛事 × 盘口止盈明细")

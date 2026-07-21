@@ -384,7 +384,9 @@ def render_match_browser_page(
     now = now_provider()
     today = now.astimezone(ZoneInfo("Asia/Shanghai")).date()
     try:
-        competitions = competition_service.load_competitions(now=now)
+        catalog_message = "正在加载 Polymarket 官方赛事目录，首次启动可能需要几十秒…"
+        with st.spinner(catalog_message, show_time=True):
+            competitions = competition_service.load_competitions(now=now)
     except Exception as error:
         _clear_filters()
         st.error(f"赛事目录加载失败：{error}")

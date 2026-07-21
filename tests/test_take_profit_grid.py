@@ -176,15 +176,34 @@ def test_grid_reports_invalid_official_data_instead_of_dropping_it_silently() ->
     assert "最小价格步长" in report.exclusions[0].reason
 
 
-def test_grid_rejects_non_exact_score_strategies() -> None:
+def test_grid_supports_totals_with_the_selected_official_outcome() -> None:
     config = replace(
         _config(_leg("1-1")),
         strategy_kind="totals",
         selected_legs=(StrategyLegConfig("2.5", "O/U 2.5", "Over", 300.0),),
     )
 
-    with pytest.raises(ValueError, match="精确比分"):
-        run_take_profit_grid([], config)
+    report = run_take_profit_grid(
+        [
+            _match(
+                "totals",
+                _market(
+                    "2.5",
+                    entry_price=0.4,
+                    outcome="Over",
+                    trades=(_trade(-30, 0.999),),
+                ),
+            )
+        ],
+        config,
+    )
+
+    series = report.series[0]
+    assert series.market_key == "2.5"
+    assert series.market_label == "O/U 2.5"
+    assert series.outcome_label == "Over"
+    assert series.valid_matches == 1
+    assert series.points[0].take_profit_percentage == 101
 
 
 def test_grid_requires_a_qualifying_buy_at_the_tick_rounded_limit() -> None:

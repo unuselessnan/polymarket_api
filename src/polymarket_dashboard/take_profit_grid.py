@@ -1,4 +1,4 @@
-"""Take-profit coefficient grid search for independently selected score legs."""
+"""Take-profit coefficient grid search for independently selected strategy legs."""
 
 from __future__ import annotations
 
@@ -210,9 +210,7 @@ def _grid_points(
 def run_take_profit_grid(
     matches: list[MatchBacktestData], config: BacktestConfig
 ) -> TakeProfitGridReport:
-    """Return one independent integer coefficient curve per selected score leg."""
-    if config.strategy_kind != "exact_score":
-        raise ValueError("止盈系数网格测试仅支持精确比分策略")
+    """Return one independent integer coefficient curve per selected strategy leg."""
     series: list[TakeProfitGridSeries] = []
     exclusions: list[TakeProfitGridExclusion] = []
     for leg in config.selected_legs:
