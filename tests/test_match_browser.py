@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from datetime import UTC, date, datetime
+import time
+from datetime import UTC, date, datetime, timedelta
+from threading import Lock
 
 import pytest
 
@@ -138,6 +140,55 @@ def test_search_matches_uses_official_bounds_filters_deduplicates_and_sorts():
     assert result.scope_key == "competition-1:2026-07-01:2026-07-03"
     assert [match.id for match in result.matches] == ["later", "a-event", "b-event"]
     assert result.ignored_events == 5
+
+
+def test_search_matches_splits_long_ranges_and_deduplicates_window_boundaries():
+    scope = MatchSearchScope("competition-1", date(2026, 1, 1), date(2026, 3, 5))
+    client = FakeGammaClient(search_events=[event_payload("only-match")])
+
+    result = search_matches(client, scope)
+
+    calls = sorted(client.series_calls, key=lambda call: call[1])
+    full_start, full_end = match_search_bounds(scope)
+    assert len(calls) > 1
+    assert calls[0][1] == full_start
+    assert calls[-1][2] == full_end
+    assert all(end - start < timedelta(days=31) for _, start, end in calls)
+    assert all(
+        current[2] + timedelta(seconds=1) == following[1]
+        for current, following in zip(calls[:-1], calls[1:], strict=True)
+    )
+    assert [match.id for match in result.matches] == ["only-match"]
+    assert result.ignored_events == 0
+
+
+def test_search_matches_fetches_date_windows_concurrently():
+    class ConcurrentClient(FakeGammaClient):
+        def __init__(self):
+            super().__init__()
+            self.active_calls = 0
+            self.max_active_calls = 0
+            self.lock = Lock()
+
+        def list_events_by_series(
+            self, series_ids, *, start_time_min=None, start_time_max=None
+        ):
+            with self.lock:
+                self.active_calls += 1
+                self.max_active_calls = max(self.max_active_calls, self.active_calls)
+            time.sleep(0.05)
+            with self.lock:
+                self.active_calls -= 1
+            return []
+
+    client = ConcurrentClient()
+
+    search_matches(
+        client,
+        MatchSearchScope("competition-1", date(2026, 1, 1), date(2026, 3, 5)),
+    )
+
+    assert client.max_active_calls >= 2
 
 
 def test_search_matches_uses_event_id_as_deterministic_duplicate_tiebreaker():

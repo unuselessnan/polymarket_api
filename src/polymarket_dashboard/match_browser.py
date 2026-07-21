@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
@@ -11,6 +12,8 @@ from .models import EventGroup, ResolvedMatch
 from .resolver import discover_related_events
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
+MATCH_SEARCH_WINDOW_DAYS = 31
+MATCH_SEARCH_WORKERS = 6
 
 
 class MatchBrowserGammaClient(Protocol):
@@ -67,6 +70,20 @@ def match_search_bounds(scope: MatchSearchScope) -> tuple[datetime, datetime]:
     return start, end
 
 
+def _match_search_windows(scope: MatchSearchScope) -> tuple[tuple[datetime, datetime], ...]:
+    search_start, search_end = match_search_bounds(scope)
+    windows: list[tuple[datetime, datetime]] = []
+    window_start = search_start
+    while window_start <= search_end:
+        window_end = min(
+            window_start + timedelta(days=MATCH_SEARCH_WINDOW_DAYS) - timedelta(seconds=1),
+            search_end,
+        )
+        windows.append((window_start, window_end))
+        window_start = window_end + timedelta(seconds=1)
+    return tuple(windows)
+
+
 def _is_match_root(event: EventGroup, competition_id: str) -> bool:
     return (
         event.has_market_type("moneyline")
@@ -88,12 +105,31 @@ def search_matches(
     client: MatchBrowserGammaClient, scope: MatchSearchScope
 ) -> MatchSearchResult:
     """Fetch and normalize root football matches from official Gamma data."""
-    start_time_min, start_time_max = match_search_bounds(scope)
-    payloads = client.list_events_by_series(
-        [scope.competition_id],
-        start_time_min=start_time_min,
-        start_time_max=start_time_max,
-    )
+    windows = _match_search_windows(scope)
+
+    def fetch_window(window: tuple[datetime, datetime]) -> list[dict[str, Any]]:
+        start_time_min, start_time_max = window
+        return client.list_events_by_series(
+            [scope.competition_id],
+            start_time_min=start_time_min,
+            start_time_max=start_time_max,
+        )
+
+    with ThreadPoolExecutor(max_workers=min(MATCH_SEARCH_WORKERS, len(windows))) as executor:
+        window_payloads = executor.map(fetch_window, windows)
+
+    payloads: list[dict[str, Any]] = []
+    seen_event_ids: set[str] = set()
+    for window_events in window_payloads:
+        for payload in window_events:
+            event_id = payload.get("id")
+            if event_id is not None:
+                normalized_event_id = str(event_id)
+                if normalized_event_id in seen_event_ids:
+                    continue
+                seen_event_ids.add(normalized_event_id)
+            payloads.append(payload)
+
     by_game_id: dict[str, EventGroup] = {}
     ignored_events = 0
 

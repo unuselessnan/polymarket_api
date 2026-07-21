@@ -75,7 +75,7 @@ def test_default_browser_waits_for_click_then_queries_epl_and_paginates():
     assert not app.exception
     assert len([button for button in app.button if button.label.startswith("查看 ·")]) == 20
     assert "共 21 场比赛" in app.caption[0].value
-    assert app.caption[-1].value == "gamma calls: 1"
+    assert app.caption[-1].value == "gamma calls: 12"
     assert any("第 1 / 2 页" in item.value for item in app.markdown)
 
     next_button = next(button for button in app.button if button.label == "下一页")
