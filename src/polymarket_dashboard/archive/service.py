@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import threading
+import uuid
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -41,7 +43,7 @@ DEFAULT_ARCHIVE_ROOT = Path("D:/poly_data")
 _ROOT_LOCKS_GUARD = threading.Lock()
 _ROOT_LOCKS: dict[str, threading.Lock] = {}
 _PARTITION_LOCKS_GUARD = threading.Lock()
-_PARTITION_LOCKS: dict[tuple[str, str, int, str], threading.Lock] = {}
+_PARTITION_LOCKS: dict[str, threading.Lock] = {}
 
 
 def _archive_root_key(root: Path) -> str:
@@ -57,8 +59,9 @@ def _root_lock(root: Path) -> threading.Lock:
 def _partition_lock(
     root: Path, competition_id: str, kickoff_year: int, match_id: str
 ) -> threading.Lock:
-    root_key = _archive_root_key(root)
-    key = (root_key, competition_id, kickoff_year, match_id)
+    key = _archive_root_key(
+        partition_path(root, competition_id, kickoff_year, match_id)
+    )
     with _PARTITION_LOCKS_GUARD:
         return _PARTITION_LOCKS.setdefault(key, threading.Lock())
 
@@ -340,6 +343,26 @@ class MatchArchiveService:
     def _lock(self, key: tuple[str, int, str]) -> threading.Lock:
         return _partition_lock(self.root, *key)
 
+    def _retire_formal_partition(self, target: Path) -> None:
+        retired_root = self.root / ".staging" / f"retired-{uuid.uuid4().hex}"
+        retired = retired_root / target.name
+        with _root_lock(self.root):
+            moved = False
+            try:
+                if target.exists():
+                    retired_root.mkdir(parents=True, exist_ok=False)
+                    os.replace(target, retired)
+                    moved = True
+                rebuild_catalog(self.root)
+            except BaseException:
+                if moved:
+                    os.replace(retired, target)
+                if retired_root.exists():
+                    shutil.rmtree(retired_root)
+                raise
+            if retired_root.exists():
+                shutil.rmtree(retired_root)
+
     def load_or_collect(
         self,
         competition_id: str,
@@ -383,6 +406,13 @@ class MatchArchiveService:
             except Exception as error:  # noqa: BLE001 - preserve the visible root cause
                 raise ArchiveCollectionError(str(error) or error.__class__.__name__) from error
             if isinstance(collected, _RejectedCollection):
+                try:
+                    self._retire_formal_partition(target)
+                except Exception as error:  # noqa: BLE001 - visible retirement failure
+                    raise ArchiveCollectionError(
+                        "local archive retirement failed: "
+                        + (str(error) or error.__class__.__name__)
+                    ) from error
                 rejected_root = replace(match.root_event, finished_time=finished[0])
                 return ArchiveLoadResult(
                     bundle=ArchivedMatchBundle(

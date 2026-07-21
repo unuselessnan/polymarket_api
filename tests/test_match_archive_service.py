@@ -191,6 +191,63 @@ def test_explicit_refresh_atomically_rebuilds_a_verified_partition(tmp_path):
     assert verify_match_partition(refreshed.path).valid
 
 
+def test_quality_rejected_refresh_retires_the_previous_formal_partition(tmp_path):
+    service = MatchArchiveService(RecordingClob(), RecordingData(), root=tmp_path)
+    match, groups = match_data()
+    initial = service.load_or_collect(
+        "epl", match, groups, now=KICKOFF + timedelta(hours=1)
+    )
+    service.price_client = RecordingClob(all_empty=True)
+
+    rejected = service.load_or_collect(
+        "epl",
+        match,
+        groups,
+        now=KICKOFF + timedelta(hours=2),
+        refresh=True,
+    )
+
+    assert initial is not None and rejected is not None
+    assert rejected.source == "official_api"
+    assert "no quality-approved outcome tokens" in rejected.warnings
+    assert service.load_complete("epl", 2026, "event-123") is None
+    assert read_verified_catalog(tmp_path).num_rows == 0
+    assert read_audit_rejections(tmp_path).num_rows > 0
+
+
+def test_failed_quality_rejected_retirement_restores_the_verified_partition(
+    tmp_path, monkeypatch
+):
+    service = MatchArchiveService(RecordingClob(), RecordingData(), root=tmp_path)
+    match, groups = match_data()
+    initial = service.load_or_collect(
+        "epl", match, groups, now=KICKOFF + timedelta(hours=1)
+    )
+    service.price_client = RecordingClob(all_empty=True)
+
+    def failing_rebuild(_root):
+        raise OSError("injected catalog rebuild failure")
+
+    monkeypatch.setattr(service_module, "rebuild_catalog", failing_rebuild)
+
+    with pytest.raises(
+        ArchiveCollectionError,
+        match="local archive retirement failed: injected catalog rebuild failure",
+    ):
+        service.load_or_collect(
+            "epl",
+            match,
+            groups,
+            now=KICKOFF + timedelta(hours=2),
+            refresh=True,
+        )
+
+    restored = service.load_complete("epl", 2026, "event-123")
+    assert initial is not None and restored is not None
+    assert verify_match_partition(restored.path).valid
+    assert read_verified_catalog(tmp_path).num_rows == 1
+
+
 def test_reader_from_another_service_waits_during_partition_refresh(
     tmp_path, monkeypatch
 ):
