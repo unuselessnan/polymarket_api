@@ -73,7 +73,7 @@ def test_default_browser_waits_for_click_then_queries_epl_and_paginates():
     app.run()
 
     assert not app.exception
-    assert len([button for button in app.button if button.label == "查看"]) == 20
+    assert len([button for button in app.button if button.label.startswith("查看 ·")]) == 20
     assert "共 21 场比赛" in app.caption[0].value
     assert app.caption[-1].value == "gamma calls: 1"
     assert any("第 1 / 2 页" in item.value for item in app.markdown)
@@ -107,7 +107,7 @@ def test_list_view_loads_authoritative_detail_and_return_preserves_page():
     app.run()
     next(button for button in app.button if button.label == "下一页").click()
     app.run()
-    next(button for button in app.button if button.label == "查看").click()
+    next(button for button in app.button if button.label.startswith("查看 ·")).click()
     app.run()
 
     assert not app.exception
@@ -296,7 +296,7 @@ detail_state = "clear" if "match_browser_detail" not in st.session_state else "s
 st.caption("detail state: " + detail_state)
 '''
     app = AppTest.from_string(script, default_timeout=10).run()
-    next(button for button in app.button if button.label == "查看").click()
+    next(button for button in app.button if button.label.startswith("查看 ·")).click()
     app.run()
 
     assert "比赛详情加载失败" in app.error[0].value

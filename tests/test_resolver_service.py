@@ -196,3 +196,30 @@ def test_resolve_match_rejects_non_soccer_event():
 
     with pytest.raises(InvalidReference, match="足球"):
         resolve_match_reference("445566", client)
+
+
+def test_allowed_official_series_overrides_legacy_soccer_slug_heuristic():
+    premier_league = event_payload(
+        "101", "Premier League match", series_slug="premier-league-2026"
+    )
+    premier_league["series"] = [{"id": "10188"}]
+    client = FakeGammaClient(game_events={"90086997": [premier_league]})
+
+    match = resolve_match_reference(
+        "90086997", client, allowed_series_ids=frozenset({"10188"})
+    )
+
+    assert match.root_event.id == "101"
+
+
+def test_allowed_official_series_rejects_a_root_outside_the_catalog():
+    premier_league = event_payload(
+        "101", "Premier League match", series_slug="premier-league-2026"
+    )
+    premier_league["series"] = [{"id": "10188"}]
+    client = FakeGammaClient(game_events={"90086997": [premier_league]})
+
+    with pytest.raises(InvalidReference, match="官方足球赛事目录"):
+        resolve_match_reference(
+            "90086997", client, allowed_series_ids=frozenset({"other-series"})
+        )

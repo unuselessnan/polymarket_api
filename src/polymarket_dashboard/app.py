@@ -472,10 +472,16 @@ def _trade_loader(
 def _load_dashboard(
     reference: str, *, numeric_preference: str | None = None
 ) -> tuple[ResolvedMatch, list[EventGroup]]:
+    now = datetime.now(UTC)
+    allowed_series_ids = frozenset(
+        competition.series_id
+        for competition in _strategy_service().load_competitions(now=now)
+    )
     match = resolve_match_reference(
         reference,
         _gamma_client(),
         numeric_preference=numeric_preference,  # type: ignore[arg-type]
+        allowed_series_ids=allowed_series_ids,
     )
     return match, discover_related_events(match, _gamma_client())
 

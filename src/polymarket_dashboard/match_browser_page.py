@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 import streamlit as st
 
 from .competition_names import competition_display_name
+from .defaults import DEFAULT_STRATEGY_COMPETITION_ID, DEFAULT_STRATEGY_LOOKBACK_DAYS
 from .match_browser import (
     MatchBrowserGammaClient,
     MatchSearchResult,
@@ -21,10 +22,6 @@ from .match_browser import (
 )
 from .models import EventGroup, ResolvedMatch
 from .resolver import AmbiguousReference, parse_match_reference
-from .strategy_page import (
-    DEFAULT_STRATEGY_COMPETITION_ID,
-    DEFAULT_STRATEGY_LOOKBACK_DAYS,
-)
 from .strategy_sync import CompetitionInfo
 
 
@@ -121,24 +118,27 @@ def _render_results(
     requested_page = int(st.session_state.get(_PAGE_KEY, 0))
     matches, current_page, page_count = paginate_matches(result.matches, requested_page)
     st.session_state[_PAGE_KEY] = current_page
-    headers = st.columns((0.65, 1.35, 2.3, 0.9, 1.0, 1.1, 1.1, 1.0))
+    st.divider()
+    widths = (2.4, 1.4, 1.4, 1.5, 0.9)
+    headers = st.columns(widths)
     for column, label in zip(
         headers,
-        ("查看", "开赛时间", "比赛", "状态", "最终比分", "Event ID", "gameId", "成交量"),
+        ("比赛 / 查看", "开赛时间", "状态 / 最终比分", "Event ID / gameId", "成交量"),
         strict=True,
     ):
         column.caption(label)
     for event in matches:
-        columns = st.columns((0.65, 1.35, 2.3, 0.9, 1.0, 1.1, 1.1, 1.0))
+        columns = st.columns(widths)
         with columns[0]:
-            selected = st.button("查看", key=f"match_browser_view::{event.id}")
+            selected = st.button(
+                f"查看 · {event.title}",
+                key=f"match_browser_view::{event.id}",
+                use_container_width=True,
+            )
         columns[1].write(_format_time(event.start_time))
-        columns[2].write(event.title)
-        columns[3].write(match_status(event, now))
-        columns[4].write(event.score or "—")
-        columns[5].write(event.id)
-        columns[6].write(event.game_id or "—")
-        columns[7].write(f"${event.volume:,.0f}")
+        columns[2].write(f"{match_status(event, now)} · {event.score or '—'}")
+        columns[3].write(f"{event.id} · {event.game_id or '—'}")
+        columns[4].write(f"${event.volume:,.0f}")
         if selected:
             _clear_detail()
             try:

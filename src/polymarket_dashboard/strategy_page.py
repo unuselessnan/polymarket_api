@@ -28,6 +28,7 @@ from .backtest import (
 )
 from .chart import SHANGHAI
 from .competition_names import competition_display_name
+from .defaults import DEFAULT_STRATEGY_COMPETITION_ID, DEFAULT_STRATEGY_LOOKBACK_DAYS
 from .strategy_detail_chart import build_market_chart, build_market_overview_chart
 from .strategy_sync import (
     CompetitionInfo,
@@ -53,9 +54,7 @@ EXACT_LEG_STATE_KEY = "strategy_exact_leg_state"
 TOTALS_LEG_STATE_KEY = "strategy_totals_leg_state"
 TOTALS_DISCOVERY_KEY = "strategy_totals_discovery"
 TOTALS_SCOPE_KEY = "strategy_totals_active_scope"
-DEFAULT_STRATEGY_COMPETITION_ID = "10188"
 DEFAULT_STRATEGY_SCORES = ("1-1",)
-DEFAULT_STRATEGY_LOOKBACK_DAYS = 365
 COMPETITION_SELECTION_KEY = "strategy_competitions"
 CUSTOM_DATE_RANGE_KEY = "strategy_custom_date_range"
 CUSTOM_DATE_RANGE_STATE_KEY = "strategy_custom_date_range_value"

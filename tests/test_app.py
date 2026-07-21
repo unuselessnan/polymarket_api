@@ -7,7 +7,8 @@ from streamlit.testing.v1 import AppTest
 import polymarket_dashboard.app as app_module
 from polymarket_dashboard.app import _format_time, _market_rows
 from polymarket_dashboard.history import HistoryFetchResult, HistoryQuality
-from polymarket_dashboard.models import EventGroup, PricePoint
+from polymarket_dashboard.models import EventGroup, PricePoint, ResolvedMatch
+from polymarket_dashboard.strategy_sync import CompetitionInfo
 
 APP_PATH = Path(__file__).parents[1] / "src" / "polymarket_dashboard" / "app.py"
 PROJECT_PATH = Path(__file__).parents[1] / "pyproject.toml"
@@ -184,6 +185,43 @@ def test_strategy_service_has_no_repository_and_uses_direct_history_loader(monke
     assert not hasattr(service, "repository")
     assert service.gamma_client is gamma
     assert service.history_loader is app_module._strategy_history_loader
+
+
+def test_direct_loader_passes_official_catalog_series_to_the_resolver(monkeypatch):
+    root = EventGroup.from_api(
+        {
+            "id": "101",
+            "title": "Premier League match",
+            "gameId": "game-101",
+            "seriesSlug": "premier-league-2026",
+            "series": [{"id": "10188"}],
+            "markets": [],
+        }
+    )
+    captured = {}
+
+    class Service:
+        def load_competitions(self, *, now):
+            return [
+                CompetitionInfo(
+                    "10188", "epl", "Premier League", "epl", None, True, now
+                )
+            ]
+
+    def fake_resolve(reference, client, *, numeric_preference, allowed_series_ids):
+        captured["allowed_series_ids"] = allowed_series_ids
+        return ResolvedMatch(root, "game-101")
+
+    monkeypatch.setattr(app_module, "_strategy_service", lambda: Service())
+    monkeypatch.setattr(app_module, "_gamma_client", lambda: object())
+    monkeypatch.setattr(app_module, "resolve_match_reference", fake_resolve)
+    monkeypatch.setattr(app_module, "discover_related_events", lambda match, client: [])
+
+    match, groups = app_module._load_dashboard("premier-league-2026")
+
+    assert match.root_event.id == "101"
+    assert groups == []
+    assert captured["allowed_series_ids"] == frozenset({"10188"})
 
 
 def test_direct_history_loader_preserves_quality_metadata(monkeypatch):
