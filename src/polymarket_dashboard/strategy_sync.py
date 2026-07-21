@@ -343,11 +343,12 @@ def _effective_finished_time(
     root: EventGroup,
     exact: EventGroup,
     *,
+    refreshed: datetime | None,
     previous: datetime | None,
     ended: bool,
     now: datetime,
 ) -> datetime | None:
-    explicit = exact.finished_time or previous or root.finished_time
+    explicit = refreshed or previous or root.finished_time
     if not ended or root.start_time is None:
         return explicit
     if explicit is not None:
@@ -652,17 +653,26 @@ class StrategyDataService:
                 continue
 
             discovered_matches += 1
-            ended = bool(
-                lifecycle.ended
-                or strategy_group.ended
+            detail_terminal = bool(
+                strategy_group.ended
                 or (strategy_group.closed and strategy_group.finished_time is not None)
+            )
+            prior_terminal = bool(
+                lifecycle.ended
                 or root.ended
                 or (root.closed and root.finished_time is not None)
             )
+            ended = detail_terminal or prior_terminal
+            accept_detail_lifecycle = detail_terminal or not prior_terminal
             open_matches += int(not ended)
             finished_time = _effective_finished_time(
                 root,
                 strategy_group,
+                refreshed=(
+                    strategy_group.finished_time
+                    if accept_detail_lifecycle
+                    else None
+                ),
                 previous=lifecycle.finished_time,
                 ended=ended,
                 now=now,
@@ -887,7 +897,13 @@ class StrategyDataService:
                     kickoff=root.start_time,
                     finished_time=finished_time,
                     final_score=(
-                        strategy_group.score or lifecycle.final_score or root.score
+                        (
+                            strategy_group.score
+                            if accept_detail_lifecycle
+                            else None
+                        )
+                        or lifecycle.final_score
+                        or root.score
                     ),
                     ended=ended,
                     markets=tuple(market_data),
