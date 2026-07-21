@@ -24,3 +24,8 @@
 - Model take profit as a resting maker SELL on the selected outcome token. Round the requested target upward to Gamma's positive official tick; the highest legal order price is `1 - tick`, and targets above it are unreachable. A selected-token Data API `BUY` taker at or above a reachable legal limit is the only execution proof, including for a 100% target.
 - For execution charts, aggregate accepted BUY takers by UTC minute into exact low/high/count/size ranges. Keep missing execution minutes absent and split the range band; never interpolate or forward-fill it.
 - API failures must be visible to the user. Never silently fall back to stale or locally persisted data.
+
+## Integration workflow
+
+- After completing requested changes and passing all required verification, automatically merge the feature branch into local `main` without asking the user to choose an integration option.
+- Preserve unrelated user changes, and do not merge when required checks are failing.
