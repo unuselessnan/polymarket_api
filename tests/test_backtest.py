@@ -52,6 +52,8 @@ def market(
     trades: tuple[TradePoint, ...] = (),
     trades_complete: bool = True,
     min_tick_size: float | None = 0.001,
+    history_expected_minutes: int = 0,
+    history_missing_minutes: int = 0,
 ) -> MarketBacktestData:
     return MarketBacktestData(
         market_id=f"market-{score}",
@@ -65,6 +67,8 @@ def market(
         history_complete=history_complete,
         trades=trades,
         trades_complete=trades_complete,
+        history_expected_minutes=history_expected_minutes,
+        history_missing_minutes=history_missing_minutes,
     )
 
 
@@ -486,6 +490,83 @@ def test_missing_selected_market_buys_the_other_available_score_only():
     assert report.summary.excluded_matches == 0
     assert [leg.market_key for leg in report.matches[0].legs] == ["1-0"]
     assert report.matches[0].invested == pytest.approx(10)
+
+
+def test_market_with_more_than_twenty_percent_missing_history_is_not_bought():
+    selected = match(
+        market(
+            "1-0",
+            (point(-60, 0.10),),
+            settlement=1.0,
+            history_expected_minutes=10,
+            history_missing_minutes=3,
+        ),
+        market(
+            "0-1",
+            (point(-60, 0.20),),
+            settlement=0.0,
+            history_expected_minutes=10,
+            history_missing_minutes=0,
+        ),
+    )
+
+    report = run_backtest([selected], config())
+
+    assert report.summary.valid_matches == 1
+    assert report.summary.excluded_matches == 0
+    result = report.matches[0]
+    assert [leg.market_key for leg in result.legs] == ["0-1"]
+    assert result.invested == pytest.approx(10)
+    by_market = {item.market_key: item for item in report.market_summaries}
+    assert by_market["1-0"].matches == 0
+    assert by_market["0-1"].matches == 1
+
+
+def test_market_with_exactly_twenty_percent_missing_history_is_included():
+    selected = match(
+        market(
+            "1-0",
+            (point(-60, 0.10),),
+            settlement=1.0,
+            history_expected_minutes=10,
+            history_missing_minutes=2,
+        ),
+    )
+
+    report = run_backtest(
+        [selected],
+        config(selected_legs=legs("1-0"), total_match_stake=10),
+    )
+
+    assert report.summary.valid_matches == 1
+    assert [leg.market_key for leg in report.matches[0].legs] == ["1-0"]
+
+
+def test_match_is_excluded_when_all_selected_markets_exceed_missing_threshold():
+    selected = match(
+        market(
+            "1-0",
+            (point(-60, 0.10),),
+            settlement=1.0,
+            history_expected_minutes=10,
+            history_missing_minutes=3,
+        ),
+        market(
+            "0-1",
+            (point(-60, 0.20),),
+            settlement=0.0,
+            history_expected_minutes=10,
+            history_missing_minutes=4,
+        ),
+    )
+
+    report = run_backtest([selected], config())
+
+    assert report.summary.valid_matches == 0
+    assert report.summary.excluded_matches == 1
+    assert "历史分钟缺失超过 20%" in report.exclusions[0].reason
+    assert "1-0" in report.exclusions[0].reason
+    assert "0-1" in report.exclusions[0].reason
 
 
 def test_match_is_excluded_when_none_of_the_selected_markets_exist():

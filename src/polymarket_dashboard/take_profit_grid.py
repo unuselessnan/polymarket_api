@@ -5,7 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import ROUND_FLOOR, Decimal
 
-from .backtest import BacktestConfig, MatchBacktestData, OutcomeLabel
+from .backtest import (
+    BacktestConfig,
+    MatchBacktestData,
+    OutcomeLabel,
+    history_quality_exclusion_reason,
+)
 from .execution_rules import (
     accepted_buy_trades,
     latest_accepted_entry_point,
@@ -79,6 +84,8 @@ def _scenario(
         raise ValueError("官方 outcome 与所选方向不匹配")
     if not market.history_complete:
         raise ValueError("历史数据尚未完整")
+    if reason := history_quality_exclusion_reason(market):
+        raise ValueError(reason)
     if not market.trades_complete:
         raise ValueError("成交历史尚未完整")
     if market.settlement_value not in (0.0, 1.0):

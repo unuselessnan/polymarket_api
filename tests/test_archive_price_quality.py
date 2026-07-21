@@ -210,20 +210,25 @@ def test_malformed_official_timestamps_and_prices_are_rejected(
         assess_price_history([row], window=window)
 
 
-def test_coverage_accepts_exactly_ninety_percent_and_rejects_below_it():
+def test_coverage_accepts_exactly_eighty_percent_and_rejects_below_it():
     window = window_for_minutes(10)
 
     boundary = assess_price_history(
-        rows_for_minutes(10, missing={9}), window=window
+        rows_for_minutes(10, missing={8, 9}), window=window
     )
-    below = assess_price_history(rows_for_minutes(10, missing={8, 9}), window=window)
+    below = assess_price_history(
+        rows_for_minutes(10, missing={7, 8, 9}), window=window
+    )
 
     assert boundary.expected_minutes == 10
-    assert boundary.coverage_ratio == Decimal("0.9")
+    assert boundary.coverage_ratio == Decimal("0.8")
     assert boundary.accepted
-    assert below.coverage_ratio == Decimal("0.8")
+    assert below.coverage_ratio == Decimal("0.7")
     assert not below.accepted
-    assert "coverage_below_minimum" in {reason.code for reason in below.reasons}
+    coverage_reason = next(
+        reason for reason in below.reasons if reason.code == "coverage_below_minimum"
+    )
+    assert coverage_reason.expected == Decimal("0.80")
 
 
 def test_maximum_gap_accepts_five_but_rejects_six_including_trailing_minutes():

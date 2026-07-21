@@ -11,6 +11,7 @@ from typing import Any
 NEUTRAL_PRICES = frozenset(
     {Decimal("0.4995"), Decimal("0.5000"), Decimal("0.5005")}
 )
+MIN_COVERAGE_RATIO = Decimal("0.80")
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,11 +207,11 @@ def assess_price_history(
         for index, point in enumerate(points[1:-1], start=1)
     )
     reasons: list[PriceQualityReason] = []
-    if coverage_ratio < Decimal("0.90"):
+    if coverage_ratio < MIN_COVERAGE_RATIO:
         reasons.append(
             PriceQualityReason(
                 code="coverage_below_minimum",
-                expected=Decimal("0.90"),
+                expected=MIN_COVERAGE_RATIO,
                 actual=coverage_ratio,
             )
         )

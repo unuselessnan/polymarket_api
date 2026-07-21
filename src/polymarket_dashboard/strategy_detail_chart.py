@@ -137,6 +137,20 @@ def _target_annotation(market: MarketBacktestData, leg: LegResult) -> str:
     return f"maker SELL 限价 ${leg.target_price:.4f}"
 
 
+def _minute_line_x(start: datetime, end: datetime) -> tuple[datetime, ...]:
+    if end < start:
+        return (start.astimezone(SHANGHAI),)
+    points: list[datetime] = []
+    current = start
+    while current <= end:
+        points.append(current.astimezone(SHANGHAI))
+        current += timedelta(minutes=1)
+    localized_end = end.astimezone(SHANGHAI)
+    if points[-1] != localized_end:
+        points.append(localized_end)
+    return tuple(points)
+
+
 OVERVIEW_COLORS = (
     "#2563eb",
     "#dc2626",
@@ -433,14 +447,33 @@ def build_market_chart(
         )
     )
 
-    figure.add_hline(
-        y=leg.target_price,
-        line_color="#0f766e",
-        line_dash="dash",
-        line_width=1.5,
-        annotation_text=_target_annotation(market, leg),
-        annotation_position="top left",
+    target_x = _minute_line_x(leg.entry_time, chart_end)
+    target_annotation = _target_annotation(market, leg)
+    figure.add_trace(
+        go.Scatter(
+            x=target_x,
+            y=[leg.target_price] * len(target_x),
+            mode="lines",
+            name="maker SELL 止盈限价",
+            line={"color": "#0f766e", "dash": "dash", "width": 2},
+            hovertemplate=(
+                "maker SELL 止盈限价<br>%{x|%Y-%m-%d %H:%M}<br>"
+                "$%{y:.4f}<br>"
+                f"{target_annotation}<extra></extra>"
+            ),
+            showlegend=not compact,
+        )
     )
+    if not compact:
+        figure.add_annotation(
+            x=target_x[0],
+            y=leg.target_price,
+            text=target_annotation,
+            showarrow=False,
+            xanchor="left",
+            yanchor="bottom",
+            font={"color": "#0f766e", "size": 11},
+        )
     if leg.entry_time <= kickoff <= chart_end:
         figure.add_vline(
             x=kickoff.astimezone(SHANGHAI).timestamp() * 1000,
@@ -487,7 +520,9 @@ def build_market_chart(
         ),
         paper_bgcolor="#ffffff",
         plot_bgcolor="#ffffff",
-        hovermode="closest",
+        hovermode="x unified",
+        hoverdistance=100,
+        spikedistance=-1,
         dragmode="pan" if compact else "zoom",
         showlegend=not compact,
         xaxis={
@@ -497,6 +532,11 @@ def build_market_chart(
                 chart_end.astimezone(SHANGHAI),
             ],
             "gridcolor": "#f1f5f9",
+            "showspikes": True,
+            "spikemode": "across",
+            "spikesnap": "cursor",
+            "spikethickness": 1,
+            "spikecolor": "#94a3b8",
         },
         yaxis={
             "title": "单价（$）",
