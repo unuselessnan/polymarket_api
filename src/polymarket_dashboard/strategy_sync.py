@@ -156,6 +156,8 @@ class SyncReport:
     missing_minutes: int = 0
     failed_matches: int = 0
     match_failures: tuple[str, ...] = ()
+    archive_matches: int = 0
+    official_api_matches: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -731,6 +733,7 @@ class StrategyDataService:
         missing_minutes = 0
         open_matches = 0
         used_strategy_ids: set[str] = set()
+        archive_source = archive_result.source if archive_result is not None else None
 
         for root in roots:
             strategy_group = next(
@@ -740,11 +743,14 @@ class StrategyDataService:
             if strategy_group is None or root.start_time is None:
                 continue
             used_strategy_ids.add(strategy_group.id)
+            detail_action = {
+                "archive": "正在读取本地归档盘口",
+                "official_api": "正在处理新收集的官方盘口",
+            }.get(archive_source, "正在获取官方盘口详情")
             _report_progress(
                 progress,
                 "match_detail",
-                f"第 {match_index} / {match_total} 场（{root.title}）："
-                "正在获取官方盘口详情",
+                f"第 {match_index} / {match_total} 场（{root.title}）：{detail_action}",
                 match_index=match_index,
                 match_total=match_total,
             )
@@ -840,10 +846,17 @@ class StrategyDataService:
 
             if history_series:
                 history_end = max(target for target, _complete in history_targets.values())
+                history_action = (
+                    "正在读取本地归档中的"
+                    if archive_source == "archive"
+                    else "正在处理新收集的"
+                    if archive_source == "official_api"
+                    else "正在拉取"
+                )
                 _report_progress(
                     progress,
                     "price_history",
-                    f"第 {match_index} / {match_total} 场（{root.title}）：正在拉取 "
+                    f"第 {match_index} / {match_total} 场（{root.title}）：{history_action} "
                     f"{len(history_series)} 个盘口的 CLOB 价格历史",
                     match_index=match_index,
                     match_total=match_total,
@@ -877,10 +890,17 @@ class StrategyDataService:
 
             trade_end = finished_time if ended else now
             if series and trade_end is not None and trade_end > window_start:
+                trade_action = (
+                    "正在读取本地归档中的"
+                    if archive_source == "archive"
+                    else "正在处理新收集的"
+                    if archive_source == "official_api"
+                    else "正在拉取"
+                )
                 _report_progress(
                     progress,
                     "trade_history",
-                    f"第 {match_index} / {match_total} 场（{root.title}）：正在拉取 "
+                    f"第 {match_index} / {match_total} 场（{root.title}）：{trade_action} "
                     f"{len(series)} 个盘口的 Data API 成交",
                     match_index=match_index,
                     match_total=match_total,
@@ -1059,6 +1079,12 @@ class StrategyDataService:
             rejected_neutral_points=rejected_neutral_points,
             expected_minutes=expected_minutes,
             missing_minutes=missing_minutes,
+            archive_matches=(
+                updated_matches if archive_source == "archive" else 0
+            ),
+            official_api_matches=(
+                updated_matches if archive_source != "archive" else 0
+            ),
         )
         dataset = StrategyDataset(
             scope_key=sync_scope_key(config),
@@ -1204,6 +1230,10 @@ class StrategyDataService:
                 for failure in item.match_failures
             )
             + match_failures,
+            archive_matches=sum(item.archive_matches for item in reports),
+            official_api_matches=sum(
+                item.official_api_matches for item in reports
+            ),
         )
 
     @staticmethod

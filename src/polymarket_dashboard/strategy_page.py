@@ -288,8 +288,16 @@ def _sync_caption(report: SyncReport) -> str:
         if report.expected_minutes
         else 0.0
     )
+    if report.archive_matches or report.official_api_matches:
+        source_caption = (
+            f"已验证数据 {report.discovered_matches} 场"
+            f"（本地归档 {report.archive_matches} 场，"
+            f"官方 API {report.official_api_matches} 场）"
+        )
+    else:
+        source_caption = f"官方 API 直取 {report.discovered_matches} 场"
     return (
-        f"官方 API 直取 {report.discovered_matches} 场 · "
+        f"{source_caption} · "
         f"有效价格 {report.downloaded_price_points:,} 点 · "
         f"市场原始成交 {report.raw_trade_rows:,} · "
         f"所选 token {report.selected_token_trade_rows:,} · "

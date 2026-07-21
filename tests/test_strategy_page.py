@@ -49,6 +49,22 @@ def test_sync_messages_surface_excluded_match_failures():
     assert "不会回退或参与回测" in message
 
 
+def test_sync_caption_identifies_local_archive_matches():
+    report = SyncReport(
+        discovered_matches=45,
+        updated_matches=45,
+        downloaded_price_points=7413,
+        failed_tokens=0,
+        failed_batches=0,
+        archive_matches=45,
+        official_api_matches=0,
+    )
+
+    assert _sync_caption(report).startswith(
+        "已验证数据 45 场（本地归档 45 场，官方 API 0 场）"
+    )
+
+
 def test_take_profit_grid_figure_has_requested_axes_and_one_trace_per_score():
     from polymarket_dashboard.strategy_page import _take_profit_grid_figure
     from polymarket_dashboard.take_profit_grid import (
