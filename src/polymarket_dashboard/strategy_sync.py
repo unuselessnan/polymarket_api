@@ -136,12 +136,20 @@ class CompetitionInfo:
 
 
 @dataclass(frozen=True, slots=True)
+class _MatchLifecycle:
+    ended: bool = False
+    finished_time: datetime | None = None
+    final_score: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class _MatchSyncJob:
     match_index: int
     match_total: int
     root: EventGroup
     strategy_group: EventGroup
     competition: CompetitionInfo | None
+    lifecycle: _MatchLifecycle
 
 
 @dataclass(frozen=True, slots=True)
@@ -335,12 +343,13 @@ def _effective_finished_time(
     root: EventGroup,
     exact: EventGroup,
     *,
+    previous: datetime | None,
     ended: bool,
     now: datetime,
 ) -> datetime | None:
+    explicit = exact.finished_time or previous or root.finished_time
     if not ended or root.start_time is None:
-        return root.finished_time
-    explicit = exact.finished_time or root.finished_time
+        return explicit
     if explicit is not None:
         return explicit
 
@@ -391,6 +400,7 @@ class StrategyDataService:
             tuple[tuple[str, ...], datetime | None, datetime | None],
             tuple[EventGroup, ...],
         ] = {}
+        self._match_lifecycles: dict[str, _MatchLifecycle] = {}
 
     def _load_event_groups(
         self,
@@ -582,6 +592,7 @@ class StrategyDataService:
         competitions: dict[str, CompetitionInfo],
         match_index: int,
         match_total: int,
+        lifecycle: _MatchLifecycle,
         progress: ProgressCallback | None = None,
     ) -> StrategyDataset:
         """Fetch one pre-associated match without mutating shared sync state."""
@@ -642,7 +653,8 @@ class StrategyDataService:
 
             discovered_matches += 1
             ended = bool(
-                strategy_group.ended
+                lifecycle.ended
+                or strategy_group.ended
                 or (strategy_group.closed and strategy_group.finished_time is not None)
                 or root.ended
                 or (root.closed and root.finished_time is not None)
@@ -651,6 +663,7 @@ class StrategyDataService:
             finished_time = _effective_finished_time(
                 root,
                 strategy_group,
+                previous=lifecycle.finished_time,
                 ended=ended,
                 now=now,
             )
@@ -873,7 +886,9 @@ class StrategyDataService:
                     title=root.title,
                     kickoff=root.start_time,
                     finished_time=finished_time,
-                    final_score=strategy_group.score or root.score,
+                    final_score=(
+                        strategy_group.score or lifecycle.final_score or root.score
+                    ),
                     ended=ended,
                     markets=tuple(market_data),
                 )
@@ -949,6 +964,7 @@ class StrategyDataService:
             competitions=competitions,
             match_index=job.match_index,
             match_total=job.match_total,
+            lifecycle=job.lifecycle,
             progress=queue_stage,
         )
         return _MatchSyncResult(
@@ -1064,6 +1080,9 @@ class StrategyDataService:
                     root=root,
                     strategy_group=strategy_group,
                     competition=competition,
+                    lifecycle=self._match_lifecycles.get(
+                        root.id, _MatchLifecycle()
+                    ),
                 )
             )
 
@@ -1116,6 +1135,14 @@ class StrategyDataService:
                     )
 
         results.sort(key=lambda item: item.match_index)
+        for result in results:
+            if result.match is None:
+                continue
+            self._match_lifecycles[result.match.match_id] = _MatchLifecycle(
+                ended=result.match.ended,
+                finished_time=result.match.finished_time,
+                final_score=result.match.final_score,
+            )
         report = self._merge_reports(results)
         dataset = StrategyDataset(
             scope_key=sync_scope_key(config),
