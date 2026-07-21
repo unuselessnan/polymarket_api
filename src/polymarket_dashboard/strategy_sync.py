@@ -1161,7 +1161,10 @@ class StrategyDataService:
     ) -> SyncReport:
         reports = [result.report for result in results]
         return SyncReport(
-            discovered_matches=sum(item.discovered_matches for item in reports),
+            discovered_matches=(
+                sum(item.discovered_matches for item in reports)
+                + len(match_failures)
+            ),
             updated_matches=sum(item.updated_matches for item in reports),
             downloaded_price_points=sum(
                 item.downloaded_price_points for item in reports

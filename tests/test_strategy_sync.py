@@ -1081,6 +1081,8 @@ def test_terminal_archive_collection_failure_excludes_only_failed_match():
     dataset = service.fetch_dataset(selected, now=NOW, progress=progress.append)
 
     assert [match.match_id for match in dataset.matches] == ["root-2"]
+    assert dataset.report.discovered_matches == 2
+    assert dataset.report.updated_matches == 1
     assert dataset.report.failed_matches == 1
     assert dataset.report.match_failures == (
         "Home 1 vs. Away 1：trade API unavailable",
