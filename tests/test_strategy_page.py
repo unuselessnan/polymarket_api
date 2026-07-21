@@ -483,6 +483,17 @@ render_strategy_page(FailingService(), now_provider=lambda: now)
 
     assert not app.exception
     assert app.error
+    statuses = app.get("status")
+    assert statuses
+    assert statuses[0].state == "error"
+    assert statuses[0].label == "同步失败，请展开查看最后阶段"
+    assert statuses[0].proto.expanded is False
+    assert any(
+        "同步失败：RuntimeError: temporary API failure" in child.value
+        for child in statuses[0].children.values()
+    )
+    diagnostics = _by_label(app.expander, "最近一次同步诊断（仅当前会话）")
+    assert diagnostics.proto.expanded is False
     assert "strategy_auto_scope::exact_score" in app.session_state
     assert app.session_state["strategy_last_auto_sync::exact_score"] is not None
     assert "strategy_dataset::exact_score" not in app.session_state
@@ -602,10 +613,15 @@ def test_strategy_page_renders_live_sync_diagnostics():
     assert statuses
     assert statuses[0].state == "complete"
     assert statuses[0].label == "同步完成，共处理 1 场比赛"
+    assert statuses[0].proto.expanded is False
     assert app.get("progress")
     assert any(
         "第 1 / 1 场：正在获取官方盘口详情" in item.value
         for item in app.markdown
+    )
+    assert any(
+        "第 1 / 1 场：正在获取官方盘口详情" in child.value
+        for child in statuses[0].children.values()
     )
 
 

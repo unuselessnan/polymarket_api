@@ -1030,7 +1030,7 @@ def render_strategy_page(
                 "请完成赛事、日期、官方盘口扫描和盘口腿选择，并提供有效预算。"
             )
         else:
-            sync_status = st.status("准备从 Polymarket 官方 API 同步…", expanded=True)
+            sync_status = st.status("准备从 Polymarket 官方 API 同步…", expanded=False)
             progress_bar = st.progress(0.0, text="准备同步")
             diagnostic_lines: list[str] = []
             completed_match_count = 0
@@ -1046,7 +1046,7 @@ def render_strategy_page(
                     completed_matches=completed_match_count,
                 )
                 progress_bar.progress(progress_value, text=event.message)
-                sync_status.update(label=event.message, state="running", expanded=True)
+                sync_status.update(label=event.message, state="running", expanded=False)
                 sync_status.write(diagnostic_lines[-1])
 
             try:
@@ -1088,8 +1088,9 @@ def render_strategy_page(
                 sync_status.update(
                     label="同步失败，请展开查看最后阶段",
                     state="error",
-                    expanded=True,
+                    expanded=False,
                 )
+                sync_status.write(diagnostic_lines[-1])
                 st.session_state.pop(dataset_state_key, None)
                 st.session_state.pop(report_state_key, None)
                 st.session_state.pop(auto_error_state_key, None)
