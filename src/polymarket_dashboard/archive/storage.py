@@ -841,23 +841,46 @@ def _read_catalog_file(path: Path) -> pa.Table:
     return table
 
 
+@dataclass(frozen=True, slots=True, init=False)
+class VerifiedPartitionReader:
+    """Read multiple tables after one complete partition verification."""
+
+    path: Path
+    manifest: Mapping[str, Any]
+    verification: PartitionVerification
+
+    @classmethod
+    def open(cls, partition: str | os.PathLike[str]) -> VerifiedPartitionReader:
+        path = Path(partition)
+        if any(part.casefold() == ".staging" for part in path.parts):
+            raise PartitionIntegrityError("staging_partitions_are_not_readable")
+        verification = verify_match_partition(path)
+        if not verification.valid or verification.manifest is None:
+            codes = ",".join(issue.code for issue in verification.issues)
+            raise PartitionIntegrityError(f"partition_invalid:{codes}")
+        reader = object.__new__(cls)
+        object.__setattr__(reader, "path", path)
+        object.__setattr__(reader, "manifest", verification.manifest)
+        object.__setattr__(reader, "verification", verification)
+        return reader
+
+    def read_table(self, table_name: str) -> pa.Table:
+        if any(part.casefold() == ".staging" for part in self.path.parts):
+            raise PartitionIntegrityError("staging_partitions_are_not_readable")
+        if table_name not in _PARQUET_TABLES:
+            raise ValueError(f"unknown_partition_table:{table_name}")
+        with closing(pq.ParquetFile(self.path / f"{table_name}.parquet")) as parquet_file:
+            table = parquet_file.read()
+        if not table.schema.equals(ALL_SCHEMAS[table_name], check_metadata=True):
+            raise PartitionIntegrityError(f"partition_schema_mismatch:{table_name}")
+        return table
+
+
 def read_verified_table(
     partition: str | os.PathLike[str], table_name: str
 ) -> pa.Table:
     """Read one named table only from a complete checksum-valid formal partition."""
-    partition = Path(partition)
-    if any(part.casefold() == ".staging" for part in partition.parts):
-        raise PartitionIntegrityError("staging_partitions_are_not_readable")
-    if table_name not in _PARQUET_TABLES:
-        raise ValueError(f"unknown_partition_table:{table_name}")
-    verification = verify_match_partition(partition)
-    if not verification.valid:
-        codes = ",".join(issue.code for issue in verification.issues)
-        raise PartitionIntegrityError(f"partition_invalid:{codes}")
-    table = pq.ParquetFile(partition / f"{table_name}.parquet").read()
-    if not table.schema.equals(ALL_SCHEMAS[table_name], check_metadata=True):
-        raise PartitionIntegrityError(f"partition_schema_mismatch:{table_name}")
-    return table
+    return VerifiedPartitionReader.open(partition).read_table(table_name)
 
 
 def _catalog_row_matches_manifest(row: Mapping[str, Any], manifest: Mapping[str, Any]) -> bool:
@@ -947,6 +970,7 @@ __all__ = [
     "PartitionVerification",
     "PartitionWriteResult",
     "RejectionRecord",
+    "VerifiedPartitionReader",
     "VerificationIssue",
     "append_audit_rejections",
     "append_rejections",

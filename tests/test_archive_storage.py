@@ -9,6 +9,7 @@ from decimal import Decimal
 import pyarrow.parquet as pq
 import pytest
 
+import polymarket_dashboard.archive.storage as archive_storage
 from polymarket_dashboard.archive.schemas import ALL_SCHEMAS, CATALOG_SCHEMA, SCHEMA_VERSION
 from polymarket_dashboard.archive.storage import (
     ArchiveReader,
@@ -455,3 +456,33 @@ def test_verified_reader_refuses_corrupt_incomplete_and_staging_partitions(tmp_p
         reader.read_table("epl", 2026, "event-123", "prices")
     with pytest.raises(PartitionIntegrityError, match="catalog_partition_invalid"):
         reader.list_catalog()
+
+
+def test_verified_partition_reader_verifies_once_for_multiple_table_reads(
+    tmp_path, monkeypatch
+):
+    partition = write_match_partition(tmp_path, sample_data()).path
+    verify_calls = 0
+    original_verify = archive_storage.verify_match_partition
+
+    def counting_verify(path):
+        nonlocal verify_calls
+        verify_calls += 1
+        return original_verify(path)
+
+    monkeypatch.setattr(archive_storage, "verify_match_partition", counting_verify)
+
+    reader = archive_storage.VerifiedPartitionReader.open(partition)
+
+    assert reader.read_table("match").num_rows == 1
+    assert reader.read_table("prices").num_rows == 1
+    assert verify_calls == 1
+
+
+def test_verified_partition_reader_rejects_tampered_partition_when_opened(tmp_path):
+    partition = write_match_partition(tmp_path, sample_data()).path
+    with (partition / "prices.parquet").open("ab") as stream:
+        stream.write(b"tampered")
+
+    with pytest.raises(PartitionIntegrityError, match="partition_invalid"):
+        archive_storage.VerifiedPartitionReader.open(partition)
