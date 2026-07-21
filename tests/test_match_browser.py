@@ -121,7 +121,6 @@ def test_search_matches_uses_official_bounds_filters_deduplicates_and_sorts():
             event_payload("non-moneyline", market_types=("totals",)),
             event_payload("no-start", start_time=None),
             event_payload("no-game", game_id=None),
-            event_payload("not-soccer", series_slug="basketball-nba"),
         ]
     )
 
@@ -136,7 +135,7 @@ def test_search_matches_uses_official_bounds_filters_deduplicates_and_sorts():
     ]
     assert result.scope_key == "competition-1:2026-07-01:2026-07-03"
     assert [match.id for match in result.matches] == ["later", "a-event", "b-event"]
-    assert result.ignored_events == 6
+    assert result.ignored_events == 5
 
 
 def test_search_matches_uses_event_id_as_deterministic_duplicate_tiebreaker():
@@ -151,6 +150,36 @@ def test_search_matches_uses_event_id_as_deterministic_duplicate_tiebreaker():
 
     assert [match.id for match in result.matches] == ["a-event"]
     assert result.ignored_events == 1
+
+
+def test_search_matches_accepts_official_soccer_series_without_soccer_prefix():
+    client = FakeGammaClient(
+        search_events=[event_payload("100", series_slug="premier-league-2026")]
+    )
+
+    result = search_matches(
+        client,
+        MatchSearchScope("1", date(2026, 7, 1), date(2026, 7, 1)),
+    )
+
+    assert [match.id for match in result.matches] == ["100"]
+    assert result.ignored_events == 0
+
+
+def test_search_matches_sorts_equal_kickoffs_by_nonnumeric_event_id_ascending():
+    client = FakeGammaClient(
+        search_events=[
+            event_payload("z-event", game_id="game-z"),
+            event_payload("a-event", game_id="game-a"),
+        ]
+    )
+
+    result = search_matches(
+        client,
+        MatchSearchScope("1", date(2026, 7, 1), date(2026, 7, 1)),
+    )
+
+    assert [match.id for match in result.matches] == ["a-event", "z-event"]
 
 
 def test_search_matches_counts_malformed_payload_as_ignored_and_propagates_api_errors():
@@ -221,12 +250,24 @@ def test_load_match_detail_refreshes_root_and_discovers_related_event_groups():
     assert client.related_calls == [("100", False), ("100", True)]
 
 
+def test_load_match_detail_accepts_official_soccer_series_without_soccer_prefix():
+    refreshed = event_payload("100", series_slug="premier-league-2026")
+    client = FakeGammaClient(
+        events_by_id={"100": refreshed},
+        game_events={"game-1": [refreshed]},
+    )
+
+    match, groups = load_match_detail(client, "100", "game-1")
+
+    assert match.root_event.series_slug == "premier-league-2026"
+    assert [group.id for group in groups] == ["100"]
+
+
 @pytest.mark.parametrize(
     ("payload", "expected_game_id", "message"),
     [
         (None, "game-1", "no data"),
         (event_payload("root", market_types=("totals",)), "game-1", "moneyline"),
-        (event_payload("root", series_slug="basketball-nba"), "game-1", "soccer"),
         (event_payload("root", game_id=None), "game-1", "gameId"),
         (event_payload("root", game_id="different"), "game-1", "gameId"),
     ],

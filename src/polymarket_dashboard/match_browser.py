@@ -72,7 +72,6 @@ def _is_match_root(event: EventGroup) -> bool:
         event.has_market_type("moneyline")
         and event.start_time is not None
         and bool(event.game_id)
-        and event.series_slug.startswith("soccer-")
     )
 
 
@@ -116,9 +115,9 @@ def search_matches(
         if _is_preferred(event, existing):
             by_game_id[event.game_id] = event
 
-    matches = tuple(
-        sorted(by_game_id.values(), key=lambda event: event.start_time, reverse=True)
-    )
+    ordered_matches = sorted(by_game_id.values(), key=lambda event: event.id)
+    ordered_matches.sort(key=lambda event: event.start_time, reverse=True)
+    matches = tuple(ordered_matches)
     return MatchSearchResult(
         scope_key=match_search_scope_key(scope),
         matches=matches,
@@ -159,8 +158,6 @@ def load_match_detail(
 
     if not root_event.has_market_type("moneyline"):
         raise ValueError(f"Gamma event detail {event_id} has no moneyline markets")
-    if not root_event.series_slug.startswith("soccer-"):
-        raise ValueError(f"Gamma event detail {event_id} is not a soccer event")
     if not root_event.game_id or root_event.game_id != expected_game_id:
         raise ValueError(f"Gamma event detail {event_id} has an unexpected gameId")
 
