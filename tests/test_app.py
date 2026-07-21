@@ -215,22 +215,28 @@ def test_direct_history_loader_preserves_quality_metadata(monkeypatch):
     assert result.quality["token"].rejected_neutral_points == 3
 
 
-def test_app_initial_state_and_blank_reference_error():
-    app = AppTest.from_file(str(APP_PATH), default_timeout=10).run()
+def test_app_initial_state_uses_the_competition_date_browser_without_a_search():
+    script = r'''
+from datetime import UTC, datetime
+import polymarket_dashboard.app as app_module
+from polymarket_dashboard.strategy_sync import CompetitionInfo
+
+class Service:
+    def load_competitions(self, *, now):
+        return [CompetitionInfo("10188", "epl", "Premier League", "epl", None, True, now)]
+
+app_module._strategy_service = lambda: Service()
+app_module._gamma_client = lambda: object()
+app_module.main()
+'''
+    app = AppTest.from_string(script, default_timeout=10).run()
 
     assert not app.exception
     assert app.radio[0].label == "功能页"
     assert app.radio[0].options == ["单场盘口", "策略回测"]
-    assert app.text_input[0].label == "比赛标识"
-    assert app.text_input[0].value == "90086997"
-    assert app.button[0].label == "加载比赛"
-
-    app.text_input[0].set_value("")
-    app.button[0].click()
-    app.run()
-
-    assert not app.exception
-    assert "请输入" in app.error[0].value
+    assert app.selectbox[0].label == "赛事"
+    assert app.date_input[0].label == "日期范围"
+    assert app.button[0].label == "查询比赛"
 
 
 def test_render_dashboard_exposes_group_market_and_selection_controls():
