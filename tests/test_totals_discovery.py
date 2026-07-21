@@ -80,12 +80,14 @@ class FakeGammaClient:
     def __init__(self, events: list[dict]):
         self.events = events
         self.details = {str(event["id"]): event for event in events}
+        self.event_calls = []
         self.detail_calls: list[str] = []
 
     def list_events_by_series(self, series_ids, *, start_time_min, start_time_max):
         assert series_ids == ["10188"]
         assert start_time_min is not None
         assert start_time_max is not None
+        self.event_calls.append((series_ids, start_time_min, start_time_max))
         return deepcopy(self.events)
 
     def get_event_by_id(self, event_id):
@@ -302,3 +304,25 @@ def test_totals_sync_uses_selected_official_outcome_tokens_and_labels():
         1.0,
         0.0,
     ]
+
+
+def test_totals_discovery_and_sync_share_event_group_cache():
+    events = [
+        root("root-1", "game-1", "Home vs. Away", KICKOFF),
+        totals_group("totals-1", "game-1", "Home vs. Away", KICKOFF, (2.5,)),
+    ]
+    gamma = FakeGammaClient(events)
+    service = StrategyDataService(gamma, empty_history, empty_trades)
+    selected = BacktestConfig(
+        competition_ids=("10188",),
+        date_mode="custom",
+        start_date=date(2026, 7, 1),
+        end_date=date(2026, 7, 31),
+        strategy_kind="totals",
+        selected_legs=(StrategyLegConfig("2.5", "O/U 2.5", "Over", 300.0),),
+    )
+
+    service.discover_totals(scope(), now=NOW)
+    service.fetch_dataset(selected, now=NOW)
+
+    assert len(gamma.event_calls) == 1

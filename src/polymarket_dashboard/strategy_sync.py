@@ -385,6 +385,33 @@ class StrategyDataService:
         self.trade_loader = trade_loader
         self.max_workers = max_workers
         self._competition_catalog: list[CompetitionInfo] = []
+        self._event_group_cache: dict[
+            tuple[tuple[str, ...], datetime | None, datetime | None],
+            tuple[EventGroup, ...],
+        ] = {}
+
+    def _load_event_groups(
+        self,
+        competition_ids: tuple[str, ...],
+        *,
+        start_time: datetime | None,
+        end_time: datetime | None,
+    ) -> tuple[tuple[EventGroup, ...], bool]:
+        """Load immutable event groups for a scope, reusing this session's cache."""
+        normalized_competitions = tuple(sorted(competition_ids))
+        cache_key = (normalized_competitions, start_time, end_time)
+        cached = self._event_group_cache.get(cache_key)
+        if cached is not None:
+            return cached, True
+
+        payloads = self.gamma_client.list_events_by_series(
+            list(normalized_competitions),
+            start_time_min=start_time,
+            start_time_max=end_time,
+        )
+        groups = tuple(EventGroup.from_api(payload) for payload in payloads)
+        self._event_group_cache[cache_key] = groups
+        return groups, False
 
     def discover_totals(
         self,
@@ -395,12 +422,11 @@ class StrategyDataService:
         """Discover official full-match totals lines without fetching histories."""
         del now  # The API scope is fully determined by competitions and dates.
         start_time, end_time = _date_bounds(scope)
-        payloads = self.gamma_client.list_events_by_series(
-            list(scope.competition_ids),
-            start_time_min=start_time,
-            start_time_max=end_time,
+        groups, _cache_hit = self._load_event_groups(
+            scope.competition_ids,
+            start_time=start_time,
+            end_time=end_time,
         )
-        groups = [EventGroup.from_api(payload) for payload in payloads]
         roots = [
             group
             for group in groups
@@ -986,16 +1012,17 @@ class StrategyDataService:
         """Fetch independent matches concurrently and aggregate on this thread."""
         start_time, end_time = _date_bounds(config)
         _report_progress(progress, "catalog", "正在获取 Gamma 比赛列表…")
-        payloads = self.gamma_client.list_events_by_series(
-            list(config.competition_ids),
-            start_time_min=start_time,
-            start_time_max=end_time,
+        groups, cache_hit = self._load_event_groups(
+            config.competition_ids,
+            start_time=start_time,
+            end_time=end_time,
         )
+        if cache_hit:
+            _report_progress(progress, "catalog", "正在复用当前会话赛事列表…")
         competitions = {
             competition.series_id: competition
             for competition in self.load_competitions(now=now)
         }
-        groups = [EventGroup.from_api(payload) for payload in payloads]
         roots = [group for group in groups if group.has_market_type("moneyline")]
         market_type = _strategy_market_type(config)
         strategy_groups = [

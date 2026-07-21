@@ -36,6 +36,7 @@ class FakeGammaClient:
     def __init__(self):
         self.metadata_calls = 0
         self.event_calls = []
+        self.event_failures = []
         self.event_detail_calls = []
         self.event_details = {}
         self.events = []
@@ -68,6 +69,8 @@ class FakeGammaClient:
 
     def list_events_by_series(self, series_ids, *, start_time_min, start_time_max):
         self.event_calls.append((series_ids, start_time_min, start_time_max))
+        if self.event_failures:
+            raise self.event_failures.pop(0)
         return self.events
 
     def get_event_by_id(self, event_id):
@@ -323,9 +326,123 @@ def test_fetch_dataset_reads_everything_directly_without_a_repository():
     assert len(history.calls) == 2
     assert len(trades.calls) == 2
     assert gamma.event_detail_calls == ["636345", "636345"]
+    assert len(gamma.event_calls) == 1
     assert [market.prices for market in second.matches[0].markets] == [
         market.prices for market in first.matches[0].markets
     ]
+
+
+def test_fetch_dataset_reuses_cached_event_groups_and_reports_cache_hit():
+    gamma = FakeGammaClient()
+    gamma.events = event_payloads()
+    service = StrategyDataService(gamma, empty_history, empty_trades)
+    selected = BacktestConfig(
+        competition_ids=("10188",),
+        date_mode="custom",
+        start_date=date(2026, 7, 1),
+        end_date=date(2026, 7, 31),
+    )
+    progress: list[SyncProgressEvent] = []
+
+    service.fetch_dataset(selected, now=NOW, progress=progress.append)
+    service.fetch_dataset(selected, now=NOW, progress=progress.append)
+
+    assert len(gamma.event_calls) == 1
+    assert any(
+        event.phase == "catalog" and event.message == "正在复用当前会话赛事列表…"
+        for event in progress
+    )
+
+
+def test_fetch_dataset_event_cache_isolated_by_bounds_and_competitions():
+    gamma = FakeGammaClient()
+    gamma.events = event_payloads()
+    service = StrategyDataService(gamma, empty_history, empty_trades)
+    base = BacktestConfig(
+        competition_ids=("10188",),
+        date_mode="custom",
+        start_date=date(2026, 7, 1),
+        end_date=date(2026, 7, 31),
+    )
+    changed_bounds = BacktestConfig(
+        competition_ids=("10188",),
+        date_mode="custom",
+        start_date=date(2026, 7, 2),
+        end_date=date(2026, 7, 31),
+    )
+    changed_competitions = BacktestConfig(
+        competition_ids=("10345",),
+        date_mode="custom",
+        start_date=date(2026, 7, 1),
+        end_date=date(2026, 7, 31),
+    )
+
+    service.fetch_dataset(base, now=NOW)
+    service.fetch_dataset(changed_bounds, now=NOW)
+    service.fetch_dataset(changed_competitions, now=NOW)
+
+    assert len(gamma.event_calls) == 3
+
+
+def test_fetch_dataset_event_cache_normalizes_competition_id_order():
+    gamma = FakeGammaClient()
+    gamma.events = event_payloads()
+    service = StrategyDataService(gamma, empty_history, empty_trades)
+    first = BacktestConfig(
+        competition_ids=("10188", "10345"),
+        date_mode="custom",
+        start_date=date(2026, 7, 1),
+        end_date=date(2026, 7, 31),
+    )
+    second = BacktestConfig(
+        competition_ids=("10345", "10188"),
+        date_mode="custom",
+        start_date=date(2026, 7, 1),
+        end_date=date(2026, 7, 31),
+    )
+
+    service.fetch_dataset(first, now=NOW)
+    service.fetch_dataset(second, now=NOW)
+
+    assert len(gamma.event_calls) == 1
+
+
+def test_fetch_dataset_does_not_cache_list_api_failure():
+    gamma = FakeGammaClient()
+    gamma.events = event_payloads()
+    gamma.event_failures = [RuntimeError("Gamma unavailable")]
+    service = StrategyDataService(gamma, empty_history, empty_trades)
+    selected = BacktestConfig(
+        competition_ids=("10188",),
+        date_mode="custom",
+        start_date=date(2026, 7, 1),
+        end_date=date(2026, 7, 31),
+    )
+
+    with pytest.raises(RuntimeError, match="Gamma unavailable"):
+        service.fetch_dataset(selected, now=NOW)
+    service.fetch_dataset(selected, now=NOW)
+
+    assert len(gamma.event_calls) == 2
+
+
+def test_fetch_dataset_does_not_cache_event_parsing_failure():
+    gamma = FakeGammaClient()
+    gamma.events = [{}]
+    service = StrategyDataService(gamma, empty_history, empty_trades)
+    selected = BacktestConfig(
+        competition_ids=("10188",),
+        date_mode="custom",
+        start_date=date(2026, 7, 1),
+        end_date=date(2026, 7, 31),
+    )
+
+    with pytest.raises(KeyError, match="id"):
+        service.fetch_dataset(selected, now=NOW)
+    gamma.events = event_payloads()
+    service.fetch_dataset(selected, now=NOW)
+
+    assert len(gamma.event_calls) == 2
 
 
 def test_fetch_dataset_reports_live_match_sync_stages():
