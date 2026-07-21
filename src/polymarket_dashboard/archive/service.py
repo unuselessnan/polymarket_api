@@ -362,8 +362,22 @@ class MatchArchiveService:
                         restored = True
                         rebuild_catalog(self.root)
                 except BaseException as restore_error:
-                    if restored and retired_root.exists():
-                        shutil.rmtree(retired_root)
+                    if restored:
+                        catalog_tracks_target = False
+                        try:
+                            relative_target = target.relative_to(self.root).as_posix()
+                            catalog_tracks_target = any(
+                                row["relative_path"] == relative_target
+                                for row in read_verified_catalog(self.root).to_pylist()
+                            )
+                        except PartitionIntegrityError:
+                            pass
+                        if not catalog_tracks_target:
+                            (self.root / "catalog" / "matches.parquet").unlink(
+                                missing_ok=True
+                            )
+                        if retired_root.exists():
+                            shutil.rmtree(retired_root)
                     raise restore_error from error
                 if retired_root.exists():
                     shutil.rmtree(retired_root)

@@ -282,6 +282,52 @@ def test_retirement_failure_after_catalog_publish_restores_catalog_row(
     assert read_verified_catalog(tmp_path).num_rows == 1
 
 
+def test_compensating_catalog_failure_invalidates_catalog_for_find_self_heal(
+    tmp_path, monkeypatch
+):
+    service = MatchArchiveService(RecordingClob(), RecordingData(), root=tmp_path)
+    match, groups = match_data()
+    initial = service.load_or_collect(
+        "epl", match, groups, now=KICKOFF + timedelta(hours=1)
+    )
+    service.price_client = RecordingClob(all_empty=True)
+    original_rebuild = service_module.rebuild_catalog
+    rebuild_calls = 0
+
+    def split_failure_rebuild(root):
+        nonlocal rebuild_calls
+        rebuild_calls += 1
+        if rebuild_calls == 1:
+            original_rebuild(root)
+            raise OSError("injected failure after removal publish")
+        raise OSError("injected compensating rebuild failure")
+
+    monkeypatch.setattr(service_module, "rebuild_catalog", split_failure_rebuild)
+
+    with pytest.raises(
+        ArchiveCollectionError,
+        match="local archive retirement failed: injected compensating rebuild failure",
+    ):
+        service.load_or_collect(
+            "epl",
+            match,
+            groups,
+            now=KICKOFF + timedelta(hours=2),
+            refresh=True,
+        )
+
+    restored = service.load_complete("epl", 2026, "event-123")
+    assert initial is not None and restored is not None
+    assert verify_match_partition(restored.path).valid
+    assert not (tmp_path / "catalog" / "matches.parquet").exists()
+
+    monkeypatch.setattr(service_module, "rebuild_catalog", original_rebuild)
+    found = service.find_complete("numeric", "event-123")
+
+    assert found is not None
+    assert read_verified_catalog(tmp_path).num_rows == 1
+
+
 def test_reader_from_another_service_waits_during_partition_refresh(
     tmp_path, monkeypatch
 ):
