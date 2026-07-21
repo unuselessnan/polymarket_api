@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import threading
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
@@ -37,6 +38,17 @@ from .storage import (
 )
 
 DEFAULT_ARCHIVE_ROOT = Path("D:/poly_data")
+_PARTITION_LOCKS_GUARD = threading.Lock()
+_PARTITION_LOCKS: dict[tuple[str, str, int, str], threading.Lock] = {}
+
+
+def _partition_lock(
+    root: Path, competition_id: str, kickoff_year: int, match_id: str
+) -> threading.Lock:
+    root_key = os.path.normcase(os.path.normpath(str(root.resolve())))
+    key = (root_key, competition_id, kickoff_year, match_id)
+    with _PARTITION_LOCKS_GUARD:
+        return _PARTITION_LOCKS.setdefault(key, threading.Lock())
 
 
 class ArchivePriceClient(Protocol):
@@ -312,12 +324,9 @@ class MatchArchiveService:
         self.price_client = price_client
         self.trade_client = trade_client
         self.root = Path(root)
-        self._locks_guard = threading.Lock()
-        self._locks: dict[tuple[str, int, str], threading.Lock] = {}
 
     def _lock(self, key: tuple[str, int, str]) -> threading.Lock:
-        with self._locks_guard:
-            return self._locks.setdefault(key, threading.Lock())
+        return _partition_lock(self.root, *key)
 
     def load_or_collect(
         self,
@@ -401,13 +410,15 @@ class MatchArchiveService:
         self, competition_id: str, kickoff_year: int, match_id: str
     ) -> ArchiveLoadResult | None:
         """Read one checksum-valid complete partition without any API fallback."""
-        target = partition_path(self.root, competition_id, kickoff_year, match_id)
-        if not target.exists():
-            return None
-        verification = verify_match_partition(target)
-        if not verification.valid:
-            return None
-        return self._read(target, source="archive")
+        key = (competition_id, kickoff_year, match_id)
+        with self._lock(key):
+            target = partition_path(self.root, *key)
+            if not target.exists():
+                return None
+            verification = verify_match_partition(target)
+            if not verification.valid:
+                return None
+            return self._read(target, source="archive")
 
     def find_complete(
         self,

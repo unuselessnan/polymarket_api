@@ -1,4 +1,6 @@
 import json
+import os
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -183,6 +185,77 @@ def test_explicit_refresh_atomically_rebuilds_a_verified_partition(tmp_path):
     assert len(clob.calls) == 2
     assert len(data.calls) == 2
     assert verify_match_partition(refreshed.path).valid
+
+
+def test_reader_from_another_service_waits_during_partition_refresh(
+    tmp_path, monkeypatch
+):
+    writer = MatchArchiveService(RecordingClob(), RecordingData(), root=tmp_path)
+    reader = MatchArchiveService(RecordingClob(), RecordingData(), root=tmp_path)
+    match, groups = match_data()
+    initial = writer.load_or_collect(
+        "epl", match, groups, now=KICKOFF + timedelta(hours=1)
+    )
+    refreshed_root = replace(groups[0], title="Arsenal vs Chelsea (refreshed)")
+    refreshed_match = ResolvedMatch(refreshed_root, match.game_id)
+    old_partition_moved = threading.Event()
+    allow_new_partition_install = threading.Event()
+    reader_started = threading.Event()
+    reader_finished = threading.Event()
+    original_write = service_module.write_match_partition
+
+    def blocking_write(root, data, *, refresh=False):
+        replace_calls = 0
+
+        def blocking_replace(source, destination):
+            nonlocal replace_calls
+            replace_calls += 1
+            os.replace(source, destination)
+            if refresh and replace_calls == 1:
+                old_partition_moved.set()
+                assert allow_new_partition_install.wait(timeout=5)
+
+        return original_write(
+            root,
+            data,
+            refresh=refresh,
+            replace=blocking_replace,
+        )
+
+    def read_complete():
+        reader_started.set()
+        result = reader.load_complete("epl", 2026, "event-123")
+        reader_finished.set()
+        return result
+
+    monkeypatch.setattr(service_module, "write_match_partition", blocking_write)
+    assert initial is not None
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        refresh_future = executor.submit(
+            writer.load_or_collect,
+            "epl",
+            refreshed_match,
+            (refreshed_root,),
+            now=KICKOFF + timedelta(hours=2),
+            refresh=True,
+        )
+        assert old_partition_moved.wait(timeout=5)
+        read_future = executor.submit(read_complete)
+        assert reader_started.wait(timeout=5)
+        try:
+            assert not reader_finished.wait(timeout=0.1)
+        finally:
+            allow_new_partition_install.set()
+
+        refreshed = refresh_future.result(timeout=5)
+        concurrent_read = read_future.result(timeout=5)
+
+    assert refreshed is not None and concurrent_read is not None
+    assert concurrent_read.bundle.match.root_event.title in {
+        "Arsenal vs Chelsea",
+        "Arsenal vs Chelsea (refreshed)",
+    }
+    assert verify_match_partition(concurrent_read.path).valid
 
 
 def test_live_match_never_reads_or_writes_a_disk_partition(tmp_path):
