@@ -333,6 +333,40 @@ def test_fetch_dataset_reads_everything_directly_without_a_repository():
     ]
 
 
+def test_fetch_dataset_refreshes_lifecycle_while_reusing_cached_event_list():
+    gamma = FakeGammaClient()
+    gamma.events = event_payloads(ended=False, closed=False)
+    history = RecordingHistoryLoader()
+    trades = RecordingTradeLoader()
+    service = StrategyDataService(gamma, history, trades)
+    selected = BacktestConfig(
+        competition_ids=("10188",),
+        date_mode="custom",
+        start_date=date(2026, 7, 1),
+        end_date=date(2026, 7, 31),
+    )
+
+    first = service.fetch_dataset(selected, now=NOW)
+    refreshed_finished_time = KICKOFF + timedelta(hours=1, minutes=55)
+    refreshed_exact = event_payloads(ended=True, closed=True)[1]
+    refreshed_exact["finishedTimestamp"] = refreshed_finished_time.isoformat()
+    refreshed_exact["score"] = "2-1"
+    gamma.event_details["636345"] = refreshed_exact
+
+    second = service.fetch_dataset(selected, now=NOW + timedelta(minutes=1))
+
+    assert first.open_matches == 1
+    assert first.matches[0].ended is False
+    assert second.open_matches == 0
+    assert second.matches[0].ended is True
+    assert second.matches[0].final_score == "2-1"
+    assert second.matches[0].finished_time == refreshed_finished_time
+    assert len(gamma.event_calls) == 1
+    assert gamma.event_detail_calls == ["636345", "636345"]
+    assert [call[3] for call in history.calls] == [False, True]
+    assert [call[3] for call in trades.calls] == [False, True]
+
+
 def test_fetch_dataset_reuses_cached_event_groups_and_reports_cache_hit():
     gamma = FakeGammaClient()
     gamma.events = event_payloads()

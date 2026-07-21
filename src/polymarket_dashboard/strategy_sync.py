@@ -340,7 +340,7 @@ def _effective_finished_time(
 ) -> datetime | None:
     if not ended or root.start_time is None:
         return root.finished_time
-    explicit = root.finished_time or exact.finished_time
+    explicit = exact.finished_time or root.finished_time
     if explicit is not None:
         return explicit
 
@@ -641,7 +641,12 @@ class StrategyDataService:
                 continue
 
             discovered_matches += 1
-            ended = bool(root.ended or (root.closed and root.finished_time is not None))
+            ended = bool(
+                strategy_group.ended
+                or (strategy_group.closed and strategy_group.finished_time is not None)
+                or root.ended
+                or (root.closed and root.finished_time is not None)
+            )
             open_matches += int(not ended)
             finished_time = _effective_finished_time(
                 root,
@@ -868,7 +873,7 @@ class StrategyDataService:
                     title=root.title,
                     kickoff=root.start_time,
                     finished_time=finished_time,
-                    final_score=root.score,
+                    final_score=strategy_group.score or root.score,
                     ended=ended,
                     markets=tuple(market_data),
                 )
