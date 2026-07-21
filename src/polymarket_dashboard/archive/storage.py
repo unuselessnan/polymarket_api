@@ -10,6 +10,7 @@ import shutil
 import threading
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -685,9 +686,9 @@ def _verified_audit_table(path: Path) -> pa.Table:
     if not path.is_file():
         raise PartitionIntegrityError("audit_file_missing")
     try:
-        parquet_file = pq.ParquetFile(path)
-        schema = parquet_file.schema_arrow
-        table = parquet_file.read()
+        with closing(pq.ParquetFile(path)) as parquet_file:
+            schema = parquet_file.schema_arrow
+            table = parquet_file.read()
     except (OSError, pa.ArrowException) as error:
         raise PartitionIntegrityError("audit_file_unreadable") from error
     expected = ALL_SCHEMAS["rejections"]
@@ -739,7 +740,9 @@ def append_audit_rejections(
 
 def read_audit_rejections(root: str | os.PathLike[str]) -> pa.Table:
     """Read the global audit only after its exact schema is verified."""
-    return _verified_audit_table(Path(root) / "audit" / "rejections.parquet")
+    root = Path(root)
+    with _audit_lock(root):
+        return _verified_audit_table(root / "audit" / "rejections.parquet")
 
 
 # Concise alias for callers that already operate in the audit context.
