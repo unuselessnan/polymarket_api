@@ -816,6 +816,37 @@ def test_strategy_page_keeps_partial_results_without_full_auto_refresh():
     assert any("官方 API 请求失败" in item.value for item in app.error)
 
 
+def test_strategy_page_clears_results_when_open_match_auto_refresh_fails():
+    script = _strategy_results_script().replace(
+        'st.session_state["fake_sync_calls"] += 1\n'
+        '        st.session_state["last_strategy_mode"] = config.strategy_mode',
+        'st.session_state["fake_sync_calls"] += 1\n'
+        '        if st.session_state["fake_sync_calls"] > 1:\n'
+        '            raise RuntimeError("refresh failed")\n'
+        '        st.session_state["last_strategy_mode"] = config.strategy_mode',
+    ).replace("open_matches=0,", "open_matches=1,")
+    app = AppTest.from_string(script, default_timeout=10).run()
+    app.multiselect[0].set_value(["世界杯（FIFA World Cup）"])
+    app.run()
+    _by_label(app.button, "同步并回测").click()
+    app.run()
+
+    assert app.session_state["fake_sync_calls"] == 1
+    assert app.metric
+    assert "strategy_auto_scope::exact_score" in app.session_state
+
+    app.session_state["strategy_last_auto_sync::exact_score"] = datetime(
+        2026, 7, 17, 7, 58, tzinfo=UTC
+    )
+    app.run()
+
+    assert app.session_state["fake_sync_calls"] == 2
+    assert "strategy_dataset::exact_score" not in app.session_state
+    assert "strategy_sync_report::exact_score" not in app.session_state
+    assert not app.metric
+    assert any("自动更新失败" in item.value for item in app.warning)
+
+
 def test_strategy_page_refreshes_open_match_results_when_auto_refresh_succeeds():
     script = _strategy_results_script().replace(
         "open_matches=0,",
