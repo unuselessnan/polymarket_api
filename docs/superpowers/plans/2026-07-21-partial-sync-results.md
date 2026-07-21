@@ -67,4 +67,3 @@ git diff --check
 git add src/polymarket_dashboard/strategy_page.py tests/test_strategy_page.py docs/superpowers
 git commit -m "fix: retain partial sync results"
 ```
-
