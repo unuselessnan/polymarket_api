@@ -67,11 +67,12 @@ def match_search_bounds(scope: MatchSearchScope) -> tuple[datetime, datetime]:
     return start, end
 
 
-def _is_match_root(event: EventGroup) -> bool:
+def _is_match_root(event: EventGroup, competition_id: str) -> bool:
     return (
         event.has_market_type("moneyline")
         and event.start_time is not None
         and bool(event.game_id)
+        and competition_id in event.series_ids
     )
 
 
@@ -102,7 +103,7 @@ def search_matches(
         except (KeyError, TypeError, ValueError):
             ignored_events += 1
             continue
-        if not _is_match_root(event):
+        if not _is_match_root(event, scope.competition_id):
             ignored_events += 1
             continue
 
@@ -145,7 +146,10 @@ def paginate_matches(
 
 
 def load_match_detail(
-    client: MatchBrowserGammaClient, event_id: str, expected_game_id: str
+    client: MatchBrowserGammaClient,
+    event_id: str,
+    expected_game_id: str,
+    expected_competition_id: str,
 ) -> tuple[ResolvedMatch, tuple[EventGroup, ...]]:
     """Reload a selected root event before finding all related event groups."""
     payload = client.get_event_by_id(event_id)
@@ -158,6 +162,11 @@ def load_match_detail(
 
     if not root_event.has_market_type("moneyline"):
         raise ValueError(f"Gamma event detail {event_id} has no moneyline markets")
+    if expected_competition_id not in root_event.series_ids:
+        raise ValueError(
+            f"Gamma event detail {event_id} is not in expected series "
+            f"{expected_competition_id}"
+        )
     if not root_event.game_id or root_event.game_id != expected_game_id:
         raise ValueError(f"Gamma event detail {event_id} has an unexpected gameId")
 

@@ -37,6 +37,7 @@ def event_payload(
     start_time: str | None = "2026-07-04T12:00:00Z",
     volume: float = 100,
     market_types: tuple[str, ...] = ("moneyline",),
+    series_ids: tuple[str, ...] = ("competition-1",),
     closed: bool = False,
     ended: bool = False,
 ) -> dict[str, object]:
@@ -45,6 +46,7 @@ def event_payload(
         "title": f"Match {event_id}",
         "slug": f"match-{event_id}",
         "seriesSlug": series_slug,
+        "series": [{"id": series_id} for series_id in series_ids],
         "closed": closed,
         "ended": ended,
         "volume": volume,
@@ -146,7 +148,10 @@ def test_search_matches_uses_event_id_as_deterministic_duplicate_tiebreaker():
         ]
     )
 
-    result = search_matches(client, MatchSearchScope("1", date(2026, 7, 1), date(2026, 7, 1)))
+    result = search_matches(
+        client,
+        MatchSearchScope("competition-1", date(2026, 7, 1), date(2026, 7, 1)),
+    )
 
     assert [match.id for match in result.matches] == ["a-event"]
     assert result.ignored_events == 1
@@ -159,7 +164,7 @@ def test_search_matches_accepts_official_soccer_series_without_soccer_prefix():
 
     result = search_matches(
         client,
-        MatchSearchScope("1", date(2026, 7, 1), date(2026, 7, 1)),
+        MatchSearchScope("competition-1", date(2026, 7, 1), date(2026, 7, 1)),
     )
 
     assert [match.id for match in result.matches] == ["100"]
@@ -176,14 +181,28 @@ def test_search_matches_sorts_equal_kickoffs_by_nonnumeric_event_id_ascending():
 
     result = search_matches(
         client,
-        MatchSearchScope("1", date(2026, 7, 1), date(2026, 7, 1)),
+        MatchSearchScope("competition-1", date(2026, 7, 1), date(2026, 7, 1)),
     )
 
     assert [match.id for match in result.matches] == ["a-event", "z-event"]
 
 
+def test_search_matches_rejects_event_outside_selected_official_series():
+    client = FakeGammaClient(
+        search_events=[event_payload("100", series_ids=("basketball-nba",))]
+    )
+
+    result = search_matches(
+        client,
+        MatchSearchScope("competition-1", date(2026, 7, 1), date(2026, 7, 1)),
+    )
+
+    assert result.matches == ()
+    assert result.ignored_events == 1
+
+
 def test_search_matches_counts_malformed_payload_as_ignored_and_propagates_api_errors():
-    scope = MatchSearchScope("1", date(2026, 7, 1), date(2026, 7, 1))
+    scope = MatchSearchScope("competition-1", date(2026, 7, 1), date(2026, 7, 1))
     client = FakeGammaClient(search_events=[{"title": "missing id"}])
 
     assert search_matches(client, scope).ignored_events == 1
@@ -242,7 +261,7 @@ def test_load_match_detail_refreshes_root_and_discovers_related_event_groups():
         related={"100": [child]},
     )
 
-    match, groups = load_match_detail(client, "100", "game-1")
+    match, groups = load_match_detail(client, "100", "game-1", "competition-1")
 
     assert match.root_event.id == "100"
     assert match.game_id == "game-1"
@@ -257,7 +276,7 @@ def test_load_match_detail_accepts_official_soccer_series_without_soccer_prefix(
         game_events={"game-1": [refreshed]},
     )
 
-    match, groups = load_match_detail(client, "100", "game-1")
+    match, groups = load_match_detail(client, "100", "game-1", "competition-1")
 
     assert match.root_event.series_slug == "premier-league-2026"
     assert [group.id for group in groups] == ["100"]
@@ -270,6 +289,7 @@ def test_load_match_detail_accepts_official_soccer_series_without_soccer_prefix(
         (event_payload("root", market_types=("totals",)), "game-1", "moneyline"),
         (event_payload("root", game_id=None), "game-1", "gameId"),
         (event_payload("root", game_id="different"), "game-1", "gameId"),
+        (event_payload("root", series_ids=("basketball-nba",)), "game-1", "series"),
     ],
 )
 def test_load_match_detail_rejects_missing_or_invalid_authoritative_event(
@@ -278,7 +298,7 @@ def test_load_match_detail_rejects_missing_or_invalid_authoritative_event(
     client = FakeGammaClient(events_by_id={"root": payload})
 
     with pytest.raises((RuntimeError, ValueError), match=message):
-        load_match_detail(client, "root", expected_game_id)
+        load_match_detail(client, "root", expected_game_id, "competition-1")
 
 
 def event_group(payload):

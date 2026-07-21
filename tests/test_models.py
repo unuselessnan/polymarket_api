@@ -1,6 +1,6 @@
 from datetime import UTC, datetime
 
-from polymarket_dashboard.models import MarketInfo
+from polymarket_dashboard.models import EventGroup, MarketInfo
 
 
 def market_payload(**overrides):
@@ -93,3 +93,19 @@ def test_market_info_preserves_official_totals_line():
 def test_market_info_marks_missing_or_non_finite_line_unavailable_to_discovery():
     assert MarketInfo.from_api(market_payload(line=None)).line is None
     assert MarketInfo.from_api(market_payload(line="invalid")).line is None
+
+
+def test_event_group_reads_official_nested_series_ids_and_ignores_malformed_entries():
+    event = EventGroup.from_api(
+        {
+            "id": "654615",
+            "series": [
+                {"id": 101, "slug": "premier-league-2026"},
+                {"slug": "missing-id"},
+                None,
+                {"id": "202"},
+            ],
+        }
+    )
+
+    assert event.series_ids == ("101", "202")
