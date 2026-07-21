@@ -6,9 +6,11 @@ from streamlit.testing.v1 import AppTest
 
 import polymarket_dashboard.app as app_module
 from polymarket_dashboard.app import _format_time, _market_rows
+from polymarket_dashboard.archive.service import ArchivedMatchBundle, ArchiveLoadResult
 from polymarket_dashboard.history import HistoryFetchResult, HistoryQuality
-from polymarket_dashboard.models import EventGroup, PricePoint, ResolvedMatch
+from polymarket_dashboard.models import EventGroup, MarketSeries, PricePoint, ResolvedMatch
 from polymarket_dashboard.strategy_sync import CompetitionInfo
+from polymarket_dashboard.trades import TradeFetchResult
 
 APP_PATH = Path(__file__).parents[1] / "src" / "polymarket_dashboard" / "app.py"
 PROJECT_PATH = Path(__file__).parents[1] / "pyproject.toml"
@@ -291,6 +293,60 @@ def test_direct_history_loader_preserves_quality_metadata(monkeypatch):
 
     assert result is source
     assert result.quality["token"].rejected_neutral_points == 3
+
+
+def test_dashboard_history_loader_uses_active_archive_without_api_fallback(monkeypatch):
+    timestamp = datetime(2026, 7, 18, 1, 2, tzinfo=UTC)
+    root = EventGroup.from_api(
+        {
+            "id": "event",
+            "title": "Home vs Away",
+            "gameId": "game",
+            "markets": [],
+        }
+    )
+    archived = ArchiveLoadResult(
+        ArchivedMatchBundle(
+            ResolvedMatch(root, "game"),
+            (root,),
+            HistoryFetchResult(
+                histories={
+                    "token": (PricePoint(timestamp, 0.25),),
+                    "other": (PricePoint(timestamp, 0.75),),
+                },
+                failures={},
+            ),
+            TradeFetchResult(trades={}, failures={}),
+        ),
+        "archive",
+        Path("D:/poly_data/archive"),
+        (),
+    )
+    monkeypatch.setattr(
+        app_module.st,
+        "session_state",
+        {"match_browser_archive_result": archived},
+    )
+    monkeypatch.setattr(
+        app_module,
+        "_history_loader",
+        lambda *_args: (_ for _ in ()).throw(AssertionError("API fallback")),
+    )
+    series = [
+        MarketSeries(
+            "market", "event", "Home vs Away", "moneyline", "Home",
+            0, "Home", "token",
+        )
+    ]
+
+    result = app_module._dashboard_history_loader(
+        series,
+        int((timestamp.replace(minute=1)).timestamp()),
+        int((timestamp.replace(minute=3)).timestamp()),
+        True,
+    )
+
+    assert result.histories == {"token": (PricePoint(timestamp, 0.25),)}
 
 
 def test_app_initial_state_uses_the_competition_date_browser_without_a_search():

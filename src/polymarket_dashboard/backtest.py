@@ -44,7 +44,7 @@ class BacktestConfig:
     strategy_mode: StrategyMode = "equal_stake"
     selected_legs: tuple[StrategyLegConfig, ...] = DEFAULT_EXACT_SCORE_LEGS
     total_match_stake: float = 20.0
-    entry_minutes_before_kickoff: int = 60
+    entry_minutes_before_kickoff: int = 30
 
     def __post_init__(self) -> None:
         if self.strategy_mode not in ("equal_stake", "equal_payout"):

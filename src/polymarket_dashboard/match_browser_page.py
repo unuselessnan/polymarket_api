@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 
 import streamlit as st
 
+from .archive.service import ArchiveLoadResult, MatchArchiveService
 from .competition_names import competition_display_name
 from .defaults import DEFAULT_STRATEGY_COMPETITION_ID, DEFAULT_STRATEGY_LOOKBACK_DAYS
 from .match_browser import (
@@ -38,6 +39,8 @@ _SCOPE_KEY = "match_browser_scope"
 _PAGE_KEY = "match_browser_page"
 _DETAIL_KEY = "match_browser_detail"
 _GROUPS_KEY = "match_browser_groups"
+_ARCHIVE_KEY = "match_browser_archive_result"
+_ARCHIVE_ERROR_KEY = "match_browser_archive_error"
 _AMBIGUOUS_REFERENCE_KEY = "match_browser_ambiguous_reference"
 _AMBIGUOUS_MATCHES_KEY = "match_browser_ambiguous_matches"
 _COMPETITION_KEY = "match_browser_competition"
@@ -47,6 +50,8 @@ _DATES_KEY = "match_browser_dates"
 def _clear_detail() -> None:
     st.session_state.pop(_DETAIL_KEY, None)
     st.session_state.pop(_GROUPS_KEY, None)
+    st.session_state.pop(_ARCHIVE_KEY, None)
+    st.session_state.pop(_ARCHIVE_ERROR_KEY, None)
 
 
 def _clear_filters() -> None:
@@ -82,9 +87,23 @@ def _date_range(value: object) -> tuple[date, date] | None:
     return start, end
 
 
-def _set_detail(match: ResolvedMatch, groups: Sequence[EventGroup]) -> None:
+def _set_detail(
+    match: ResolvedMatch,
+    groups: Sequence[EventGroup],
+    *,
+    archive_result: ArchiveLoadResult | None = None,
+    archive_error: str | None = None,
+) -> None:
     st.session_state[_DETAIL_KEY] = match
     st.session_state[_GROUPS_KEY] = tuple(groups)
+    if archive_result is not None:
+        st.session_state[_ARCHIVE_KEY] = archive_result
+    else:
+        st.session_state.pop(_ARCHIVE_KEY, None)
+    if archive_error:
+        st.session_state[_ARCHIVE_ERROR_KEY] = archive_error
+    else:
+        st.session_state.pop(_ARCHIVE_ERROR_KEY, None)
     _clear_ambiguity()
 
 
@@ -98,6 +117,30 @@ def _render_detail(detail_renderer: DetailRenderer) -> bool:
         st.rerun()
         return False
     st.caption(f"比赛详情 · {match.root_event.title} · gameId {match.game_id}")
+    archive_result = st.session_state.get(_ARCHIVE_KEY)
+    archive_error = st.session_state.get(_ARCHIVE_ERROR_KEY)
+    if isinstance(archive_result, ArchiveLoadResult):
+        source = "本地归档" if archive_result.source == "archive" else "官方 API"
+        st.caption(
+            f"数据来源：{source} · 归档：{archive_result.path} · "
+            f"排除 token：{len(archive_result.exclusions)}"
+        )
+        reason_counts: dict[str, int] = {}
+        for exclusion in archive_result.exclusions:
+            for reason_code in exclusion.reason_codes:
+                reason_counts[reason_code] = reason_counts.get(reason_code, 0) + 1
+        if reason_counts:
+            reasons = "、".join(
+                f"{reason_code} × {count}"
+                for reason_code, count in sorted(reason_counts.items())
+            )
+            st.caption(f"排除原因：{reasons}")
+        for warning in archive_result.warnings:
+            st.warning(warning)
+    else:
+        st.caption("数据来源：官方 API · 当前比赛未命中完整本地归档")
+    if isinstance(archive_error, str) and archive_error:
+        st.warning(f"本地归档失败：{archive_error}；本次继续显示官方 API 数据。")
     detail_renderer(match, list(groups))
     return True
 
@@ -107,6 +150,8 @@ def _render_results(
     scope: MatchSearchScope,
     gamma_client: MatchBrowserGammaClient,
     now: datetime,
+    *,
+    archive_service: MatchArchiveService | None = None,
 ) -> None:
     st.caption(
         f"共 {len(result.matches)} 场比赛；"
@@ -142,10 +187,51 @@ def _render_results(
         if selected:
             _clear_detail()
             try:
+                if (
+                    archive_service is not None
+                    and event.start_time is not None
+                    and (event.ended or event.closed)
+                ):
+                    cached = archive_service.load_complete(
+                        scope.competition_id,
+                        event.start_time.year,
+                        event.id,
+                    )
+                    if cached is not None:
+                        _set_detail(
+                            cached.bundle.match,
+                            cached.bundle.groups,
+                            archive_result=cached,
+                        )
+                        st.rerun()
+                        return
                 match, groups = load_match_detail(
                     gamma_client, event.id, event.game_id or "", scope.competition_id
                 )
-                _set_detail(match, groups)
+                archive_result = None
+                archive_error = None
+                if archive_service is not None:
+                    try:
+                        archive_result = archive_service.load_or_collect(
+                            scope.competition_id,
+                            match,
+                            groups,
+                            now=now,
+                        )
+                    except Exception as error:  # noqa: BLE001 - visible fallback
+                        archive_error = str(error) or error.__class__.__name__
+                if archive_result is not None:
+                    _set_detail(
+                        archive_result.bundle.match,
+                        archive_result.bundle.groups,
+                        archive_result=archive_result,
+                    )
+                else:
+                    _set_detail(
+                        match,
+                        groups,
+                        archive_error=archive_error,
+                    )
                 st.rerun()
                 return
             except Exception as error:
@@ -175,7 +261,45 @@ def _render_results(
             st.rerun()
 
 
-def _render_advanced(direct_loader: DirectLoader) -> None:
+def _set_direct_detail(
+    match: ResolvedMatch,
+    groups: Sequence[EventGroup],
+    *,
+    archive_service: MatchArchiveService | None,
+    competition_id: str,
+    now: datetime,
+) -> None:
+    archive_result = None
+    archive_error = None
+    if archive_service is not None:
+        resolved_competition = (
+            match.root_event.series_ids[0]
+            if match.root_event.series_ids
+            else competition_id
+        )
+        try:
+            archive_result = archive_service.load_or_collect(
+                resolved_competition, match, groups, now=now
+            )
+        except Exception as error:  # noqa: BLE001 - visible fallback
+            archive_error = str(error) or error.__class__.__name__
+    if archive_result is not None:
+        _set_detail(
+            archive_result.bundle.match,
+            archive_result.bundle.groups,
+            archive_result=archive_result,
+        )
+    else:
+        _set_detail(match, groups, archive_error=archive_error)
+
+
+def _render_advanced(
+    direct_loader: DirectLoader,
+    *,
+    archive_service: MatchArchiveService | None = None,
+    competition_id: str,
+    now: datetime,
+) -> None:
     with st.expander("高级：Event ID / gameId / slug / URL", expanded=False):
         reference = st.text_input(
             "比赛标识", key="match_browser_reference",
@@ -184,9 +308,28 @@ def _render_advanced(direct_loader: DirectLoader) -> None:
         if st.button("加载比赛", key="match_browser_direct_load", type="primary"):
             _clear_ambiguity()
             try:
-                parse_match_reference(reference)
+                parsed_reference = parse_match_reference(reference)
+                if archive_service is not None:
+                    cached = archive_service.find_complete(
+                        parsed_reference.kind,
+                        parsed_reference.value,
+                    )
+                    if cached is not None:
+                        _set_detail(
+                            cached.bundle.match,
+                            cached.bundle.groups,
+                            archive_result=cached,
+                        )
+                        st.rerun()
+                        return
                 match, groups = direct_loader(reference)
-                _set_detail(match, groups)
+                _set_direct_detail(
+                    match,
+                    groups,
+                    archive_service=archive_service,
+                    competition_id=competition_id,
+                    now=now,
+                )
                 st.rerun()
                 return
             except AmbiguousReference as error:
@@ -213,7 +356,13 @@ def _render_advanced(direct_loader: DirectLoader) -> None:
             if st.button("使用所选比赛", key="match_browser_use_selected", type="primary"):
                 try:
                     match, groups = direct_loader(reference, numeric_preference=choice)
-                    _set_detail(match, groups)
+                    _set_direct_detail(
+                        match,
+                        groups,
+                        archive_service=archive_service,
+                        competition_id=competition_id,
+                        now=now,
+                    )
                     st.rerun()
                     return
                 except Exception as error:
@@ -228,6 +377,7 @@ def render_match_browser_page(
     detail_renderer: DetailRenderer,
     direct_loader: DirectLoader,
     *,
+    archive_service: MatchArchiveService | None = None,
     now_provider: NowProvider = lambda: datetime.now(UTC),
 ) -> None:
     """Render the default official competition/date match-browser flow."""
@@ -289,5 +439,16 @@ def render_match_browser_page(
         if dates is None or scope.competition_id != selected_id or active_dates != dates:
             _clear_filters()
         else:
-            _render_results(result, scope, gamma_client, now)
-    _render_advanced(direct_loader)
+            _render_results(
+                result,
+                scope,
+                gamma_client,
+                now,
+                archive_service=archive_service,
+            )
+    _render_advanced(
+        direct_loader,
+        archive_service=archive_service,
+        competition_id=selected_id,
+        now=now,
+    )

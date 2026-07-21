@@ -108,6 +108,7 @@ def config(**overrides: object) -> BacktestConfig:
         "end_date": date(2026, 7, 31),
         "selected_legs": DEFAULT_SELECTED_LEGS,
         "total_match_stake": 20.0,
+        "entry_minutes_before_kickoff": 60,
     }
     values.update(overrides)
     return BacktestConfig(**values)  # type: ignore[arg-type]
@@ -118,6 +119,15 @@ def test_exact_score_pool_contains_grid_and_other_score():
     assert EXACT_SCORE_KEYS[:4] == ("0-0", "0-1", "0-2", "0-3")
     assert EXACT_SCORE_KEYS[-2:] == ("3-3", "other")
     assert DEFAULT_SELECTED_SCORES == ("1-0", "0-1")
+
+
+def test_default_entry_is_thirty_minutes_before_kickoff():
+    assert (
+        BacktestConfig(
+            competition_ids=("11433",), date_mode="full_season"
+        ).entry_minutes_before_kickoff
+        == 30
+    )
 
 
 def test_exact_score_leg_outcome_defaults_to_yes_and_allows_explicit_no():

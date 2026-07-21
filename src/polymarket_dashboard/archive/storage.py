@@ -22,7 +22,15 @@ import pyarrow.parquet as pq
 
 from .schemas import ALL_SCHEMAS, SCHEMA_VERSION, table_from_rows
 
-_PARQUET_TABLES = ("match", "markets", "outcomes", "prices", "trades")
+_PARQUET_TABLES = (
+    "match",
+    "events",
+    "markets",
+    "outcomes",
+    "prices",
+    "price_quality",
+    "trades",
+)
 _PARTITION_FILES = frozenset(
     {"manifest.json", *(f"{name}.parquet" for name in _PARQUET_TABLES)}
 )
@@ -146,8 +154,11 @@ class RejectionRecord:
 def _default_sources() -> Mapping[str, str]:
     return {
         "match": "gamma_api",
+        "events": "gamma_api",
         "markets": "gamma_api",
+        "outcomes": "gamma_api",
         "prices": "clob_prices_history",
+        "price_quality": "derived_from_clob_prices_history",
         "trades": "data_api",
     }
 
@@ -165,6 +176,8 @@ class MatchPartitionData:
     outcomes: Sequence[Mapping[str, Any]]
     prices: Sequence[Mapping[str, Any]]
     trades: Sequence[Mapping[str, Any]]
+    events: Sequence[Mapping[str, Any]] = ()
+    price_quality: Sequence[Mapping[str, Any]] = ()
     rejections: Sequence[RejectionRecord] = ()
     official_sources: Mapping[str, str] = field(default_factory=_default_sources)
 
@@ -179,7 +192,14 @@ class MatchPartitionData:
         ):
             _require_utc(getattr(self, field_name), field_name=field_name)
         object.__setattr__(self, "match", MappingProxyType(dict(self.match)))
-        for field_name in ("markets", "outcomes", "prices", "trades"):
+        for field_name in (
+            "events",
+            "markets",
+            "outcomes",
+            "prices",
+            "price_quality",
+            "trades",
+        ):
             object.__setattr__(
                 self,
                 field_name,
@@ -194,9 +214,11 @@ class MatchPartitionData:
     def table_rows(self) -> Mapping[str, Sequence[Mapping[str, Any]]]:
         return {
             "match": (self.match,),
+            "events": self.events,
             "markets": self.markets,
             "outcomes": self.outcomes,
             "prices": self.prices,
+            "price_quality": self.price_quality,
             "trades": self.trades,
         }
 
@@ -287,6 +309,9 @@ def _manifest_issues(manifest: Mapping[str, Any]) -> list[VerificationIssue]:
     for key in (
         "competition",
         "match_id",
+        "game_id",
+        "root_slug",
+        "finished_source",
         "kickoff_year",
         "title",
         "kickoff_utc",
@@ -314,8 +339,21 @@ def _manifest_issues(manifest: Mapping[str, Any]) -> list[VerificationIssue]:
         for key, value in sources.items()
     ):
         issues.append(VerificationIssue("invalid_official_sources", repr(sources)))
-    elif not {"match", "markets", "prices", "trades"}.issubset(sources):
+    elif not set(_PARQUET_TABLES).issubset(sources):
         issues.append(VerificationIssue("official_source_missing", repr(sorted(sources))))
+    elif sources != dict(_default_sources()):
+        issues.append(
+            VerificationIssue("official_source_mismatch", repr(sources))
+        )
+    if manifest.get("finished_source") not in {
+        "finishedTimestamp",
+        "market_closedTime",
+    }:
+        issues.append(
+            VerificationIssue(
+                "invalid_finished_source", repr(manifest.get("finished_source"))
+            )
+        )
     parsed_timestamps: dict[str, datetime] = {}
     for field_name in ("kickoff_utc", "finished_utc", "generated_utc"):
         try:
@@ -530,6 +568,9 @@ def _build_manifest(data: MatchPartitionData, partition: Path) -> dict[str, Any]
         "status": "complete",
         "competition": data.competition,
         "match_id": data.match_id,
+        "game_id": data.match.get("game_id"),
+        "root_slug": data.match.get("root_slug"),
+        "finished_source": data.match.get("finished_source"),
         "kickoff_year": data.kickoff_utc.year,
         "title": data.match.get("title"),
         "kickoff_utc": _utc_text(data.kickoff_utc),
@@ -713,6 +754,8 @@ def _catalog_row(root: Path, verification: PartitionVerification) -> dict[str, A
         "competition": manifest["competition"],
         "kickoff_year": manifest["kickoff_year"],
         "match_id": manifest["match_id"],
+        "game_id": manifest["game_id"],
+        "root_slug": manifest["root_slug"],
         "title": manifest["title"],
         "kickoff_utc": _parse_manifest_utc(
             manifest["kickoff_utc"], field_name="kickoff_utc"
@@ -819,6 +862,8 @@ def _catalog_row_matches_manifest(row: Mapping[str, Any], manifest: Mapping[str,
         row["competition"] == manifest["competition"]
         and row["kickoff_year"] == manifest["kickoff_year"]
         and row["match_id"] == manifest["match_id"]
+        and row["game_id"] == manifest["game_id"]
+        and row["root_slug"] == manifest["root_slug"]
         and row["title"] == manifest["title"]
         and row["kickoff_utc"]
         == _parse_manifest_utc(manifest["kickoff_utc"], field_name="kickoff_utc")

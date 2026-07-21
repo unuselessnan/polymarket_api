@@ -40,12 +40,16 @@ def sample_data(*, price: str = "0.42", trades=()) -> MatchPartitionData:
         match={
             "competition": "epl",
             "match_id": match_id,
+            "game_id": "game-123",
+            "root_event_id": match_id,
+            "root_slug": "arsenal-chelsea",
             "title": "Arsenal vs Chelsea",
             "kickoff_utc": kickoff,
             "finished_utc": finished,
             "window_start_utc": window_start,
             "window_end_utc": finished,
             "closed": True,
+            "finished_source": "finishedTimestamp",
             "generated_utc": NOW + timedelta(minutes=1),
         },
         markets=(
@@ -153,9 +157,11 @@ def test_write_builds_exact_verified_partition_with_checksums_and_zstd(tmp_path)
     assert {path.name for path in expected.iterdir()} == {
         "manifest.json",
         "match.parquet",
+        "events.parquet",
         "markets.parquet",
         "outcomes.parquet",
         "prices.parquet",
+        "price_quality.parquet",
         "trades.parquet",
     }
 
@@ -164,6 +170,8 @@ def test_write_builds_exact_verified_partition_with_checksums_and_zstd(tmp_path)
     assert manifest["status"] == "complete"
     assert manifest["competition"] == "epl"
     assert manifest["match_id"] == "event-123"
+    assert manifest["game_id"] == "game-123"
+    assert manifest["root_slug"] == "arsenal-chelsea"
     assert manifest["kickoff_year"] == 2026
     assert manifest["official_window"] == {
         "start_utc": "2026-07-21T12:30:00Z",
@@ -171,9 +179,25 @@ def test_write_builds_exact_verified_partition_with_checksums_and_zstd(tmp_path)
     }
     assert manifest["accepted_market_count"] == 1
     assert manifest["rejected_market_count"] == 1
-    assert set(manifest["official_sources"]) == {"match", "markets", "prices", "trades"}
+    assert set(manifest["official_sources"]) == {
+        "match",
+        "events",
+        "markets",
+        "outcomes",
+        "prices",
+        "price_quality",
+        "trades",
+    }
 
-    for table_name in ("match", "markets", "outcomes", "prices", "trades"):
+    for table_name in (
+        "match",
+        "events",
+        "markets",
+        "outcomes",
+        "prices",
+        "price_quality",
+        "trades",
+    ):
         filename = f"{table_name}.parquet"
         path = expected / filename
         metadata = manifest["files"][filename]
@@ -197,6 +221,7 @@ def test_verification_rejects_semantically_tampered_manifest(tmp_path):
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     manifest["accepted_market_count"] = 99
     manifest["kickoff_utc"] = "not-a-utc-timestamp"
+    manifest["official_sources"]["prices"] = "local_copy"
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
     verification = verify_match_partition(partition)
@@ -205,6 +230,7 @@ def test_verification_rejects_semantically_tampered_manifest(tmp_path):
     assert {issue.code for issue in verification.issues} >= {
         "accepted_market_count_mismatch",
         "invalid_manifest_timestamp",
+        "official_source_mismatch",
     }
 
 
@@ -361,6 +387,8 @@ def test_catalog_rebuild_includes_only_verified_partitions_and_surfaces_issues(t
     assert result.issues[0].path == corrupt
     assert table.schema.equals(CATALOG_SCHEMA, check_metadata=True)
     assert table.to_pylist()[0]["relative_path"] == valid.relative_to(tmp_path).as_posix()
+    assert table.to_pylist()[0]["game_id"] == "game-123"
+    assert table.to_pylist()[0]["root_slug"] == "arsenal-chelsea"
     assert table.to_pylist()[0]["manifest_sha256"] == hashlib.sha256(
         (valid / "manifest.json").read_bytes()
     ).hexdigest()
