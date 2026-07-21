@@ -460,6 +460,14 @@ def _base_match_title(title: str) -> str:
     ).casefold()
 
 
+def _series_compatible(root: EventGroup, candidate: EventGroup) -> bool:
+    if root.series_ids and candidate.series_ids:
+        return not set(root.series_ids).isdisjoint(candidate.series_ids)
+    if root.series_slug and candidate.series_slug:
+        return root.series_slug.casefold() == candidate.series_slug.casefold()
+    return True
+
+
 def _canonical_totals_line(value: float) -> str:
     return format(Decimal(str(value)).normalize(), "f")
 
@@ -477,12 +485,24 @@ def _associated_groups(
             if group.game_id is not None and group.game_id == root.game_id
         ]
         if game_matches:
-            return game_matches
+            game_match_ids = {group.id for group in game_matches}
+            return [
+                group
+                for group in available
+                if group.id in game_match_ids
+                or (
+                    group.game_id is None
+                    and group.start_time == root.start_time
+                    and _base_match_title(group.title) == _base_match_title(root.title)
+                    and _series_compatible(root, group)
+                )
+            ]
     return [
         group
         for group in available
         if group.start_time == root.start_time
         and _base_match_title(group.title) == _base_match_title(root.title)
+        and _series_compatible(root, group)
     ]
 
 

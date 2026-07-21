@@ -1,4 +1,6 @@
 import json
+import os
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -11,7 +13,11 @@ from polymarket_dashboard.archive.service import (
     ArchiveCollectionError,
     MatchArchiveService,
 )
-from polymarket_dashboard.archive.storage import read_audit_rejections, verify_match_partition
+from polymarket_dashboard.archive.storage import (
+    read_audit_rejections,
+    read_verified_catalog,
+    verify_match_partition,
+)
 from polymarket_dashboard.models import EventGroup, MarketInfo, ResolvedMatch
 
 KICKOFF = datetime(2026, 7, 21, 13, tzinfo=UTC)
@@ -149,6 +155,398 @@ def test_terminal_match_is_collected_once_and_then_read_without_api_calls(tmp_pa
     assert service.find_complete("slug", "arsenal-chelsea") is not None
     assert len(clob.calls) == 1
     assert len(data.calls) == 1
+
+
+def test_explicit_refresh_atomically_rebuilds_a_verified_partition(tmp_path):
+    clob = RecordingClob()
+    data = RecordingData()
+    service = MatchArchiveService(clob, data, root=tmp_path)
+    match, groups = match_data()
+    first = service.load_or_collect(
+        "epl", match, groups, now=KICKOFF + timedelta(hours=1)
+    )
+    refreshed_root = replace(groups[0], title="Arsenal vs Chelsea (refreshed)")
+    refreshed_match = ResolvedMatch(refreshed_root, match.game_id)
+
+    refreshed = service.load_or_collect(
+        "epl",
+        refreshed_match,
+        (refreshed_root,),
+        now=KICKOFF + timedelta(hours=2),
+        refresh=True,
+    )
+    cached = service.load_or_collect(
+        "epl",
+        refreshed_match,
+        (refreshed_root,),
+        now=KICKOFF + timedelta(hours=3),
+    )
+
+    assert first is not None and refreshed is not None and cached is not None
+    assert refreshed.source == "official_api"
+    assert cached.source == "archive"
+    assert cached.bundle.match.root_event.title == "Arsenal vs Chelsea (refreshed)"
+    assert len(clob.calls) == 2
+    assert len(data.calls) == 2
+    assert verify_match_partition(refreshed.path).valid
+
+
+def test_quality_rejected_refresh_retires_the_previous_formal_partition(tmp_path):
+    service = MatchArchiveService(RecordingClob(), RecordingData(), root=tmp_path)
+    match, groups = match_data()
+    initial = service.load_or_collect(
+        "epl", match, groups, now=KICKOFF + timedelta(hours=1)
+    )
+    service.price_client = RecordingClob(all_empty=True)
+
+    rejected = service.load_or_collect(
+        "epl",
+        match,
+        groups,
+        now=KICKOFF + timedelta(hours=2),
+        refresh=True,
+    )
+
+    assert initial is not None and rejected is not None
+    assert rejected.source == "official_api"
+    assert "no quality-approved outcome tokens" in rejected.warnings
+    assert service.load_complete("epl", 2026, "event-123") is None
+    assert read_verified_catalog(tmp_path).num_rows == 0
+    assert read_audit_rejections(tmp_path).num_rows > 0
+
+
+def test_failed_quality_rejected_retirement_restores_the_verified_partition(
+    tmp_path, monkeypatch
+):
+    service = MatchArchiveService(RecordingClob(), RecordingData(), root=tmp_path)
+    match, groups = match_data()
+    initial = service.load_or_collect(
+        "epl", match, groups, now=KICKOFF + timedelta(hours=1)
+    )
+    service.price_client = RecordingClob(all_empty=True)
+
+    def failing_rebuild(_root):
+        raise OSError("injected catalog rebuild failure")
+
+    monkeypatch.setattr(service_module, "rebuild_catalog", failing_rebuild)
+
+    with pytest.raises(
+        ArchiveCollectionError,
+        match="local archive retirement failed: injected catalog rebuild failure",
+    ):
+        service.load_or_collect(
+            "epl",
+            match,
+            groups,
+            now=KICKOFF + timedelta(hours=2),
+            refresh=True,
+        )
+
+    restored = service.load_complete("epl", 2026, "event-123")
+    assert initial is not None and restored is not None
+    assert verify_match_partition(restored.path).valid
+    assert read_verified_catalog(tmp_path).num_rows == 1
+
+
+def test_retirement_failure_after_catalog_publish_restores_catalog_row(
+    tmp_path, monkeypatch
+):
+    service = MatchArchiveService(RecordingClob(), RecordingData(), root=tmp_path)
+    match, groups = match_data()
+    initial = service.load_or_collect(
+        "epl", match, groups, now=KICKOFF + timedelta(hours=1)
+    )
+    service.price_client = RecordingClob(all_empty=True)
+    original_rebuild = service_module.rebuild_catalog
+
+    def failing_after_publish(root):
+        original_rebuild(root)
+        raise OSError("injected failure after catalog publish")
+
+    monkeypatch.setattr(service_module, "rebuild_catalog", failing_after_publish)
+
+    with pytest.raises(
+        ArchiveCollectionError,
+        match="local archive retirement failed: injected failure after catalog publish",
+    ):
+        service.load_or_collect(
+            "epl",
+            match,
+            groups,
+            now=KICKOFF + timedelta(hours=2),
+            refresh=True,
+        )
+
+    restored = service.load_complete("epl", 2026, "event-123")
+    assert initial is not None and restored is not None
+    assert read_verified_catalog(tmp_path).num_rows == 1
+
+
+def test_reader_from_another_service_waits_during_partition_refresh(
+    tmp_path, monkeypatch
+):
+    writer = MatchArchiveService(RecordingClob(), RecordingData(), root=tmp_path)
+    reader = MatchArchiveService(RecordingClob(), RecordingData(), root=tmp_path)
+    match, groups = match_data()
+    initial = writer.load_or_collect(
+        "epl", match, groups, now=KICKOFF + timedelta(hours=1)
+    )
+    refreshed_root = replace(groups[0], title="Arsenal vs Chelsea (refreshed)")
+    refreshed_match = ResolvedMatch(refreshed_root, match.game_id)
+    old_partition_moved = threading.Event()
+    allow_new_partition_install = threading.Event()
+    reader_started = threading.Event()
+    reader_finished = threading.Event()
+    original_write = service_module.write_match_partition
+
+    def blocking_write(root, data, *, refresh=False):
+        replace_calls = 0
+
+        def blocking_replace(source, destination):
+            nonlocal replace_calls
+            replace_calls += 1
+            os.replace(source, destination)
+            if refresh and replace_calls == 1:
+                old_partition_moved.set()
+                assert allow_new_partition_install.wait(timeout=5)
+
+        return original_write(
+            root,
+            data,
+            refresh=refresh,
+            replace=blocking_replace,
+        )
+
+    def read_complete():
+        reader_started.set()
+        result = reader.load_complete("epl", 2026, "event-123")
+        reader_finished.set()
+        return result
+
+    monkeypatch.setattr(service_module, "write_match_partition", blocking_write)
+    assert initial is not None
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        refresh_future = executor.submit(
+            writer.load_or_collect,
+            "epl",
+            refreshed_match,
+            (refreshed_root,),
+            now=KICKOFF + timedelta(hours=2),
+            refresh=True,
+        )
+        assert old_partition_moved.wait(timeout=5)
+        read_future = executor.submit(read_complete)
+        assert reader_started.wait(timeout=5)
+        try:
+            assert not reader_finished.wait(timeout=0.1)
+        finally:
+            allow_new_partition_install.set()
+
+        refreshed = refresh_future.result(timeout=5)
+        concurrent_read = read_future.result(timeout=5)
+
+    assert refreshed is not None and concurrent_read is not None
+    assert concurrent_read.bundle.match.root_event.title in {
+        "Arsenal vs Chelsea",
+        "Arsenal vs Chelsea (refreshed)",
+    }
+    assert verify_match_partition(concurrent_read.path).valid
+
+
+def test_find_from_another_service_waits_before_rebuilding_catalog_during_refresh(
+    tmp_path, monkeypatch
+):
+    writer = MatchArchiveService(RecordingClob(), RecordingData(), root=tmp_path)
+    finder = MatchArchiveService(RecordingClob(), RecordingData(), root=tmp_path)
+    match, groups = match_data()
+    initial = writer.load_or_collect(
+        "epl", match, groups, now=KICKOFF + timedelta(hours=1)
+    )
+    refreshed_root = replace(groups[0], title="Arsenal vs Chelsea (refreshed)")
+    refreshed_match = ResolvedMatch(refreshed_root, match.game_id)
+    old_partition_moved = threading.Event()
+    allow_new_partition_install = threading.Event()
+    finder_started = threading.Event()
+    finder_finished = threading.Event()
+    original_write = service_module.write_match_partition
+
+    def blocking_write(root, data, *, refresh=False):
+        replace_calls = 0
+
+        def blocking_replace(source, destination):
+            nonlocal replace_calls
+            replace_calls += 1
+            os.replace(source, destination)
+            if refresh and replace_calls == 1:
+                old_partition_moved.set()
+                assert allow_new_partition_install.wait(timeout=5)
+
+        return original_write(
+            root,
+            data,
+            refresh=refresh,
+            replace=blocking_replace,
+        )
+
+    def find_complete():
+        finder_started.set()
+        result = finder.find_complete("numeric", "event-123")
+        finder_finished.set()
+        return result
+
+    assert initial is not None
+    (tmp_path / "catalog" / "matches.parquet").unlink()
+    monkeypatch.setattr(service_module, "write_match_partition", blocking_write)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        refresh_future = executor.submit(
+            writer.load_or_collect,
+            "epl",
+            refreshed_match,
+            (refreshed_root,),
+            now=KICKOFF + timedelta(hours=2),
+            refresh=True,
+        )
+        assert old_partition_moved.wait(timeout=5)
+        find_future = executor.submit(find_complete)
+        assert finder_started.wait(timeout=5)
+        try:
+            assert not finder_finished.wait(timeout=0.1)
+        finally:
+            allow_new_partition_install.set()
+
+        refreshed = refresh_future.result(timeout=5)
+        found = find_future.result(timeout=5)
+
+    assert refreshed is not None and found is not None
+    assert found.bundle.match.root_event.title in {
+        "Arsenal vs Chelsea",
+        "Arsenal vs Chelsea (refreshed)",
+    }
+    assert read_verified_catalog(tmp_path).num_rows == 1
+
+
+def test_concurrent_distinct_partition_refreshes_publish_a_complete_catalog(
+    tmp_path, monkeypatch
+):
+    first_service = MatchArchiveService(RecordingClob(), RecordingData(), root=tmp_path)
+    second_service = MatchArchiveService(RecordingClob(), RecordingData(), root=tmp_path)
+    first_match, first_groups = match_data()
+    second_root = replace(
+        first_groups[0],
+        id="event-456",
+        slug="liverpool-everton",
+        title="Liverpool vs Everton",
+        game_id="game-456",
+    )
+    second_match = ResolvedMatch(second_root, "game-456")
+    assert (
+        first_service.load_or_collect(
+            "epl",
+            first_match,
+            first_groups,
+            now=KICKOFF + timedelta(hours=1),
+        )
+        is not None
+    )
+    assert (
+        second_service.load_or_collect(
+            "epl",
+            second_match,
+            (second_root,),
+            now=KICKOFF + timedelta(hours=1),
+        )
+        is not None
+    )
+    refreshed_first_root = replace(first_groups[0], title="Arsenal vs Chelsea v2")
+    refreshed_second_root = replace(second_root, title="Liverpool vs Everton v2")
+    refreshed_first = ResolvedMatch(refreshed_first_root, first_match.game_id)
+    refreshed_second = ResolvedMatch(refreshed_second_root, second_match.game_id)
+    second_old_partition_moved = threading.Event()
+    allow_second_partition_install = threading.Event()
+    first_write_entered = threading.Event()
+    first_catalog_ready = threading.Event()
+    allow_first_catalog_publish = threading.Event()
+    write_context = threading.local()
+    original_write = service_module.write_match_partition
+    original_rebuild = service_module.rebuild_catalog
+
+    def coordinated_write(root, data, *, refresh=False):
+        write_context.match_id = data.match_id
+        if data.match_id == "event-123":
+            first_write_entered.set()
+
+        replace_calls = 0
+
+        def coordinated_replace(source, destination):
+            nonlocal replace_calls
+            replace_calls += 1
+            os.replace(source, destination)
+            if (
+                data.match_id == "event-456"
+                and refresh
+                and replace_calls == 1
+            ):
+                second_old_partition_moved.set()
+                assert allow_second_partition_install.wait(timeout=10)
+
+        return original_write(
+            root,
+            data,
+            refresh=refresh,
+            replace=coordinated_replace,
+        )
+
+    def coordinated_rebuild(root):
+        if getattr(write_context, "match_id", None) != "event-123":
+            return original_rebuild(root)
+
+        def delayed_catalog_publish(source, destination):
+            first_catalog_ready.set()
+            assert allow_first_catalog_publish.wait(timeout=10)
+            os.replace(source, destination)
+
+        return original_rebuild(root, replace=delayed_catalog_publish)
+
+    monkeypatch.setattr(service_module, "write_match_partition", coordinated_write)
+    monkeypatch.setattr(service_module, "rebuild_catalog", coordinated_rebuild)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        second_future = executor.submit(
+            second_service.load_or_collect,
+            "epl",
+            refreshed_second,
+            (refreshed_second_root,),
+            now=KICKOFF + timedelta(hours=2),
+            refresh=True,
+        )
+        assert second_old_partition_moved.wait(timeout=5)
+        first_future = executor.submit(
+            first_service.load_or_collect,
+            "epl",
+            refreshed_first,
+            (refreshed_first_root,),
+            now=KICKOFF + timedelta(hours=2),
+            refresh=True,
+        )
+        first_entered_during_gap = first_write_entered.wait(timeout=2)
+        try:
+            if first_entered_during_gap:
+                assert first_catalog_ready.wait(timeout=5)
+                allow_second_partition_install.set()
+                second_future.result(timeout=5)
+                allow_first_catalog_publish.set()
+            else:
+                allow_second_partition_install.set()
+                allow_first_catalog_publish.set()
+
+            first_result = first_future.result(timeout=10)
+            second_result = second_future.result(timeout=10)
+        finally:
+            allow_second_partition_install.set()
+            allow_first_catalog_publish.set()
+
+    assert first_result is not None and second_result is not None
+    rows = read_verified_catalog(tmp_path).to_pylist()
+    assert {row["match_id"] for row in rows} == {"event-123", "event-456"}
 
 
 def test_live_match_never_reads_or_writes_a_disk_partition(tmp_path):

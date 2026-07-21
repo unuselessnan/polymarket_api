@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import shutil
 import threading
+import uuid
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -37,6 +40,30 @@ from .storage import (
 )
 
 DEFAULT_ARCHIVE_ROOT = Path("D:/poly_data")
+_ROOT_LOCKS_GUARD = threading.Lock()
+_ROOT_LOCKS: dict[str, threading.Lock] = {}
+_PARTITION_LOCKS_GUARD = threading.Lock()
+_PARTITION_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _archive_root_key(root: Path) -> str:
+    return os.path.normcase(os.path.normpath(str(root.resolve())))
+
+
+def _root_lock(root: Path) -> threading.Lock:
+    key = _archive_root_key(root)
+    with _ROOT_LOCKS_GUARD:
+        return _ROOT_LOCKS.setdefault(key, threading.Lock())
+
+
+def _partition_lock(
+    root: Path, competition_id: str, kickoff_year: int, match_id: str
+) -> threading.Lock:
+    key = _archive_root_key(
+        partition_path(root, competition_id, kickoff_year, match_id)
+    )
+    with _PARTITION_LOCKS_GUARD:
+        return _PARTITION_LOCKS.setdefault(key, threading.Lock())
 
 
 class ArchivePriceClient(Protocol):
@@ -312,12 +339,37 @@ class MatchArchiveService:
         self.price_client = price_client
         self.trade_client = trade_client
         self.root = Path(root)
-        self._locks_guard = threading.Lock()
-        self._locks: dict[tuple[str, int, str], threading.Lock] = {}
 
     def _lock(self, key: tuple[str, int, str]) -> threading.Lock:
-        with self._locks_guard:
-            return self._locks.setdefault(key, threading.Lock())
+        return _partition_lock(self.root, *key)
+
+    def _retire_formal_partition(self, target: Path) -> None:
+        retired_root = self.root / ".staging" / f"retired-{uuid.uuid4().hex}"
+        retired = retired_root / target.name
+        with _root_lock(self.root):
+            moved = False
+            try:
+                if target.exists():
+                    retired_root.mkdir(parents=True, exist_ok=False)
+                    os.replace(target, retired)
+                    moved = True
+                rebuild_catalog(self.root)
+            except BaseException as error:
+                restored = False
+                try:
+                    if moved:
+                        os.replace(retired, target)
+                        restored = True
+                        rebuild_catalog(self.root)
+                except BaseException as restore_error:
+                    if restored and retired_root.exists():
+                        shutil.rmtree(retired_root)
+                    raise restore_error from error
+                if retired_root.exists():
+                    shutil.rmtree(retired_root)
+                raise
+            if retired_root.exists():
+                shutil.rmtree(retired_root)
 
     def load_or_collect(
         self,
@@ -326,8 +378,9 @@ class MatchArchiveService:
         groups: Sequence[EventGroup],
         *,
         now: datetime,
+        refresh: bool = False,
     ) -> ArchiveLoadResult | None:
-        """Return a verified terminal archive, collecting it atomically on a miss."""
+        """Return a terminal archive, atomically collecting a miss or explicit refresh."""
         finished = _finished_time(match, groups)
         if finished is None:
             return None
@@ -339,12 +392,13 @@ class MatchArchiveService:
         with self._lock(key):
             if target.exists():
                 verification = verify_match_partition(target)
-                if verification.valid:
+                if verification.valid and not refresh:
                     return self._read(target, source="archive")
-                warnings.append(
-                    "invalid local archive: "
-                    + ",".join(issue.code for issue in verification.issues)
-                )
+                if not verification.valid:
+                    warnings.append(
+                        "invalid local archive: "
+                        + ",".join(issue.code for issue in verification.issues)
+                    )
             try:
                 collected = self._collect(
                     competition_id,
@@ -360,6 +414,13 @@ class MatchArchiveService:
             except Exception as error:  # noqa: BLE001 - preserve the visible root cause
                 raise ArchiveCollectionError(str(error) or error.__class__.__name__) from error
             if isinstance(collected, _RejectedCollection):
+                try:
+                    self._retire_formal_partition(target)
+                except Exception as error:  # noqa: BLE001 - visible retirement failure
+                    raise ArchiveCollectionError(
+                        "local archive retirement failed: "
+                        + (str(error) or error.__class__.__name__)
+                    ) from error
                 rejected_root = replace(match.root_event, finished_time=finished[0])
                 return ArchiveLoadResult(
                     bundle=ArchivedMatchBundle(
@@ -375,12 +436,13 @@ class MatchArchiveService:
                 )
             try:
                 append_audit_rejections(self.root, collected.rejections)
-                write_match_partition(
-                    self.root,
-                    collected.data,
-                    refresh=target.exists(),
-                )
-                rebuild_catalog(self.root)
+                with _root_lock(self.root):
+                    write_match_partition(
+                        self.root,
+                        collected.data,
+                        refresh=target.exists(),
+                    )
+                    rebuild_catalog(self.root)
                 result = self._read(target, source="official_api")
             except Exception as error:  # noqa: BLE001 - visible write failure
                 warning = "local archive write failed: " + (
@@ -399,13 +461,15 @@ class MatchArchiveService:
         self, competition_id: str, kickoff_year: int, match_id: str
     ) -> ArchiveLoadResult | None:
         """Read one checksum-valid complete partition without any API fallback."""
-        target = partition_path(self.root, competition_id, kickoff_year, match_id)
-        if not target.exists():
-            return None
-        verification = verify_match_partition(target)
-        if not verification.valid:
-            return None
-        return self._read(target, source="archive")
+        key = (competition_id, kickoff_year, match_id)
+        with self._lock(key):
+            target = partition_path(self.root, *key)
+            if not target.exists():
+                return None
+            verification = verify_match_partition(target)
+            if not verification.valid:
+                return None
+            return self._read(target, source="archive")
 
     def find_complete(
         self,
@@ -415,24 +479,25 @@ class MatchArchiveService:
         """Find one unambiguous verified archive by Event ID, gameId, or slug."""
         if kind not in {"numeric", "slug"}:
             raise ValueError(f"unsupported archive reference kind: {kind}")
-        try:
-            catalog = read_verified_catalog(self.root)
-        except PartitionIntegrityError:
-            rebuild_catalog(self.root)
-            catalog = read_verified_catalog(self.root)
-        rows = catalog.to_pylist()
-        if kind == "slug":
-            matches = [row for row in rows if row["root_slug"] == value]
-        else:
-            matches = [
-                row
-                for row in rows
-                if row["match_id"] == value or row["game_id"] == value
-            ]
-        identities = {
-            (row["competition"], row["kickoff_year"], row["match_id"])
-            for row in matches
-        }
+        with _root_lock(self.root):
+            try:
+                catalog = read_verified_catalog(self.root)
+            except PartitionIntegrityError:
+                rebuild_catalog(self.root)
+                catalog = read_verified_catalog(self.root)
+            rows = catalog.to_pylist()
+            if kind == "slug":
+                matches = [row for row in rows if row["root_slug"] == value]
+            else:
+                matches = [
+                    row
+                    for row in rows
+                    if row["match_id"] == value or row["game_id"] == value
+                ]
+            identities = {
+                (row["competition"], row["kickoff_year"], row["match_id"])
+                for row in matches
+            }
         if len(identities) != 1:
             return None
         competition_id, kickoff_year, match_id = identities.pop()

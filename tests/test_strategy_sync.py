@@ -27,6 +27,7 @@ from polymarket_dashboard.strategy_sync import (
     CompetitionCatalogCache,
     StrategyDataService,
     SyncProgressEvent,
+    _associated_groups,
     sync_scope_key,
 )
 from polymarket_dashboard.trades import TradeFetchResult, TradeQuality
@@ -281,6 +282,63 @@ def multiple_event_payloads(count: int):
             ).replace('"no-', f'"no-{index}-')
         payloads.extend((root, exact))
     return payloads
+
+
+def test_associated_groups_keeps_title_match_without_game_id_alongside_game_matches():
+    root_payload, exact_payload = event_payloads()
+    exact_payload.pop("gameId")
+    halftime_payload = {
+        **deepcopy(root_payload),
+        "id": "halftime",
+        "title": f'{root_payload["title"]} - Halftime Result',
+    }
+    root = EventGroup.from_api(root_payload)
+    candidates = [
+        EventGroup.from_api(halftime_payload),
+        EventGroup.from_api(exact_payload),
+    ]
+
+    associated = _associated_groups(root, candidates, set())
+
+    assert [group.id for group in associated] == ["halftime", "636345"]
+
+
+def test_associated_groups_rejects_title_match_with_different_official_series_id():
+    root_payload, exact_payload = event_payloads()
+    root_payload["series"] = [{"id": "root-series"}]
+    exact_payload.pop("gameId")
+    exact_payload["id"] = "foreign-exact"
+    exact_payload["series"] = [{"id": "other-series"}]
+    halftime_payload = {
+        **deepcopy(root_payload),
+        "id": "halftime",
+        "title": f'{root_payload["title"]} - Halftime Result',
+    }
+    root = EventGroup.from_api(root_payload)
+    candidates = [
+        EventGroup.from_api(halftime_payload),
+        EventGroup.from_api(exact_payload),
+    ]
+
+    associated = _associated_groups(root, candidates, set())
+
+    assert [group.id for group in associated] == ["halftime"]
+
+
+def test_associated_groups_rejects_different_series_slug_when_ids_are_missing():
+    root_payload, exact_payload = event_payloads()
+    exact_payload.pop("gameId")
+    exact_payload["id"] = "foreign-exact"
+    exact_payload["seriesSlug"] = "another-competition"
+    root = EventGroup.from_api(root_payload)
+
+    associated = _associated_groups(
+        root,
+        [EventGroup.from_api(exact_payload)],
+        set(),
+    )
+
+    assert associated == []
 
 
 class RecordingHistoryLoader:
