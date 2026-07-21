@@ -8,6 +8,7 @@ import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from threading import BoundedSemaphore
 from time import perf_counter
 from typing import Any
 
@@ -17,6 +18,7 @@ logger = logging.getLogger(__name__)
 MAX_REQUEST_ATTEMPTS = 4
 HTTP_MAX_CONNECTIONS = 96
 HTTP_MAX_KEEPALIVE_CONNECTIONS = 72
+DATA_API_MAX_CONCURRENT_REQUESTS = 8
 
 
 def _http_limits() -> httpx.Limits:
@@ -337,23 +339,28 @@ class DataApiClient:
         *,
         http_client: httpx.Client | None = None,
         sleep: Callable[[float], None] = time.sleep,
+        max_concurrent_requests: int = DATA_API_MAX_CONCURRENT_REQUESTS,
     ) -> None:
+        if max_concurrent_requests <= 0:
+            raise ValueError("max_concurrent_requests must be greater than zero")
         self.http_client = http_client or httpx.Client(
             timeout=httpx.Timeout(60, connect=5),
             headers={"User-Agent": "polymarket-football-dashboard/0.1"},
             limits=_http_limits(),
         )
         self.sleep = sleep
+        self._request_slots = BoundedSemaphore(max_concurrent_requests)
 
     def _get(self, path: str, *, params: dict[str, Any]) -> Any:
-        return _request_json_with_retry(
-            api="data",
-            path=path,
-            request=lambda: self.http_client.get(
-                f"{self.base_url}{path}", params=params
-            ),
-            sleep=self.sleep,
-        )
+        with self._request_slots:
+            return _request_json_with_retry(
+                api="data",
+                path=path,
+                request=lambda: self.http_client.get(
+                    f"{self.base_url}{path}", params=params
+                ),
+                sleep=self.sleep,
+            )
 
     def get_event_trades(
         self,

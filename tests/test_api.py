@@ -1,6 +1,8 @@
 import json
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+from threading import Event, Lock
 
 import httpx
 import pytest
@@ -302,6 +304,56 @@ def test_data_api_client_fetches_public_taker_trades_for_event_window():
         "takerOnly": "true",
     }
     assert rows[0]["side"] == "SELL"
+
+
+def test_data_api_client_bounds_concurrent_requests():
+    entered = Event()
+    release = Event()
+    lock = Lock()
+    active = 0
+    max_active = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal active, max_active
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+            if active == 2:
+                entered.set()
+        try:
+            assert release.wait(timeout=2)
+            return httpx.Response(200, json=[])
+        finally:
+            with lock:
+                active -= 1
+
+    client = DataApiClient(
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        sleep=lambda _seconds: None,
+        max_concurrent_requests=2,
+    )
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        futures = [
+            executor.submit(
+                client.get_market_trades,
+                f"condition-{index}",
+                start_ts=1783278000,
+                end_ts=1783285200,
+            )
+            for index in range(4)
+        ]
+        assert entered.wait(timeout=2)
+        release.set()
+        assert all(future.result() == [] for future in futures)
+
+    assert max_active == 2
+
+
+@pytest.mark.parametrize("max_concurrent_requests", [0, -1])
+def test_data_api_client_rejects_non_positive_concurrency(max_concurrent_requests):
+    with pytest.raises(ValueError, match="max_concurrent_requests"):
+        DataApiClient(max_concurrent_requests=max_concurrent_requests)
 
 
 def test_data_api_client_fetches_all_taker_trades_for_selected_condition():
