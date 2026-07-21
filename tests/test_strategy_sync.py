@@ -354,6 +354,9 @@ def test_fetch_dataset_refreshes_lifecycle_while_reusing_cached_event_list():
     gamma.event_details["636345"] = refreshed_exact
 
     second = service.fetch_dataset(selected, now=NOW + timedelta(minutes=1))
+    gamma.event_details["636345"] = event_payloads(ended=False, closed=False)[1]
+
+    third = service.fetch_dataset(selected, now=NOW + timedelta(minutes=2))
 
     assert first.open_matches == 1
     assert first.matches[0].ended is False
@@ -361,10 +364,14 @@ def test_fetch_dataset_refreshes_lifecycle_while_reusing_cached_event_list():
     assert second.matches[0].ended is True
     assert second.matches[0].final_score == "2-1"
     assert second.matches[0].finished_time == refreshed_finished_time
+    assert third.open_matches == 0
+    assert third.matches[0].ended is True
+    assert third.matches[0].final_score == "2-1"
+    assert third.matches[0].finished_time == refreshed_finished_time
     assert len(gamma.event_calls) == 1
-    assert gamma.event_detail_calls == ["636345", "636345"]
-    assert [call[3] for call in history.calls] == [False, True]
-    assert [call[3] for call in trades.calls] == [False, True]
+    assert gamma.event_detail_calls == ["636345", "636345", "636345"]
+    assert [call[3] for call in history.calls] == [False, True, True]
+    assert [call[3] for call in trades.calls] == [False, True, True]
 
 
 def test_fetch_dataset_reuses_cached_event_groups_and_reports_cache_hit():
