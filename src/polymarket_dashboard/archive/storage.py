@@ -848,6 +848,7 @@ class VerifiedPartitionReader:
     path: Path
     manifest: Mapping[str, Any]
     verification: PartitionVerification
+    _checksums: tuple[tuple[str, str], ...]
 
     @classmethod
     def open(cls, partition: str | os.PathLike[str]) -> VerifiedPartitionReader:
@@ -858,10 +859,22 @@ class VerifiedPartitionReader:
         if not verification.valid or verification.manifest is None:
             codes = ",".join(issue.code for issue in verification.issues)
             raise PartitionIntegrityError(f"partition_invalid:{codes}")
+        files = verification.manifest.get("files")
+        checksums: list[tuple[str, str]] = []
+        for table_name in _PARQUET_TABLES:
+            filename = f"{table_name}.parquet"
+            metadata = files.get(filename) if isinstance(files, Mapping) else None
+            sha256 = metadata.get("sha256") if isinstance(metadata, Mapping) else None
+            if not isinstance(sha256, str) or not _SHA256.fullmatch(sha256):
+                raise PartitionIntegrityError(
+                    f"partition_file_metadata_missing:{table_name}"
+                )
+            checksums.append((filename, sha256))
         reader = object.__new__(cls)
         object.__setattr__(reader, "path", path)
         object.__setattr__(reader, "manifest", verification.manifest)
         object.__setattr__(reader, "verification", verification)
+        object.__setattr__(reader, "_checksums", tuple(checksums))
         return reader
 
     def read_table(self, table_name: str) -> pa.Table:
@@ -870,10 +883,8 @@ class VerifiedPartitionReader:
         if table_name not in _PARQUET_TABLES:
             raise ValueError(f"unknown_partition_table:{table_name}")
         filename = f"{table_name}.parquet"
-        files = self.manifest.get("files")
-        metadata = files.get(filename) if isinstance(files, Mapping) else None
-        expected_sha = metadata.get("sha256") if isinstance(metadata, Mapping) else None
-        if not isinstance(expected_sha, str) or not _SHA256.fullmatch(expected_sha):
+        expected_sha = dict(self._checksums).get(filename)
+        if expected_sha is None:
             raise PartitionIntegrityError(f"partition_file_metadata_missing:{table_name}")
         try:
             parquet_bytes = (self.path / filename).read_bytes()

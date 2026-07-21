@@ -501,6 +501,23 @@ def test_verified_partition_reader_rejects_file_replaced_after_open(tmp_path):
         reader.read_table("prices")
 
 
+def test_verified_partition_reader_uses_immutable_opened_checksum_snapshot(tmp_path):
+    partition = write_match_partition(tmp_path / "original", sample_data()).path
+    replacement = write_match_partition(
+        tmp_path / "replacement", sample_data(price="0.91")
+    ).path
+    replacement_path = replacement / "prices.parquet"
+    reader = archive_storage.VerifiedPartitionReader.open(partition)
+
+    reader.manifest["files"]["prices.parquet"]["sha256"] = hashlib.sha256(
+        replacement_path.read_bytes()
+    ).hexdigest()
+    shutil.copyfile(replacement_path, partition / "prices.parquet")
+
+    with pytest.raises(PartitionIntegrityError, match="checksum_mismatch:prices"):
+        reader.read_table("prices")
+
+
 def test_verified_partition_reader_resolves_relative_path_before_cwd_changes(
     tmp_path, monkeypatch
 ):
