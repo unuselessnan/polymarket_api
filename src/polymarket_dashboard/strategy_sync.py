@@ -13,7 +13,11 @@ from threading import Lock
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
-from .archive.service import ArchiveLoadResult, MatchArchiveService
+from .archive.service import (
+    ArchiveCollectionError,
+    ArchiveLoadResult,
+    MatchArchiveService,
+)
 from .backtest import (
     BacktestConfig,
     DateMode,
@@ -148,6 +152,8 @@ class SyncReport:
     rejected_neutral_points: int = 0
     expected_minutes: int = 0
     missing_minutes: int = 0
+    failed_matches: int = 0
+    match_failures: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1149,7 +1155,10 @@ class StrategyDataService:
         )
 
     @staticmethod
-    def _merge_reports(results: list[_MatchSyncResult]) -> SyncReport:
+    def _merge_reports(
+        results: list[_MatchSyncResult],
+        match_failures: tuple[str, ...] = (),
+    ) -> SyncReport:
         reports = [result.report for result in results]
         return SyncReport(
             discovered_matches=sum(item.discovered_matches for item in reports),
@@ -1181,6 +1190,15 @@ class StrategyDataService:
             ),
             expected_minutes=sum(item.expected_minutes for item in reports),
             missing_minutes=sum(item.missing_minutes for item in reports),
+            failed_matches=(
+                sum(item.failed_matches for item in reports) + len(match_failures)
+            ),
+            match_failures=tuple(
+                failure
+                for item in reports
+                for failure in item.match_failures
+            )
+            + match_failures,
         )
 
     @staticmethod
@@ -1270,22 +1288,24 @@ class StrategyDataService:
 
         progress_events: Queue[SyncProgressEvent] = Queue()
         results: list[_MatchSyncResult] = []
+        match_failures: list[str] = []
         completed_matches = 0
         if jobs:
             with ThreadPoolExecutor(
                 max_workers=min(len(jobs), self.max_workers),
                 thread_name_prefix="strategy-sync",
             ) as executor:
-                pending: set[Future[_MatchSyncResult]] = {
+                future_jobs: dict[Future[_MatchSyncResult], _MatchSyncJob] = {
                     executor.submit(
                         self._sync_match,
                         job,
                         config,
                         now=now,
                         progress_events=progress_events,
-                    )
+                    ): job
                     for job in jobs
                 }
+                pending = set(future_jobs)
                 while pending:
                     done, pending = wait(
                         pending,
@@ -1298,7 +1318,22 @@ class StrategyDataService:
                         completed_matches=completed_matches,
                     )
                     for future in done:
-                        result = future.result()
+                        job = future_jobs[future]
+                        try:
+                            result = future.result()
+                        except ArchiveCollectionError as error:
+                            match_failures.append(f"{job.root.title}：{error}")
+                            completed_matches += 1
+                            _report_progress(
+                                progress,
+                                "match_failed",
+                                f"第 {job.match_index} / {match_total} 场"
+                                f"（{job.root.title}）归档失败，已排除：{error}",
+                                match_index=job.match_index,
+                                match_total=match_total,
+                                completed_matches=completed_matches,
+                            )
+                            continue
                         results.append(result)
                         completed_matches += 1
                         _report_progress(
@@ -1325,7 +1360,7 @@ class StrategyDataService:
                 finished_time=result.match.finished_time,
                 final_score=result.match.final_score,
             )
-        report = self._merge_reports(results)
+        report = self._merge_reports(results, tuple(match_failures))
         dataset = StrategyDataset(
             scope_key=sync_scope_key(config),
             matches=tuple(
