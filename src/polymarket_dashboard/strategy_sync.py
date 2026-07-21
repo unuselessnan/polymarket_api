@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from queue import Empty, Queue
+from threading import Lock
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
@@ -203,6 +204,73 @@ class CompetitionInfo:
     updated_at: datetime
 
 
+class CompetitionCatalogCache:
+    """Process-shareable, official Gamma competition catalog with a bounded TTL."""
+
+    catalog_ttl = timedelta(hours=24)
+
+    def __init__(self, gamma_client: StrategyGammaClient) -> None:
+        self.gamma_client = gamma_client
+        self._catalog: tuple[CompetitionInfo, ...] = ()
+        self._lock = Lock()
+
+    def load(
+        self, *, now: datetime, force: bool = False
+    ) -> list[CompetitionInfo]:
+        with self._lock:
+            if (
+                not force
+                and self._catalog
+                and all(
+                    now - item.updated_at < self.catalog_ttl
+                    for item in self._catalog
+                )
+            ):
+                return list(self._catalog)
+
+            tag = self.gamma_client.get_tag_by_slug("soccer")
+            soccer_tag = str(tag.get("id") or "")
+            if not soccer_tag:
+                raise ValueError("Polymarket 元数据中没有 soccer 标签")
+            sports = self.gamma_client.get_sports_metadata()
+            soccer_sports = []
+            for sport in sports:
+                sport_tags = {
+                    value.strip()
+                    for value in str(sport.get("tags") or "").split(",")
+                }
+                if soccer_tag in sport_tags:
+                    soccer_sports.append(sport)
+            series_ids = list(
+                dict.fromkeys(
+                    str(sport.get("series") or "") for sport in soccer_sports
+                )
+            )
+            series_by_id = {
+                str(item["id"]): item
+                for item in self.gamma_client.get_series_by_ids(series_ids)
+            }
+            competitions: list[CompetitionInfo] = []
+            for sport in soccer_sports:
+                series_id = str(sport.get("series") or "")
+                series = series_by_id.get(series_id)
+                if series is None or not series.get("title"):
+                    continue
+                competitions.append(
+                    CompetitionInfo(
+                        series_id=series_id,
+                        sport_code=str(sport.get("sport") or ""),
+                        title=str(series["title"]),
+                        slug=str(series.get("slug") or ""),
+                        season_start=_datetime(series.get("startDate")),
+                        active=bool(series.get("active")),
+                        updated_at=now,
+                    )
+                )
+            self._catalog = tuple(competitions)
+            return list(self._catalog)
+
+
 @dataclass(frozen=True, slots=True)
 class _MatchLifecycle:
     ended: bool = False
@@ -292,7 +360,7 @@ def totals_discovery_scope_key(scope: StrategyScope) -> str:
 def sync_scope_key(config: BacktestConfig) -> str:
     competitions = ",".join(sorted(config.competition_ids))
     legs = ",".join(
-        f"{leg.key}:{leg.outcome_label}:{leg.take_profit_percentage:g}"
+        f"{leg.key}:{leg.outcome_label}"
         for leg in config.selected_legs
     )
     start = config.start_date.isoformat() if config.start_date else ""
@@ -447,7 +515,7 @@ def _history_target(
 
 
 class StrategyDataService:
-    """Keep only this session's catalog while fetching market data on demand."""
+    """Fetch official strategy data while reusing bounded metadata caches."""
 
     catalog_ttl = timedelta(hours=24)
     default_max_workers = DEFAULT_MAX_WORKERS
@@ -459,6 +527,7 @@ class StrategyDataService:
         trade_loader: TradeLoader,
         max_workers: int = DEFAULT_MAX_WORKERS,
         archive_service: MatchArchiveService | None = None,
+        competition_catalog: CompetitionCatalogCache | None = None,
     ) -> None:
         if max_workers <= 0:
             raise ValueError("max_workers must be greater than zero")
@@ -467,7 +536,9 @@ class StrategyDataService:
         self.trade_loader = trade_loader
         self.max_workers = max_workers
         self.archive_service = archive_service
-        self._competition_catalog: list[CompetitionInfo] = []
+        self.competition_catalog = competition_catalog or CompetitionCatalogCache(
+            gamma_client
+        )
         self._event_group_cache: dict[
             tuple[tuple[str, ...], datetime | None, datetime | None],
             tuple[EventGroup, ...],
@@ -608,52 +679,7 @@ class StrategyDataService:
     def load_competitions(
         self, *, now: datetime, force: bool = False
     ) -> list[CompetitionInfo]:
-        cached = list(self._competition_catalog)
-        if (
-            not force
-            and cached
-            and all(now - item.updated_at < self.catalog_ttl for item in cached)
-        ):
-            return cached
-
-        tag = self.gamma_client.get_tag_by_slug("soccer")
-        soccer_tag = str(tag.get("id") or "")
-        if not soccer_tag:
-            raise ValueError("Polymarket 元数据中没有 soccer 标签")
-        sports = self.gamma_client.get_sports_metadata()
-        soccer_sports = []
-        for sport in sports:
-            sport_tags = {
-                value.strip() for value in str(sport.get("tags") or "").split(",")
-            }
-            if soccer_tag in sport_tags:
-                soccer_sports.append(sport)
-        series_ids = list(
-            dict.fromkeys(str(sport.get("series") or "") for sport in soccer_sports)
-        )
-        series_by_id = {
-            str(item["id"]): item
-            for item in self.gamma_client.get_series_by_ids(series_ids)
-        }
-        competitions: list[CompetitionInfo] = []
-        for sport in soccer_sports:
-            series_id = str(sport.get("series") or "")
-            series = series_by_id.get(series_id)
-            if series is None or not series.get("title"):
-                continue
-            competitions.append(
-                CompetitionInfo(
-                    series_id=series_id,
-                    sport_code=str(sport.get("sport") or ""),
-                    title=str(series["title"]),
-                    slug=str(series.get("slug") or ""),
-                    season_start=_datetime(series.get("startDate")),
-                    active=bool(series.get("active")),
-                    updated_at=now,
-                )
-            )
-        self._competition_catalog = list(competitions)
-        return list(competitions)
+        return self.competition_catalog.load(now=now, force=force)
 
     def _fetch_single_match_dataset(
         self,

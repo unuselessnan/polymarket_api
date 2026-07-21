@@ -182,9 +182,11 @@ def test_strategy_service_captures_api_clients_before_workers_run(monkeypatch):
     gamma = object()
     clob = object()
     data = object()
+    catalog = object()
     monkeypatch.setattr(app_module, "_gamma_client", lambda: gamma)
     monkeypatch.setattr(app_module, "_clob_client", lambda: clob)
     monkeypatch.setattr(app_module, "_data_api_client", lambda: data)
+    monkeypatch.setattr(app_module, "_competition_catalog", lambda: catalog)
 
     service = app_module._build_strategy_service()
 
@@ -195,6 +197,7 @@ def test_strategy_service_captures_api_clients_before_workers_run(monkeypatch):
     assert service.history_loader.keywords == {"client": clob}
     assert service.trade_loader.func is app_module._trade_loader
     assert service.trade_loader.keywords == {"client": data}
+    assert service.competition_catalog is catalog
 
 
 def test_strategy_service_replaces_six_worker_session_instance(monkeypatch):

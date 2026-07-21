@@ -27,7 +27,7 @@ from polymarket_dashboard.match_browser_page import render_match_browser_page
 from polymarket_dashboard.models import EventGroup, MarketSeries, ResolvedMatch
 from polymarket_dashboard.resolver import discover_related_events, resolve_match_reference
 from polymarket_dashboard.strategy_page import render_strategy_page
-from polymarket_dashboard.strategy_sync import StrategyDataService
+from polymarket_dashboard.strategy_sync import CompetitionCatalogCache, StrategyDataService
 from polymarket_dashboard.trades import TradeFetchResult, fetch_trade_histories
 from polymarket_dashboard.ui_state import SelectionAction, update_selection
 
@@ -429,12 +429,18 @@ def _archive_service() -> MatchArchiveService:
     return MatchArchiveService(_clob_client(), _data_api_client())
 
 
+@st.cache_resource
+def _competition_catalog() -> CompetitionCatalogCache:
+    return CompetitionCatalogCache(_gamma_client())
+
+
 def _build_strategy_service() -> StrategyDataService:
     return StrategyDataService(
         _gamma_client(),
         partial(_strategy_history_loader, client=_clob_client()),
         partial(_trade_loader, client=_data_api_client()),
         archive_service=_archive_service(),
+        competition_catalog=_competition_catalog(),
     )
 
 

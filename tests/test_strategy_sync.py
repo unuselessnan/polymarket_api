@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from threading import Barrier, Event, Lock, get_ident
@@ -21,6 +22,7 @@ from polymarket_dashboard.backtest import (
 from polymarket_dashboard.history import HistoryFetchResult
 from polymarket_dashboard.models import EventGroup, PricePoint, ResolvedMatch, TradePoint
 from polymarket_dashboard.strategy_sync import (
+    CompetitionCatalogCache,
     StrategyDataService,
     SyncProgressEvent,
     sync_scope_key,
@@ -117,6 +119,71 @@ def test_competition_catalog_is_dynamic_and_reused_in_session_for_twenty_four_ho
         ("10188", "Premier League 2025")
     ]
     assert second == first
+    assert gamma.metadata_calls == 3
+
+
+def test_competition_catalog_cache_is_shared_across_strategy_sessions():
+    gamma = FakeGammaClient()
+    catalog = CompetitionCatalogCache(gamma)
+    first_service = StrategyDataService(
+        gamma,
+        empty_history,
+        empty_trades,
+        competition_catalog=catalog,
+    )
+    second_service = StrategyDataService(
+        gamma,
+        empty_history,
+        empty_trades,
+        competition_catalog=catalog,
+    )
+
+    first = first_service.load_competitions(now=NOW)
+    second = second_service.load_competitions(now=NOW + timedelta(hours=1))
+
+    assert second == first
+    assert gamma.metadata_calls == 3
+
+
+def test_competition_catalog_cache_refreshes_after_ttl_or_force():
+    gamma = FakeGammaClient()
+    catalog = CompetitionCatalogCache(gamma)
+
+    catalog.load(now=NOW)
+    catalog.load(now=NOW + timedelta(hours=23, minutes=59))
+    assert gamma.metadata_calls == 3
+
+    catalog.load(now=NOW + timedelta(hours=24, minutes=1))
+    assert gamma.metadata_calls == 6
+
+    catalog.load(now=NOW + timedelta(hours=24, minutes=2), force=True)
+    assert gamma.metadata_calls == 9
+
+
+def test_competition_catalog_cache_coalesces_concurrent_loads():
+    started = Event()
+    release = Event()
+
+    class BlockingGammaClient(FakeGammaClient):
+        def get_tag_by_slug(self, slug):
+            started.set()
+            assert release.wait(timeout=5)
+            return super().get_tag_by_slug(slug)
+
+    gamma = BlockingGammaClient()
+    catalog = CompetitionCatalogCache(gamma)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(catalog.load, now=NOW)
+        assert started.wait(timeout=5)
+        second = executor.submit(catalog.load, now=NOW)
+        sleep(0.05)
+        release.set()
+
+        first_result = first.result(timeout=5)
+        second_result = second.result(timeout=5)
+
+    assert second_result == first_result
     assert gamma.metadata_calls == 3
 
 
@@ -277,8 +344,25 @@ def test_sync_scope_key_includes_selected_market_legs():
     )
 
     assert sync_scope_key(first) != sync_scope_key(second)
-    assert "1-0:Yes:300" in sync_scope_key(first)
+    assert "1-0:Yes" in sync_scope_key(first)
     assert "other" in sync_scope_key(second)
+
+
+def test_sync_scope_key_ignores_local_calculation_parameters():
+    original = BacktestConfig(
+        competition_ids=("10188",),
+        date_mode="season",
+        selected_legs=legs("1-0"),
+        total_match_stake=10,
+    )
+    changed = replace(
+        original,
+        strategy_mode="equal_payout",
+        selected_legs=(StrategyLegConfig("1-0", "1-0", "Yes", 450.0),),
+        total_match_stake=100,
+    )
+
+    assert sync_scope_key(changed) == sync_scope_key(original)
 
 
 def test_sync_scope_key_changes_when_a_selected_outcome_changes():
