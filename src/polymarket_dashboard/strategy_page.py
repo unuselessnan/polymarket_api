@@ -34,12 +34,9 @@ from .strategy_sync import (
     CompetitionInfo,
     StrategyDataService,
     StrategyDataset,
-    StrategyScope,
     SyncProgressEvent,
     SyncReport,
-    TotalsDiscoveryResult,
     sync_scope_key,
-    totals_discovery_scope_key,
 )
 
 SCORE_ENABLED_KEY = "strategy_score_enabled::"
@@ -48,13 +45,13 @@ SCORE_TAKE_PROFIT_KEY = "strategy_score_take_profit::"
 TOTAL_ENABLED_KEY = "strategy_total_enabled::"
 TOTAL_OUTCOME_KEY = "strategy_total_outcome::"
 TOTAL_TAKE_PROFIT_KEY = "strategy_total_take_profit::"
+FIXED_TOTALS_LINES = ("0.5", "1.5", "2.5", "3.5", "4.5", "5.5")
 STRATEGY_KIND_KEY = "strategy_kind_choice"
 PREVIOUS_STRATEGY_KIND_KEY = "strategy_previous_kind"
 FUND_STRATEGY_KEY = "strategy_fund_choice"
 EXACT_LEG_STATE_KEY = "strategy_exact_leg_state"
 TOTALS_LEG_STATE_KEY = "strategy_totals_leg_state"
-TOTALS_DISCOVERY_KEY = "strategy_totals_discovery"
-TOTALS_SCOPE_KEY = "strategy_totals_active_scope"
+TOTALS_DATA_SCOPE_KEY = "strategy_totals_data_scope"
 DEFAULT_STRATEGY_COMPETITION_ID = "10188"
 DEFAULT_STRATEGY_SCORES = ("1-1",)
 DEFAULT_STRATEGY_LOOKBACK_DAYS = 365
@@ -145,25 +142,21 @@ def _selected_exact_legs_from_state() -> tuple[StrategyLegConfig, ...]:
     )
 
 
-def _selected_totals_legs_from_state(
-    discovery: TotalsDiscoveryResult | None,
-) -> tuple[StrategyLegConfig, ...]:
-    if discovery is None or not discovery.complete:
-        return ()
+def _selected_totals_legs_from_state() -> tuple[StrategyLegConfig, ...]:
     return tuple(
         StrategyLegConfig(
-            key=line.key,
-            label=line.label,
+            key=line,
+            label=f"O/U {line}",
             outcome_label=cast(
                 OutcomeLabel,
-                st.session_state.get(f"{TOTAL_OUTCOME_KEY}{line.key}", "Over"),
+                st.session_state.get(f"{TOTAL_OUTCOME_KEY}{line}", "Over"),
             ),
             take_profit_percentage=float(
-                st.session_state.get(f"{TOTAL_TAKE_PROFIT_KEY}{line.key}", 300.0)
+                st.session_state.get(f"{TOTAL_TAKE_PROFIT_KEY}{line}", 300.0)
             ),
         )
-        for line in discovery.lines
-        if st.session_state.get(f"{TOTAL_ENABLED_KEY}{line.key}", False)
+        for line in FIXED_TOTALS_LINES
+        if st.session_state.get(f"{TOTAL_ENABLED_KEY}{line}", False)
     )
 
 
@@ -178,10 +171,7 @@ def _active_strategy_kind() -> StrategyKind:
 def _selected_legs_from_state() -> tuple[StrategyLegConfig, ...]:
     if _active_strategy_kind() == "exact_score":
         return _selected_exact_legs_from_state()
-    discovery = st.session_state.get(TOTALS_DISCOVERY_KEY)
-    return _selected_totals_legs_from_state(
-        discovery if isinstance(discovery, TotalsDiscoveryResult) else None
-    )
+    return _selected_totals_legs_from_state()
 
 
 def _sync_total_from_average() -> None:
@@ -214,15 +204,15 @@ def _snapshot_exact_leg_state() -> None:
     }
 
 
-def _snapshot_totals_leg_state(discovery: TotalsDiscoveryResult) -> None:
-    stored = dict(st.session_state.get(TOTALS_LEG_STATE_KEY, {}))
-    for line in discovery.lines:
-        stored[line.key] = (
-            bool(st.session_state.get(f"{TOTAL_ENABLED_KEY}{line.key}", False)),
-            st.session_state.get(f"{TOTAL_OUTCOME_KEY}{line.key}", "Over"),
-            float(st.session_state.get(f"{TOTAL_TAKE_PROFIT_KEY}{line.key}", 300.0)),
+def _snapshot_totals_leg_state() -> None:
+    st.session_state[TOTALS_LEG_STATE_KEY] = {
+        line: (
+            bool(st.session_state.get(f"{TOTAL_ENABLED_KEY}{line}", False)),
+            st.session_state.get(f"{TOTAL_OUTCOME_KEY}{line}", "Over"),
+            float(st.session_state.get(f"{TOTAL_TAKE_PROFIT_KEY}{line}", 300.0)),
         )
-    st.session_state[TOTALS_LEG_STATE_KEY] = stored
+        for line in FIXED_TOTALS_LINES
+    }
 
 
 def _strategy_kind_changed() -> None:
@@ -261,6 +251,15 @@ def _initialize_strategy_state() -> None:
         )
         st.session_state.setdefault(f"{SCORE_OUTCOME_KEY}{score}", outcome)
         st.session_state.setdefault(f"{SCORE_TAKE_PROFIT_KEY}{score}", take_profit)
+    totals_state = dict(st.session_state.get(TOTALS_LEG_STATE_KEY, {}))
+    for line in FIXED_TOTALS_LINES:
+        enabled, outcome, take_profit = totals_state.get(
+            line,
+            (line == "2.5", "Over", 300.0),
+        )
+        st.session_state.setdefault(f"{TOTAL_ENABLED_KEY}{line}", enabled)
+        st.session_state.setdefault(f"{TOTAL_OUTCOME_KEY}{line}", outcome)
+        st.session_state.setdefault(f"{TOTAL_TAKE_PROFIT_KEY}{line}", take_profit)
     st.session_state.setdefault(STRATEGY_KIND_KEY, "精确比分")
     st.session_state.setdefault(PREVIOUS_STRATEGY_KIND_KEY, _active_strategy_kind())
     st.session_state.setdefault(FUND_STRATEGY_KEY, "等量投入")
@@ -824,16 +823,7 @@ def render_strategy_page(
     has_dates = date_choice == "整赛季" or (
         start_date is not None and end_date is not None
     )
-    totals_scope: StrategyScope | None = None
-    if selected_ids and has_dates:
-        totals_scope = StrategyScope(
-            competition_ids=selected_ids,
-            date_mode=date_mode,
-            start_date=start_date,
-            end_date=end_date,
-        )
 
-    discovery: TotalsDiscoveryResult | None = None
     if strategy_kind == "exact_score":
         st.markdown("#### 精确比分盘口与独立止盈")
         st.caption(
@@ -875,102 +865,57 @@ def render_strategy_page(
     else:
         st.markdown("#### 全场总球数盘口与独立止盈")
         st.caption(
-            "先扫描当前赛事和日期范围内的官方 totals 元数据，再选择 O/U 阈值、"
-            "Over/Under 和止盈。扫描不完整时不会开放回测。"
+            "固定提供 O/U 0.5 至 O/U 5.5 六条半球线。正式同步时会逐场校验"
+            " Gamma 官方 line 与所选 Over/Under token。"
         )
-        expected_scope_key = (
-            totals_discovery_scope_key(totals_scope) if totals_scope else None
+        expected_data_scope = (
+            (tuple(sorted(selected_ids)), date_mode, start_date, end_date)
+            if selected_ids and has_dates
+            else None
         )
-        previous_scope_key = st.session_state.get(TOTALS_SCOPE_KEY)
-        if expected_scope_key != previous_scope_key:
-            st.session_state[TOTALS_SCOPE_KEY] = expected_scope_key
-            st.session_state.pop(TOTALS_DISCOVERY_KEY, None)
+        if st.session_state.get(TOTALS_DATA_SCOPE_KEY) != expected_data_scope:
+            st.session_state[TOTALS_DATA_SCOPE_KEY] = expected_data_scope
             st.session_state.pop("strategy_dataset::totals", None)
             st.session_state.pop("strategy_sync_report::totals", None)
             st.session_state.pop("strategy_auto_scope::totals", None)
             st.session_state.pop("strategy_last_auto_sync::totals", None)
-        if st.button("扫描官方总球数盘口", disabled=totals_scope is None):
-            assert totals_scope is not None
-            try:
-                with st.spinner("正在扫描 Gamma 官方盘口元数据…"):
-                    found = service.discover_totals(totals_scope, now=now)
-                st.session_state[TOTALS_DISCOVERY_KEY] = found
-                discovery = found
-                for line in found.lines:
-                    st.session_state.setdefault(
-                        f"{TOTAL_ENABLED_KEY}{line.key}", line.key == "2.5"
-                    )
-                    st.session_state.setdefault(f"{TOTAL_OUTCOME_KEY}{line.key}", "Over")
-                    st.session_state.setdefault(
-                        f"{TOTAL_TAKE_PROFIT_KEY}{line.key}", 300.0
-                    )
-            except Exception as error:  # noqa: BLE001 - surface official API failure
-                st.session_state.pop(TOTALS_DISCOVERY_KEY, None)
-                st.error(f"官方总球数盘口扫描失败：{error}")
-        stored_discovery = st.session_state.get(TOTALS_DISCOVERY_KEY)
-        if (
-            discovery is None
-            and isinstance(stored_discovery, TotalsDiscoveryResult)
-            and stored_discovery.scope_key == expected_scope_key
+        total_header = st.columns(
+            [1.6, 1.4, 2.2], vertical_alignment="bottom", gap="medium"
+        )
+        for column, title in zip(
+            total_header, ("盘口", "方向", "止盈（%）"), strict=True
         ):
-            discovery = stored_discovery
-        if discovery is not None:
-            st.caption(
-                f"已扫描 {discovery.discovered_matches:,} 场；覆盖率 N/M 表示该阈值"
-                "在扫描比赛中的官方覆盖场次。"
+            column.markdown(f"**{title}**")
+        for line in FIXED_TOTALS_LINES:
+            label = f"O/U {line}"
+            row = st.columns(
+                [1.6, 1.4, 2.2], vertical_alignment="bottom", gap="medium"
             )
-            for failure in discovery.failures:
-                st.error(f"扫描不完整：{failure}")
-            totals_state = dict(st.session_state.get(TOTALS_LEG_STATE_KEY, {}))
-            for line in discovery.lines:
-                enabled, outcome, take_profit = totals_state.get(
-                    line.key,
-                    (line.key == "2.5", "Over", 300.0),
-                )
-                st.session_state.setdefault(f"{TOTAL_ENABLED_KEY}{line.key}", enabled)
-                st.session_state.setdefault(f"{TOTAL_OUTCOME_KEY}{line.key}", outcome)
-                st.session_state.setdefault(
-                    f"{TOTAL_TAKE_PROFIT_KEY}{line.key}", take_profit
-                )
-            total_header = st.columns(
-                [1.6, 1.0, 1.4, 2.2], vertical_alignment="bottom", gap="medium"
+            row[0].checkbox(
+                label,
+                key=f"{TOTAL_ENABLED_KEY}{line}",
+                on_change=_leg_selection_changed,
             )
-            for column, title in zip(
-                total_header, ("盘口", "覆盖", "方向", "止盈（%）"), strict=True
-            ):
-                column.markdown(f"**{title}**")
-            for line in discovery.lines:
-                row = st.columns(
-                    [1.6, 1.0, 1.4, 2.2],
-                    vertical_alignment="bottom",
-                    gap="medium",
-                )
-                row[0].checkbox(
-                    line.label,
-                    key=f"{TOTAL_ENABLED_KEY}{line.key}",
-                    on_change=_leg_selection_changed,
-                )
-                row[1].write(f"{line.available_matches}/{line.total_matches}")
-                row[2].radio(
-                    f"{line.label} 方向",
-                    options=("Over", "Under"),
-                    horizontal=True,
-                    key=f"{TOTAL_OUTCOME_KEY}{line.key}",
-                    label_visibility="collapsed",
-                )
-                row[3].number_input(
-                    f"{line.label} 止盈（%）",
-                    min_value=100.0,
-                    step=10.0,
-                    key=f"{TOTAL_TAKE_PROFIT_KEY}{line.key}",
-                    label_visibility="collapsed",
-                )
-            _snapshot_totals_leg_state(discovery)
+            row[1].radio(
+                f"{label} 方向",
+                options=("Over", "Under"),
+                horizontal=True,
+                key=f"{TOTAL_OUTCOME_KEY}{line}",
+                label_visibility="collapsed",
+            )
+            row[2].number_input(
+                f"{label} 止盈（%）",
+                min_value=100.0,
+                step=10.0,
+                key=f"{TOTAL_TAKE_PROFIT_KEY}{line}",
+                label_visibility="collapsed",
+            )
+        _snapshot_totals_leg_state()
 
     selected_legs = (
         _selected_exact_legs_from_state()
         if strategy_kind == "exact_score"
-        else _selected_totals_legs_from_state(discovery)
+        else _selected_totals_legs_from_state()
     )
     average_column, total_column = st.columns(2)
     average_column.number_input(
@@ -994,15 +939,11 @@ def render_strategy_page(
 
     config = None
     budget_is_valid = float(st.session_state["strategy_total_stake"]) > 0
-    discovery_ready = strategy_kind == "exact_score" or (
-        discovery is not None and discovery.complete
-    )
     if (
         selected_ids
         and selected_legs
         and has_dates
         and budget_is_valid
-        and discovery_ready
     ):
         config = BacktestConfig(
             competition_ids=selected_ids,
@@ -1026,9 +967,7 @@ def render_strategy_page(
     sync_clicked = st.button("同步并回测", type="primary")
     if sync_clicked:
         if config is None:
-            st.warning(
-                "请完成赛事、日期、官方盘口扫描和盘口腿选择，并提供有效预算。"
-            )
+            st.warning("请完成赛事、日期和盘口腿选择，并提供有效预算。")
         else:
             sync_status = st.status("准备从 Polymarket 官方 API 同步…", expanded=False)
             progress_bar = st.progress(0.0, text="准备同步")
