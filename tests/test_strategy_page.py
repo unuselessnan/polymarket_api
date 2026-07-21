@@ -30,6 +30,25 @@ def _sync_report(*, price_failures=0, trade_failures=0):
     )
 
 
+def test_sync_messages_surface_excluded_match_failures():
+    report = SyncReport(
+        discovered_matches=2,
+        updated_matches=1,
+        downloaded_price_points=10,
+        failed_tokens=0,
+        failed_batches=0,
+        failed_matches=1,
+        match_failures=("Spain vs. Cabo Verde：timeout",),
+    )
+
+    assert "失败比赛 1 场" in _sync_caption(report)
+    message = _api_failure_message(report)
+    assert message is not None
+    assert "1 场比赛归档失败" in message
+    assert "Spain vs. Cabo Verde：timeout" in message
+    assert "不会回退或参与回测" in message
+
+
 def test_take_profit_grid_figure_has_requested_axes_and_one_trace_per_score():
     from polymarket_dashboard.strategy_page import _take_profit_grid_figure
     from polymarket_dashboard.take_profit_grid import (
