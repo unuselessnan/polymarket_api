@@ -248,6 +248,40 @@ def test_failed_quality_rejected_retirement_restores_the_verified_partition(
     assert read_verified_catalog(tmp_path).num_rows == 1
 
 
+def test_retirement_failure_after_catalog_publish_restores_catalog_row(
+    tmp_path, monkeypatch
+):
+    service = MatchArchiveService(RecordingClob(), RecordingData(), root=tmp_path)
+    match, groups = match_data()
+    initial = service.load_or_collect(
+        "epl", match, groups, now=KICKOFF + timedelta(hours=1)
+    )
+    service.price_client = RecordingClob(all_empty=True)
+    original_rebuild = service_module.rebuild_catalog
+
+    def failing_after_publish(root):
+        original_rebuild(root)
+        raise OSError("injected failure after catalog publish")
+
+    monkeypatch.setattr(service_module, "rebuild_catalog", failing_after_publish)
+
+    with pytest.raises(
+        ArchiveCollectionError,
+        match="local archive retirement failed: injected failure after catalog publish",
+    ):
+        service.load_or_collect(
+            "epl",
+            match,
+            groups,
+            now=KICKOFF + timedelta(hours=2),
+            refresh=True,
+        )
+
+    restored = service.load_complete("epl", 2026, "event-123")
+    assert initial is not None and restored is not None
+    assert read_verified_catalog(tmp_path).num_rows == 1
+
+
 def test_reader_from_another_service_waits_during_partition_refresh(
     tmp_path, monkeypatch
 ):

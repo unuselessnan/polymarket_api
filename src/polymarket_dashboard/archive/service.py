@@ -354,9 +354,17 @@ class MatchArchiveService:
                     os.replace(target, retired)
                     moved = True
                 rebuild_catalog(self.root)
-            except BaseException:
-                if moved:
-                    os.replace(retired, target)
+            except BaseException as error:
+                restored = False
+                try:
+                    if moved:
+                        os.replace(retired, target)
+                        restored = True
+                        rebuild_catalog(self.root)
+                except BaseException as restore_error:
+                    if restored and retired_root.exists():
+                        shutil.rmtree(retired_root)
+                    raise restore_error from error
                 if retired_root.exists():
                     shutil.rmtree(retired_root)
                 raise
