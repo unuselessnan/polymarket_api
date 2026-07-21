@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_EVEN, Decimal, InvalidOperation
 from types import MappingProxyType
 from typing import Any
 
@@ -12,6 +12,7 @@ import pyarrow as pa
 
 SCHEMA_VERSION = "2"
 DECIMAL_TYPE = pa.decimal128(38, 18)
+_COVERAGE_QUANTUM = Decimal("0.000000000000000001")
 UTC_TIMESTAMP = pa.timestamp("us", tz="UTC")
 
 
@@ -220,6 +221,11 @@ def _decimal(value: Any, *, field_name: str) -> Decimal | None:
         raise ValueError(f"{field_name}_must_be_decimal") from error
     if not result.is_finite():
         raise ValueError(f"{field_name}_must_be_finite")
+    if field_name == "coverage":
+        try:
+            return result.quantize(_COVERAGE_QUANTUM, rounding=ROUND_HALF_EVEN)
+        except InvalidOperation as error:
+            raise ValueError(f"{field_name}_must_fit_decimal") from error
     return result
 
 

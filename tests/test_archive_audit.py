@@ -52,6 +52,24 @@ def test_audit_is_schema_bound_atomic_and_idempotently_deduplicated(tmp_path):
     assert rows == [record.to_row()]
 
 
+def test_audit_quantizes_repeating_coverage_and_preserves_exact_counts(tmp_path):
+    record = replace(
+        rejection(),
+        accepted_count=150,
+        rejected_count=1,
+        expected_minutes=151,
+        coverage=Decimal(150) / Decimal(151),
+    )
+
+    result = append_audit_rejections(tmp_path, [record])
+    row = read_audit_rejections(tmp_path).to_pylist()[0]
+
+    assert result.row_count == 1
+    assert row["coverage"] == Decimal("0.993377483443708609")
+    assert row["accepted_count"] == 150
+    assert row["expected_minutes"] == 151
+
+
 def test_concurrent_audit_appends_do_not_lose_rows_and_duplicate_keys_update(tmp_path):
     records = [rejection(index) for index in range(20)]
     newer_duplicate = replace(

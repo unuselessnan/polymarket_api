@@ -215,6 +215,37 @@ def test_write_builds_exact_verified_partition_with_checksums_and_zstd(tmp_path)
     assert verification.issues == ()
 
 
+def test_write_quantizes_repeating_coverage_and_preserves_exact_counts(tmp_path):
+    coverage = Decimal(150) / Decimal(151)
+    data = replace(
+        sample_data(),
+        price_quality=(
+            {
+                "match_id": "event-123",
+                "market_id": "market-1",
+                "token_id": "token-yes",
+                "raw_count": 150,
+                "accepted_count": 150,
+                "neutral_rejected_count": 0,
+                "expected_minutes": 151,
+                "missing_minutes": 1,
+                "coverage": coverage,
+                "max_gap_minutes": 1,
+                "entry_present": True,
+                "anomaly_count": 0,
+            },
+        ),
+    )
+
+    result = write_match_partition(tmp_path, data)
+    row = read_verified_table(result.path, "price_quality").to_pylist()[0]
+
+    assert result.verification.valid
+    assert row["coverage"] == Decimal("0.993377483443708609")
+    assert row["accepted_count"] == 150
+    assert row["expected_minutes"] == 151
+
+
 def test_verification_rejects_semantically_tampered_manifest(tmp_path):
     partition = write_match_partition(tmp_path, sample_data()).path
     manifest_path = partition / "manifest.json"
