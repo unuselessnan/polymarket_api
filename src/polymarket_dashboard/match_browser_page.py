@@ -232,6 +232,7 @@ def render_match_browser_page(
 ) -> None:
     """Render the default official competition/date match-browser flow."""
     now = now_provider()
+    today = now.astimezone(ZoneInfo("Asia/Shanghai")).date()
     try:
         competitions = competition_service.load_competitions(now=now)
     except Exception as error:
@@ -250,7 +251,7 @@ def render_match_browser_page(
     )
     st.session_state.setdefault(_COMPETITION_KEY, default_id)
     st.session_state.setdefault(
-        _DATES_KEY, ((now - timedelta(days=DEFAULT_STRATEGY_LOOKBACK_DAYS)).date(), now.date())
+        _DATES_KEY, (today - timedelta(days=DEFAULT_STRATEGY_LOOKBACK_DAYS), today)
     )
     selected_id = st.selectbox(
         "赛事", options=list(by_id), key=_COMPETITION_KEY,

@@ -84,6 +84,18 @@ def test_default_browser_waits_for_click_then_queries_epl_and_paginates():
     assert any("第 2 / 2 页" in item.value for item in app.markdown)
 
 
+def test_default_dates_use_the_shanghai_calendar_day_near_utc_midnight():
+    script = SCRIPT.replace(
+        "NOW = datetime(2026, 7, 20, 12, tzinfo=UTC)",
+        "NOW = datetime(2026, 7, 20, 16, 30, tzinfo=UTC)",
+    )
+
+    app = AppTest.from_string(script, default_timeout=10).run()
+
+    assert not app.exception
+    assert app.date_input[0].value == (date(2025, 7, 21), date(2026, 7, 21))
+
+
 def test_empty_successful_search_shows_count_and_clear_info_state():
     script = SCRIPT.replace(
         'return [payload(str(index), f"game-{index}") for index in range(21)]', "return []"

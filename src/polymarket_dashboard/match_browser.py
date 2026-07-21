@@ -64,9 +64,9 @@ def match_search_scope_key(scope: MatchSearchScope) -> str:
 
 def match_search_bounds(scope: MatchSearchScope) -> tuple[datetime, datetime]:
     start = datetime.combine(scope.start_date, time.min, tzinfo=SHANGHAI).astimezone(UTC)
-    end = datetime.combine(scope.end_date, time(23, 59, 59), tzinfo=SHANGHAI).astimezone(
-        UTC
-    )
+    end = datetime.combine(
+        scope.end_date + timedelta(days=1), time.min, tzinfo=SHANGHAI
+    ).astimezone(UTC)
     return start, end
 
 
@@ -74,13 +74,10 @@ def _match_search_windows(scope: MatchSearchScope) -> tuple[tuple[datetime, date
     search_start, search_end = match_search_bounds(scope)
     windows: list[tuple[datetime, datetime]] = []
     window_start = search_start
-    while window_start <= search_end:
-        window_end = min(
-            window_start + timedelta(days=MATCH_SEARCH_WINDOW_DAYS) - timedelta(seconds=1),
-            search_end,
-        )
+    while window_start < search_end:
+        window_end = min(window_start + timedelta(days=MATCH_SEARCH_WINDOW_DAYS), search_end)
         windows.append((window_start, window_end))
-        window_start = window_end + timedelta(seconds=1)
+        window_start = window_end
     return tuple(windows)
 
 
@@ -132,6 +129,7 @@ def search_matches(
 
     by_game_id: dict[str, EventGroup] = {}
     ignored_events = 0
+    search_start, search_end = match_search_bounds(scope)
 
     for payload in payloads:
         try:
@@ -139,7 +137,10 @@ def search_matches(
         except (KeyError, TypeError, ValueError):
             ignored_events += 1
             continue
-        if not _is_match_root(event, scope.competition_id):
+        if (
+            not _is_match_root(event, scope.competition_id)
+            or not search_start <= event.start_time < search_end
+        ):
             ignored_events += 1
             continue
 

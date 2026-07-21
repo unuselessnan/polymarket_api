@@ -36,7 +36,7 @@ def event_payload(
     *,
     game_id: str | None = "game-1",
     series_slug: str = "soccer-epl",
-    start_time: str | None = "2026-07-04T12:00:00Z",
+    start_time: str | None = "2026-07-01T12:00:00Z",
     volume: float = 100,
     market_types: tuple[str, ...] = ("moneyline",),
     series_ids: tuple[str, ...] = ("competition-1",),
@@ -102,7 +102,7 @@ def test_scope_key_is_deterministic_and_bounds_cover_full_shanghai_dates():
     assert match_search_scope_key(scope) == "123:2026-07-01:2026-07-03"
     assert match_search_bounds(scope) == (
         datetime(2026, 6, 30, 16, tzinfo=UTC),
-        datetime(2026, 7, 3, 15, 59, 59, tzinfo=UTC),
+        datetime(2026, 7, 3, 16, tzinfo=UTC),
     )
 
 
@@ -114,7 +114,7 @@ def test_search_matches_uses_official_bounds_filters_deduplicates_and_sorts():
     )
     lower_volume = event_payload("c-event", game_id="volume", volume=1)
     higher_volume = event_payload("b-event", game_id="volume", volume=2)
-    later = event_payload("later", game_id="later", start_time="2026-07-05T12:00:00Z")
+    later = event_payload("later", game_id="later", start_time="2026-07-03T12:00:00Z")
     client = FakeGammaClient(
         search_events=[
             fewer_markets,
@@ -134,7 +134,7 @@ def test_search_matches_uses_official_bounds_filters_deduplicates_and_sorts():
         (
             ["competition-1"],
             datetime(2026, 6, 30, 16, tzinfo=UTC),
-            datetime(2026, 7, 3, 15, 59, 59, tzinfo=UTC),
+            datetime(2026, 7, 3, 16, tzinfo=UTC),
         )
     ]
     assert result.scope_key == "competition-1:2026-07-01:2026-07-03"
@@ -144,7 +144,9 @@ def test_search_matches_uses_official_bounds_filters_deduplicates_and_sorts():
 
 def test_search_matches_splits_long_ranges_and_deduplicates_window_boundaries():
     scope = MatchSearchScope("competition-1", date(2026, 1, 1), date(2026, 3, 5))
-    client = FakeGammaClient(search_events=[event_payload("only-match")])
+    client = FakeGammaClient(
+        search_events=[event_payload("only-match", start_time="2026-02-01T12:00:00Z")]
+    )
 
     result = search_matches(client, scope)
 
@@ -153,9 +155,9 @@ def test_search_matches_splits_long_ranges_and_deduplicates_window_boundaries():
     assert len(calls) > 1
     assert calls[0][1] == full_start
     assert calls[-1][2] == full_end
-    assert all(end - start < timedelta(days=31) for _, start, end in calls)
+    assert all(end - start <= timedelta(days=31) for _, start, end in calls)
     assert all(
-        current[2] + timedelta(seconds=1) == following[1]
+        current[2] == following[1]
         for current, following in zip(calls[:-1], calls[1:], strict=True)
     )
     assert [match.id for match in result.matches] == ["only-match"]
@@ -189,6 +191,46 @@ def test_search_matches_fetches_date_windows_concurrently():
     )
 
     assert client.max_active_calls >= 2
+
+
+def test_search_matches_does_not_drop_fractional_seconds_between_windows():
+    scope = MatchSearchScope("competition-1", date(2026, 1, 1), date(2026, 3, 5))
+    search_start, _ = match_search_bounds(scope)
+    event_time = search_start + timedelta(days=31) - timedelta(microseconds=500_000)
+    event = event_payload("fractional", start_time=event_time.isoformat())
+
+    class BoundaryClient(FakeGammaClient):
+        def list_events_by_series(
+            self, series_ids, *, start_time_min=None, start_time_max=None
+        ):
+            if start_time_min <= event_time <= start_time_max:
+                return [event]
+            return []
+
+    result = search_matches(BoundaryClient(), scope)
+
+    assert [match.id for match in result.matches] == ["fractional"]
+
+
+def test_search_matches_post_filters_the_exclusive_end_of_the_shanghai_range():
+    scope = MatchSearchScope("competition-1", date(2026, 7, 1), date(2026, 7, 3))
+    _, search_end = match_search_bounds(scope)
+    inside = event_payload(
+        "inside",
+        game_id="inside",
+        start_time=(search_end - timedelta(microseconds=1)).isoformat(),
+    )
+    outside = event_payload(
+        "outside",
+        game_id="outside",
+        start_time=search_end.isoformat(),
+    )
+    client = FakeGammaClient(search_events=[inside, outside])
+
+    result = search_matches(client, scope)
+
+    assert [match.id for match in result.matches] == ["inside"]
+    assert result.ignored_events == 1
 
 
 def test_search_matches_uses_event_id_as_deterministic_duplicate_tiebreaker():
