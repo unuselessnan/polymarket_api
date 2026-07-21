@@ -10,7 +10,7 @@ from typing import Any
 
 import pyarrow as pa
 
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
 DECIMAL_TYPE = pa.decimal128(38, 18)
 UTC_TIMESTAMP = pa.timestamp("us", tz="UTC")
 
@@ -30,13 +30,41 @@ MATCH_SCHEMA = _schema(
     [
         pa.field("competition", pa.string(), nullable=False),
         pa.field("match_id", pa.string(), nullable=False),
+        pa.field("game_id", pa.string()),
+        pa.field("root_event_id", pa.string()),
+        pa.field("root_slug", pa.string()),
         pa.field("title", pa.string(), nullable=False),
         pa.field("kickoff_utc", UTC_TIMESTAMP, nullable=False),
         pa.field("finished_utc", UTC_TIMESTAMP, nullable=False),
         pa.field("window_start_utc", UTC_TIMESTAMP, nullable=False),
         pa.field("window_end_utc", UTC_TIMESTAMP, nullable=False),
         pa.field("closed", pa.bool_(), nullable=False),
+        pa.field("ended", pa.bool_()),
+        pa.field("score", pa.string()),
+        pa.field("volume", DECIMAL_TYPE),
+        pa.field("finished_source", pa.string()),
         pa.field("generated_utc", UTC_TIMESTAMP, nullable=False),
+    ],
+)
+
+
+EVENTS_SCHEMA = _schema(
+    "events",
+    [
+        pa.field("match_id", pa.string(), nullable=False),
+        pa.field("event_id", pa.string(), nullable=False),
+        pa.field("title", pa.string(), nullable=False),
+        pa.field("slug", pa.string()),
+        pa.field("game_id", pa.string()),
+        pa.field("series_slug", pa.string()),
+        pa.field("series_ids", pa.string()),
+        pa.field("start_time", UTC_TIMESTAMP),
+        pa.field("finished_time", UTC_TIMESTAMP),
+        pa.field("closed", pa.bool_(), nullable=False),
+        pa.field("ended", pa.bool_(), nullable=False),
+        pa.field("score", pa.string()),
+        pa.field("volume", DECIMAL_TYPE),
+        pa.field("is_root", pa.bool_(), nullable=False),
     ],
 )
 
@@ -44,15 +72,20 @@ MARKETS_SCHEMA = _schema(
     "markets",
     [
         pa.field("match_id", pa.string(), nullable=False),
+        pa.field("event_id", pa.string()),
         pa.field("market_id", pa.string(), nullable=False),
         pa.field("condition_id", pa.string(), nullable=False),
         pa.field("question", pa.string()),
+        pa.field("label", pa.string()),
         pa.field("slug", pa.string()),
         pa.field("family", pa.string(), nullable=False),
+        pa.field("market_type", pa.string()),
         pa.field("line", DECIMAL_TYPE),
-        pa.field("tick_size", DECIMAL_TYPE, nullable=False),
+        pa.field("tick_size", DECIMAL_TYPE),
         pa.field("volume", DECIMAL_TYPE),
         pa.field("order_book_enabled", pa.bool_(), nullable=False),
+        pa.field("closed", pa.bool_()),
+        pa.field("closed_time", UTC_TIMESTAMP),
         pa.field("accepted", pa.bool_(), nullable=False),
     ],
 )
@@ -65,6 +98,7 @@ OUTCOMES_SCHEMA = _schema(
         pa.field("outcome_index", pa.int32(), nullable=False),
         pa.field("outcome_label", pa.string(), nullable=False),
         pa.field("token_id", pa.string(), nullable=False),
+        pa.field("outcome_price", DECIMAL_TYPE),
         pa.field("selected", pa.bool_(), nullable=False),
     ],
 )
@@ -78,6 +112,25 @@ PRICES_SCHEMA = _schema(
         pa.field("timestamp_utc", UTC_TIMESTAMP, nullable=False),
         pa.field("price", DECIMAL_TYPE, nullable=False),
         pa.field("source", pa.string(), nullable=False),
+    ],
+)
+
+
+PRICE_QUALITY_SCHEMA = _schema(
+    "price_quality",
+    [
+        pa.field("match_id", pa.string(), nullable=False),
+        pa.field("market_id", pa.string(), nullable=False),
+        pa.field("token_id", pa.string(), nullable=False),
+        pa.field("raw_count", pa.int64(), nullable=False),
+        pa.field("accepted_count", pa.int64(), nullable=False),
+        pa.field("neutral_rejected_count", pa.int64(), nullable=False),
+        pa.field("expected_minutes", pa.int64(), nullable=False),
+        pa.field("missing_minutes", pa.int64(), nullable=False),
+        pa.field("coverage", DECIMAL_TYPE, nullable=False),
+        pa.field("max_gap_minutes", pa.int64(), nullable=False),
+        pa.field("entry_present", pa.bool_(), nullable=False),
+        pa.field("anomaly_count", pa.int64(), nullable=False),
     ],
 )
 
@@ -127,6 +180,8 @@ CATALOG_SCHEMA = _schema(
         pa.field("competition", pa.string(), nullable=False),
         pa.field("kickoff_year", pa.int32(), nullable=False),
         pa.field("match_id", pa.string(), nullable=False),
+        pa.field("game_id", pa.string()),
+        pa.field("root_slug", pa.string()),
         pa.field("title", pa.string(), nullable=False),
         pa.field("kickoff_utc", UTC_TIMESTAMP, nullable=False),
         pa.field("finished_utc", UTC_TIMESTAMP, nullable=False),
@@ -142,9 +197,11 @@ CATALOG_SCHEMA = _schema(
 ALL_SCHEMAS: Mapping[str, pa.Schema] = MappingProxyType(
     {
         "match": MATCH_SCHEMA,
+        "events": EVENTS_SCHEMA,
         "markets": MARKETS_SCHEMA,
         "outcomes": OUTCOMES_SCHEMA,
         "prices": PRICES_SCHEMA,
+        "price_quality": PRICE_QUALITY_SCHEMA,
         "trades": TRADES_SCHEMA,
         "rejections": REJECTIONS_SCHEMA,
         "catalog": CATALOG_SCHEMA,
@@ -218,10 +275,12 @@ __all__ = [
     "ALL_SCHEMAS",
     "CATALOG_SCHEMA",
     "DECIMAL_TYPE",
+    "EVENTS_SCHEMA",
     "MARKETS_SCHEMA",
     "MATCH_SCHEMA",
     "OUTCOMES_SCHEMA",
     "PRICES_SCHEMA",
+    "PRICE_QUALITY_SCHEMA",
     "REJECTIONS_SCHEMA",
     "SCHEMA_VERSION",
     "TRADES_SCHEMA",

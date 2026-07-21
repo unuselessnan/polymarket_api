@@ -780,8 +780,8 @@ def test_exact_score_page_warns_when_the_legal_cap_is_below_grid_start():
         "min_tick_size=0.01,",
         1,
     ).replace(
-        "PricePoint(match_kickoff - timedelta(minutes=60), 0.1)",
-        "PricePoint(match_kickoff - timedelta(minutes=60), 0.999)",
+        "PricePoint(match_kickoff - timedelta(minutes=30), 0.3)",
+        "PricePoint(match_kickoff - timedelta(minutes=30), 0.999)",
         1,
     )
     app = AppTest.from_string(script, default_timeout=10).run()

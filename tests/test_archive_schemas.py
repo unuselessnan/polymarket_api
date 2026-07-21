@@ -17,9 +17,11 @@ from polymarket_dashboard.archive.schemas import (
 def test_every_archive_schema_is_explicit_versioned_and_uses_safe_value_types():
     assert set(ALL_SCHEMAS) == {
         "match",
+        "events",
         "markets",
         "outcomes",
         "prices",
+        "price_quality",
         "trades",
         "rejections",
         "catalog",
@@ -82,7 +84,13 @@ def test_rows_round_trip_utc_timestamps_and_fixed_point_decimals(tmp_path):
 
 
 def test_storage_contract_has_a_package_level_public_api():
-    assert archive.SCHEMA_VERSION == "1"
+    assert archive.SCHEMA_VERSION == "2"
+    assert archive.EVENTS_SCHEMA.names[:3] == ["match_id", "event_id", "title"]
+    assert archive.PRICE_QUALITY_SCHEMA.names[:3] == [
+        "match_id",
+        "market_id",
+        "token_id",
+    ]
     assert archive.MatchPartitionData.__name__ == "MatchPartitionData"
     assert archive.ArchiveReader.__name__ == "ArchiveReader"
     assert archive.write_match_partition.__name__ == "write_match_partition"

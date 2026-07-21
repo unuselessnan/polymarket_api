@@ -1,11 +1,17 @@
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 from threading import Barrier, Event, Lock, get_ident
 from time import sleep
 
 import pytest
 
+from polymarket_dashboard.archive.service import (
+    ArchivedMatchBundle,
+    ArchiveLoadResult,
+    MatchArchiveService,
+)
 from polymarket_dashboard.backtest import (
     EXACT_SCORE_KEYS,
     BacktestConfig,
@@ -13,7 +19,7 @@ from polymarket_dashboard.backtest import (
     run_backtest,
 )
 from polymarket_dashboard.history import HistoryFetchResult
-from polymarket_dashboard.models import PricePoint, TradePoint
+from polymarket_dashboard.models import EventGroup, PricePoint, ResolvedMatch, TradePoint
 from polymarket_dashboard.strategy_sync import (
     StrategyDataService,
     SyncProgressEvent,
@@ -331,6 +337,176 @@ def test_fetch_dataset_reads_everything_directly_without_a_repository():
     assert [market.prices for market in second.matches[0].markets] == [
         market.prices for market in first.matches[0].markets
     ]
+
+
+def test_terminal_archive_hit_skips_detail_history_and_trades_and_omits_rejected_leg():
+    gamma = FakeGammaClient()
+    gamma.events = event_payloads()
+    root_payload, exact_payload = deepcopy(gamma.events)
+    exact_payload["markets"] = [
+        market
+        for market in exact_payload["markets"]
+        if market["groupItemTitle"] == "1-0"
+    ]
+    exact_payload["markets"][0]["outcomes"] = '["Yes"]'
+    exact_payload["markets"][0]["clobTokenIds"] = '["token-1-0"]'
+    exact_payload["markets"][0]["outcomePrices"] = '["1"]'
+    root = EventGroup.from_api(root_payload)
+    exact = EventGroup.from_api(exact_payload)
+    cached = ArchiveLoadResult(
+        bundle=ArchivedMatchBundle(
+            ResolvedMatch(root, root.game_id or ""),
+            (root, exact),
+            HistoryFetchResult(
+                histories={
+                    "token-1-0": (
+                        PricePoint(KICKOFF - timedelta(minutes=30), 0.3),
+                    )
+                },
+                failures={},
+            ),
+            TradeFetchResult(
+                trades={
+                    "token-1-0": (
+                        TradePoint(KICKOFF, 0.8, "BUY", 10.0, "trade-1"),
+                    )
+                },
+                failures={},
+            ),
+        ),
+        source="archive",
+        path=Path("D:/poly_data/archive"),
+        exclusions=(),
+    )
+
+    class Archive:
+        def __init__(self):
+            self.calls = []
+
+        def load_complete(self, competition_id, kickoff_year, match_id):
+            self.calls.append((competition_id, kickoff_year, match_id))
+            return cached
+
+    archive = Archive()
+    history = RecordingHistoryLoader()
+    trades = RecordingTradeLoader()
+    service = StrategyDataService(
+        gamma, history, trades, archive_service=archive
+    )
+    selected = BacktestConfig(
+        competition_ids=("10188",),
+        date_mode="custom",
+        start_date=date(2026, 7, 1),
+        end_date=date(2026, 7, 31),
+    )
+
+    dataset = service.fetch_dataset(selected, now=NOW)
+
+    assert archive.calls == [("10188", 2026, "636329")]
+    assert gamma.event_detail_calls == []
+    assert history.calls == []
+    assert trades.calls == []
+    assert [market.market_key for market in dataset.matches[0].markets] == ["1-0"]
+    assert dataset.matches[0].markets[0].prices[0].probability == 0.3
+
+
+def test_terminal_strategy_miss_collects_all_related_events_then_reuses_archive(tmp_path):
+    gamma = FakeGammaClient()
+    gamma.events = event_payloads()
+    gamma.events[0]["markets"][0]["conditionId"] = "condition-moneyline"
+
+    class Clob:
+        def __init__(self):
+            self.calls = []
+
+        def get_batch_price_history(
+            self, token_ids, *, start_ts, end_ts, fidelity
+        ):
+            self.calls.append((tuple(token_ids), start_ts, end_ts, fidelity))
+            return {
+                token_id: [
+                    {"t": timestamp, "p": "0.3"}
+                    for timestamp in range(start_ts, end_ts + 1, 60)
+                ]
+                for token_id in token_ids
+            }
+
+    class Data:
+        def __init__(self):
+            self.calls = []
+
+        def get_market_trades(self, condition_id, *, start_ts, end_ts):
+            self.calls.append((condition_id, start_ts, end_ts))
+            return []
+
+    clob = Clob()
+    data = Data()
+    archive = MatchArchiveService(clob, data, root=tmp_path)
+    history = RecordingHistoryLoader()
+    trades = RecordingTradeLoader()
+    service = StrategyDataService(
+        gamma, history, trades, archive_service=archive
+    )
+    selected = BacktestConfig(
+        competition_ids=("10188",),
+        date_mode="custom",
+        start_date=date(2026, 7, 1),
+        end_date=date(2026, 7, 31),
+    )
+
+    first = service.fetch_dataset(selected, now=NOW)
+    detail_calls_after_first = list(gamma.event_detail_calls)
+    clob_calls_after_first = list(clob.calls)
+    data_calls_after_first = list(data.calls)
+    second = service.fetch_dataset(selected, now=NOW + timedelta(minutes=1))
+
+    assert set(detail_calls_after_first) == {"636329", "636345"}
+    assert gamma.event_detail_calls == detail_calls_after_first
+    assert len(clob_calls_after_first) == 2
+    assert all(call[3] == 1 and len(call[0]) <= 20 for call in clob_calls_after_first)
+    assert clob.calls == clob_calls_after_first
+    assert data.calls == data_calls_after_first
+    assert history.calls == []
+    assert trades.calls == []
+    assert first.matches == second.matches
+
+
+def test_all_low_quality_archive_tokens_are_omitted_from_strategy_dataset(tmp_path):
+    gamma = FakeGammaClient()
+    gamma.events = event_payloads()
+    gamma.events[0]["markets"][0]["conditionId"] = "condition-moneyline"
+
+    class EmptyClob:
+        def get_batch_price_history(
+            self, token_ids, *, start_ts, end_ts, fidelity
+        ):
+            return {token_id: [] for token_id in token_ids}
+
+    class NoTrades:
+        def get_market_trades(self, condition_id, *, start_ts, end_ts):
+            raise AssertionError("trades must not be fetched for rejected tokens")
+
+    history = RecordingHistoryLoader()
+    trades = RecordingTradeLoader()
+    service = StrategyDataService(
+        gamma,
+        history,
+        trades,
+        archive_service=MatchArchiveService(EmptyClob(), NoTrades(), root=tmp_path),
+    )
+    selected = BacktestConfig(
+        competition_ids=("10188",),
+        date_mode="custom",
+        start_date=date(2026, 7, 1),
+        end_date=date(2026, 7, 31),
+    )
+
+    dataset = service.fetch_dataset(selected, now=NOW)
+
+    assert dataset.matches == ()
+    assert history.calls == []
+    assert trades.calls == []
+    assert not (tmp_path / "dataset").exists()
 
 
 def test_fetch_dataset_refreshes_lifecycle_while_reusing_cached_event_list():
@@ -947,7 +1123,7 @@ def test_fetch_dataset_preserves_match_when_all_selected_markets_are_absent():
     assert trades.calls == []
 
 
-def test_fetch_dataset_requests_history_from_entry_utc_minute_start():
+def test_fetch_dataset_requests_history_from_thirty_minutes_before_kickoff():
     gamma = FakeGammaClient()
     gamma.events = event_payloads()
     kickoff_with_seconds = KICKOFF + timedelta(seconds=30)
@@ -966,4 +1142,4 @@ def test_fetch_dataset_requests_history_from_entry_utc_minute_start():
 
     service.fetch_dataset(selected, now=NOW)
 
-    assert history.calls[0][1] == int((KICKOFF - timedelta(minutes=60)).timestamp())
+    assert history.calls[0][1] == int((KICKOFF - timedelta(minutes=30)).timestamp())

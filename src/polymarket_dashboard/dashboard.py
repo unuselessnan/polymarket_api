@@ -116,7 +116,7 @@ def history_window(
     finished: datetime | None = None,
     match_closed: bool | None = None,
 ) -> tuple[int, int] | None:
-    """Return the official match window: one hour pre-kickoff through full time."""
+    """Return the official match window: thirty minutes pre-kickoff through full time."""
     selected = [market for market in group.markets if market.id in set(selected_market_ids)]
     if not selected:
         raise ValueError("请至少选择一个盘口")
@@ -124,7 +124,7 @@ def history_window(
     closes = [market.closed_time for market in selected if market.closed_time is not None]
     match_start = kickoff or group.start_time
     if match_start is not None:
-        start = match_start - timedelta(hours=1)
+        start = match_start - timedelta(minutes=30)
     elif starts:
         start = min(starts)
     else:

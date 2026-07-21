@@ -170,7 +170,7 @@ def test_totals_series_resolves_outcome_by_name_and_sorts_numeric_lines():
     ]
 
 
-def test_history_window_runs_from_one_hour_before_kickoff_to_final_whistle():
+def test_history_window_runs_from_thirty_minutes_before_kickoff_to_final_whistle():
     exact = group(
         "654635",
         "Brazil vs. Norway - Exact Score",
@@ -187,7 +187,7 @@ def test_history_window_runs_from_one_hour_before_kickoff_to_final_whistle():
     )
 
     assert window == (
-        int(datetime(2026, 7, 5, 19, tzinfo=UTC).timestamp()),
+        int(datetime(2026, 7, 5, 19, 30, tzinfo=UTC).timestamp()),
         int(datetime(2026, 7, 5, 22, 4, 23, tzinfo=UTC).timestamp()),
     )
 
@@ -210,7 +210,7 @@ def test_history_window_for_live_match_ends_at_current_time():
     )
 
     assert window == (
-        int(datetime(2026, 7, 5, 19, tzinfo=UTC).timestamp()),
+        int(datetime(2026, 7, 5, 19, 30, tzinfo=UTC).timestamp()),
         int(now.timestamp()),
     )
 
@@ -241,7 +241,7 @@ def test_history_window_falls_back_to_selected_market_times():
     )
 
 
-def test_history_window_is_empty_before_the_one_hour_pre_match_window():
+def test_history_window_is_empty_before_the_thirty_minute_pre_match_window():
     exact = group(
         "654635",
         "Brazil vs. Norway - Exact Score",

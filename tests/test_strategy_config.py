@@ -64,7 +64,7 @@ def test_totals_backtest_keeps_missing_leg_budget_uninvested():
         outcome_label="Over",
         token_id="over-2.5",
         settlement_value=1.0,
-        prices=(PricePoint(kickoff - timedelta(minutes=60), 0.25),),
+        prices=(PricePoint(kickoff - timedelta(minutes=30), 0.25),),
         min_tick_size=0.001,
     )
     match = MatchBacktestData(

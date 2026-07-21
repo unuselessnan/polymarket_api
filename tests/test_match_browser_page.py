@@ -313,3 +313,108 @@ st.caption("detail state: " + detail_state)
 
     assert "比赛详情加载失败" in app.error[0].value
     assert app.caption[-1].value == "detail state: clear"
+
+
+def test_terminal_list_selection_uses_archive_before_gamma_detail():
+    script = r'''
+import streamlit as st
+from datetime import UTC, date, datetime
+from pathlib import Path
+from polymarket_dashboard.archive.service import ArchiveLoadResult, ArchivedMatchBundle
+from polymarket_dashboard.history import HistoryFetchResult
+from polymarket_dashboard.match_browser import MatchSearchResult, MatchSearchScope
+from polymarket_dashboard.match_browser_page import _render_results
+from polymarket_dashboard.models import EventGroup, ResolvedMatch
+from polymarket_dashboard.trades import TradeFetchResult
+
+payload = {
+    "id": "100", "title": "Home vs Away", "slug": "home-away",
+    "gameId": "game-100", "seriesSlug": "soccer-epl",
+    "series": [{"id": "10188"}], "startTime": "2026-07-19T12:00:00Z",
+    "finishedTimestamp": "2026-07-19T14:00:00Z", "closed": True, "ended": True,
+    "markets": [{"id": "market", "conditionId": "condition",
+                 "sportsMarketType": "moneyline", "outcomes": '["Home"]',
+                 "clobTokenIds": '["home"]', "enableOrderBook": True}],
+}
+event = EventGroup.from_api(payload)
+archive_result = ArchiveLoadResult(
+    ArchivedMatchBundle(
+        ResolvedMatch(event, "game-100"), (event,),
+        HistoryFetchResult(histories={"home": ()}, failures={}),
+        TradeFetchResult(trades={"home": ()}, failures={}),
+    ),
+    "archive", Path("D:/poly_data/archive"), (),
+)
+
+class Archive:
+    def load_complete(self, competition_id, kickoff_year, match_id):
+        return archive_result
+class Gamma:
+    def get_event_by_id(self, event_id):
+        raise AssertionError("Gamma detail must not be called on archive hit")
+
+_render_results(
+    MatchSearchResult("scope", (event,), 0),
+    MatchSearchScope("10188", date(2026, 7, 1), date(2026, 7, 20)),
+    Gamma(), datetime(2026, 7, 20, tzinfo=UTC), archive_service=Archive(),
+)
+source = st.session_state.get("match_browser_archive_result")
+st.caption("source=" + (source.source if source else "missing"))
+'''
+    app = AppTest.from_string(script, default_timeout=10).run()
+    assert not app.exception
+
+    next(button for button in app.button if button.label.startswith("查看 ·")).click()
+    app.run()
+
+    assert not app.exception
+    assert app.caption[-1].value == "source=archive"
+
+
+def test_advanced_slug_uses_catalog_archive_before_direct_gamma_loader():
+    script = r'''
+import streamlit as st
+from datetime import UTC, datetime
+from pathlib import Path
+from polymarket_dashboard.archive.service import ArchiveLoadResult, ArchivedMatchBundle
+from polymarket_dashboard.history import HistoryFetchResult
+from polymarket_dashboard.match_browser_page import _render_advanced
+from polymarket_dashboard.models import EventGroup, ResolvedMatch
+from polymarket_dashboard.trades import TradeFetchResult
+
+event = EventGroup.from_api({
+    "id": "100", "title": "Home vs Away", "slug": "home-away",
+    "gameId": "game-100", "series": [{"id": "10188"}],
+    "startTime": "2026-07-19T12:00:00Z", "closed": True, "ended": True,
+    "markets": [],
+})
+result = ArchiveLoadResult(
+    ArchivedMatchBundle(
+        ResolvedMatch(event, "game-100"), (event,),
+        HistoryFetchResult(histories={}, failures={}),
+        TradeFetchResult(trades={}, failures={}),
+    ),
+    "archive", Path("D:/poly_data/archive"), (),
+)
+
+class Archive:
+    def find_complete(self, kind, value):
+        assert (kind, value) == ("slug", "home-away")
+        return result
+def direct_loader(*args, **kwargs):
+    raise AssertionError("direct Gamma loader must not run on archive hit")
+
+_render_advanced(
+    direct_loader, archive_service=Archive(), competition_id="10188",
+    now=datetime(2026, 7, 20, tzinfo=UTC),
+)
+source = st.session_state.get("match_browser_archive_result")
+st.caption("source=" + (source.source if source else "missing"))
+'''
+    app = AppTest.from_string(script, default_timeout=10).run()
+    app.text_input[0].set_value("home-away")
+    app.button[0].click()
+    app.run()
+
+    assert not app.exception
+    assert app.caption[-1].value == "source=archive"

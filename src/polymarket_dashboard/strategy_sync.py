@@ -12,6 +12,7 @@ from queue import Empty, Queue
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
+from .archive.service import ArchiveLoadResult, MatchArchiveService
 from .backtest import (
     BacktestConfig,
     DateMode,
@@ -21,7 +22,7 @@ from .backtest import (
 )
 from .dashboard import EXACT_SCORE_PATTERN
 from .history import HistoryFetchResult
-from .models import EventGroup, MarketInfo, MarketSeries
+from .models import EventGroup, MarketInfo, MarketSeries, ResolvedMatch
 from .trades import TradeFetchResult
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -33,6 +34,73 @@ HistoryLoader = Callable[
     HistoryFetchResult,
 ]
 TradeLoader = Callable[[tuple[MarketSeries, ...], int, int, bool], TradeFetchResult]
+
+
+def _archived_history_result(
+    archive: ArchiveLoadResult,
+    series: list[MarketSeries],
+    start_ts: int,
+    end_ts: int,
+) -> HistoryFetchResult:
+    token_ids = {item.token_id for item in series}
+    start = datetime.fromtimestamp(start_ts, tz=UTC)
+    end = datetime.fromtimestamp(end_ts, tz=UTC)
+    stored = archive.bundle.history
+    return HistoryFetchResult(
+        histories={
+            token_id: tuple(
+                point
+                for point in stored.histories.get(token_id, ())
+                if start <= point.timestamp_utc <= end
+            )
+            for token_id in token_ids
+            if token_id in stored.histories
+        },
+        failures={
+            token_id: message
+            for token_id, message in stored.failures.items()
+            if token_id in token_ids
+        },
+        failed_batches=stored.failed_batches,
+        quality={
+            token_id: quality
+            for token_id, quality in stored.quality.items()
+            if token_id in token_ids
+        },
+    )
+
+
+def _archived_trade_result(
+    archive: ArchiveLoadResult,
+    series: tuple[MarketSeries, ...],
+    start_ts: int,
+    end_ts: int,
+) -> TradeFetchResult:
+    token_ids = {item.token_id for item in series}
+    start = datetime.fromtimestamp(start_ts, tz=UTC)
+    end = datetime.fromtimestamp(end_ts, tz=UTC)
+    stored = archive.bundle.trades
+    return TradeFetchResult(
+        trades={
+            token_id: tuple(
+                point
+                for point in stored.trades.get(token_id, ())
+                if start <= point.timestamp_utc <= end
+            )
+            for token_id in token_ids
+            if token_id in stored.trades
+        },
+        failures={
+            token_id: message
+            for token_id, message in stored.failures.items()
+            if token_id in token_ids
+        },
+        quality={
+            token_id: quality
+            for token_id, quality in stored.quality.items()
+            if token_id in token_ids
+        },
+    )
 
 
 class StrategyGammaClient(Protocol):
@@ -148,6 +216,7 @@ class _MatchSyncJob:
     match_total: int
     root: EventGroup
     strategy_group: EventGroup
+    related_groups: tuple[EventGroup, ...]
     competition: CompetitionInfo | None
     lifecycle: _MatchLifecycle
 
@@ -389,6 +458,7 @@ class StrategyDataService:
         history_loader: HistoryLoader,
         trade_loader: TradeLoader,
         max_workers: int = DEFAULT_MAX_WORKERS,
+        archive_service: MatchArchiveService | None = None,
     ) -> None:
         if max_workers <= 0:
             raise ValueError("max_workers must be greater than zero")
@@ -396,6 +466,7 @@ class StrategyDataService:
         self.history_loader = history_loader
         self.trade_loader = trade_loader
         self.max_workers = max_workers
+        self.archive_service = archive_service
         self._competition_catalog: list[CompetitionInfo] = []
         self._event_group_cache: dict[
             tuple[tuple[str, ...], datetime | None, datetime | None],
@@ -594,10 +665,15 @@ class StrategyDataService:
         match_index: int,
         match_total: int,
         lifecycle: _MatchLifecycle,
+        archive_result: ArchiveLoadResult | None = None,
         progress: ProgressCallback | None = None,
     ) -> StrategyDataset:
         """Fetch one pre-associated match without mutating shared sync state."""
-        roots = [group for group in groups if group.has_market_type("moneyline")]
+        if archive_result is not None:
+            groups = archive_result.bundle.groups
+            roots = [archive_result.bundle.match.root_event]
+        else:
+            roots = [group for group in groups if group.has_market_type("moneyline")]
         market_type = _strategy_market_type(config)
         strategy_groups = [
             group for group in groups if group.has_market_type(market_type)
@@ -638,7 +714,8 @@ class StrategyDataService:
                 match_index=match_index,
                 match_total=match_total,
             )
-            strategy_group = self._complete_strategy_group(strategy_group, config)
+            if archive_result is None:
+                strategy_group = self._complete_strategy_group(strategy_group, config)
             competition = next(
                 (
                     item
@@ -677,25 +754,24 @@ class StrategyDataService:
                 ended=ended,
                 now=now,
             )
-            typed_markets = {
-                leg.key: market
-                for leg in config.selected_legs
-                if (
-                    market := _strategy_market(
-                        strategy_group.markets,
-                        config,
-                        leg.key,
-                    )
+            typed_markets: dict[str, MarketInfo] = {}
+            outcome_indexes: dict[str, int] = {}
+            for leg in config.selected_legs:
+                market = _strategy_market(
+                    strategy_group.markets,
+                    config,
+                    leg.key,
                 )
-                is not None
-            }
-            outcome_indexes = {
-                key: _outcome_index(
-                    market,
-                    config.leg_for_key(key).outcome_label,
-                )
-                for key, market in typed_markets.items()
-            }
+                if market is None:
+                    continue
+                try:
+                    outcome_index = _outcome_index(market, leg.outcome_label)
+                except ValueError:
+                    if archive_result is not None:
+                        continue
+                    raise
+                typed_markets[leg.key] = market
+                outcome_indexes[leg.key] = outcome_index
             series = [
                 MarketSeries(
                     market_id=market.id,
@@ -712,7 +788,7 @@ class StrategyDataService:
                 )
                 for key, market in typed_markets.items()
             ]
-            window_start = _utc_minute_start(root.start_time - timedelta(minutes=60))
+            window_start = _utc_minute_start(root.start_time - timedelta(minutes=30))
             history_series: list[MarketSeries] = []
             history_targets: dict[str, tuple[datetime, bool]] = {}
             invalid_history_tokens: set[str] = set()
@@ -738,22 +814,30 @@ class StrategyDataService:
                     match_index=match_index,
                     match_total=match_total,
                 )
-                try:
-                    history_result = self.history_loader(
+                if archive_result is not None:
+                    history_result = _archived_history_result(
+                        archive_result,
                         history_series,
                         int(window_start.timestamp()),
                         int(history_end.timestamp()),
-                        ended,
                     )
-                except Exception as error:  # noqa: BLE001 - report direct API failure
-                    message = str(error) or error.__class__.__name__
-                    history_result = HistoryFetchResult(
-                        histories={},
-                        failures=dict.fromkeys(
-                            (item.token_id for item in history_series), message
-                        ),
-                        failed_batches=1,
-                    )
+                else:
+                    try:
+                        history_result = self.history_loader(
+                            history_series,
+                            int(window_start.timestamp()),
+                            int(history_end.timestamp()),
+                            ended,
+                        )
+                    except Exception as error:  # noqa: BLE001 - report direct API failure
+                        message = str(error) or error.__class__.__name__
+                        history_result = HistoryFetchResult(
+                            histories={},
+                            failures=dict.fromkeys(
+                                (item.token_id for item in history_series), message
+                            ),
+                            failed_batches=1,
+                        )
             else:
                 history_result = HistoryFetchResult(histories={}, failures={})
 
@@ -767,21 +851,29 @@ class StrategyDataService:
                     match_index=match_index,
                     match_total=match_total,
                 )
-                try:
-                    trade_result = self.trade_loader(
+                if archive_result is not None:
+                    trade_result = _archived_trade_result(
+                        archive_result,
                         tuple(series),
                         int(window_start.timestamp()),
                         int(trade_end.timestamp()),
-                        ended,
                     )
-                except Exception as error:  # noqa: BLE001 - report direct API failure
-                    message = str(error) or error.__class__.__name__
-                    trade_result = TradeFetchResult(
-                        trades={},
-                        failures=dict.fromkeys(
-                            (item.token_id for item in series), message
-                        ),
-                    )
+                else:
+                    try:
+                        trade_result = self.trade_loader(
+                            tuple(series),
+                            int(window_start.timestamp()),
+                            int(trade_end.timestamp()),
+                            ended,
+                        )
+                    except Exception as error:  # noqa: BLE001 - report direct API failure
+                        message = str(error) or error.__class__.__name__
+                        trade_result = TradeFetchResult(
+                            trades={},
+                            failures=dict.fromkeys(
+                                (item.token_id for item in series), message
+                            ),
+                        )
             else:
                 trade_result = TradeFetchResult(trades={}, failures={})
 
@@ -968,11 +1060,49 @@ class StrategyDataService:
             if job.competition is not None
             else {}
         )
-        assigned_groups = (
-            (job.root,)
-            if job.root.id == job.strategy_group.id
-            else (job.root, job.strategy_group)
-        )
+        assigned_groups = job.related_groups
+        archive_result = None
+        if (
+            self.archive_service is not None
+            and job.competition is not None
+            and job.root.start_time is not None
+            and (job.root.ended or job.root.closed)
+        ):
+            archive_result = self.archive_service.load_complete(
+                job.competition.series_id,
+                job.root.start_time.year,
+                job.root.id,
+            )
+            if archive_result is None:
+                refreshed_groups: list[EventGroup] = []
+                for group in assigned_groups:
+                    payload = self.gamma_client.get_event_by_id(group.id)
+                    if payload is None:
+                        raise RuntimeError(
+                            f"Gamma event detail {group.id} returned no data"
+                        )
+                    refreshed_groups.append(EventGroup.from_api(payload))
+                refreshed_root = next(
+                    (
+                        group
+                        for group in refreshed_groups
+                        if group.id == job.root.id
+                    ),
+                    None,
+                )
+                if refreshed_root is None:
+                    raise RuntimeError(
+                        f"Gamma event detail {job.root.id} returned no root event"
+                    )
+                archive_result = self.archive_service.load_or_collect(
+                    job.competition.series_id,
+                    ResolvedMatch(
+                        refreshed_root,
+                        refreshed_root.game_id or job.root.game_id or "",
+                    ),
+                    tuple(refreshed_groups),
+                    now=now,
+                )
         dataset = self._fetch_single_match_dataset(
             config,
             now=now,
@@ -981,6 +1111,7 @@ class StrategyDataService:
             match_index=job.match_index,
             match_total=job.match_total,
             lifecycle=job.lifecycle,
+            archive_result=archive_result,
             progress=queue_stage,
         )
         return _MatchSyncResult(
@@ -1079,6 +1210,14 @@ class StrategyDataService:
             if strategy_group is None or root.start_time is None:
                 continue
             used_strategy_ids.add(strategy_group.id)
+            related_groups = tuple(
+                [root]
+                + _associated_groups(
+                    root,
+                    [group for group in groups if group.id != root.id],
+                    set(),
+                )
+            )
             competition = next(
                 (
                     item
@@ -1095,6 +1234,7 @@ class StrategyDataService:
                     match_total=match_total,
                     root=root,
                     strategy_group=strategy_group,
+                    related_groups=related_groups,
                     competition=competition,
                     lifecycle=self._match_lifecycles.get(
                         root.id, _MatchLifecycle()

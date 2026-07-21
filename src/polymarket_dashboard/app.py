@@ -10,6 +10,7 @@ import pandas as pd
 import streamlit as st
 
 from polymarket_dashboard.api import ClobClient, DataApiClient, GammaClient
+from polymarket_dashboard.archive.service import ArchiveLoadResult, MatchArchiveService
 from polymarket_dashboard.chart import SHANGHAI, build_probability_figure
 from polymarket_dashboard.dashboard import (
     build_market_series,
@@ -218,6 +219,10 @@ def render_dashboard(
         unsafe_allow_html=True,
     )
 
+    if not groups:
+        st.info("该场比赛没有通过质量规则的 outcome token，不显示盘口或参与计算。")
+        return
+
     default_group = choose_default_group(groups)
     group_key = f"group::{match.root_event.id}"
     if group_key not in st.session_state:
@@ -328,7 +333,8 @@ def render_dashboard(
         outcome_label=outcome_label,
     )
 
-    run_every = None if match.root_event.closed else "60s"
+    match_terminal = match.root_event.closed or match.root_event.ended
+    run_every = None if match_terminal else "60s"
 
     @st.fragment(run_every=run_every)
     def render_history_panel() -> None:
@@ -344,10 +350,10 @@ def render_dashboard(
                 now=datetime.now(UTC),
                 kickoff=match.root_event.start_time,
                 finished=match.root_event.finished_time,
-                match_closed=match.root_event.closed,
+                match_closed=match_terminal,
             )
             if window is None:
-                st.info("比赛尚未进入开赛前一小时的数据窗口。")
+                st.info("比赛尚未进入开赛前 30 分钟的数据窗口。")
                 result = HistoryFetchResult(histories={}, failures={})
             else:
                 start_ts, end_ts = window
@@ -357,7 +363,7 @@ def render_dashboard(
                     selected_series,
                     start_ts,
                     end_ts,
-                    match.root_event.closed,
+                    match_terminal,
                 )
                 if result.failures:
                     st.warning(
@@ -418,11 +424,17 @@ def _data_api_client() -> DataApiClient:
     return DataApiClient()
 
 
+@st.cache_resource
+def _archive_service() -> MatchArchiveService:
+    return MatchArchiveService(_clob_client(), _data_api_client())
+
+
 def _build_strategy_service() -> StrategyDataService:
     return StrategyDataService(
         _gamma_client(),
         partial(_strategy_history_loader, client=_clob_client()),
         partial(_trade_loader, client=_data_api_client()),
+        archive_service=_archive_service(),
     )
 
 
@@ -447,6 +459,40 @@ def _history_loader(
         end_ts=end_ts,
         fidelity=1,
         client=_clob_client(),
+    )
+
+
+def _dashboard_history_loader(
+    series: list[MarketSeries], start_ts: int, end_ts: int, closed: bool
+) -> HistoryFetchResult:
+    archived = st.session_state.get("match_browser_archive_result")
+    if not isinstance(archived, ArchiveLoadResult):
+        return _history_loader(series, start_ts, end_ts, closed)
+    token_ids = {item.token_id for item in series}
+    start = datetime.fromtimestamp(start_ts, tz=UTC)
+    end = datetime.fromtimestamp(end_ts, tz=UTC)
+    stored = archived.bundle.history
+    return HistoryFetchResult(
+        histories={
+            token_id: tuple(
+                point
+                for point in stored.histories.get(token_id, ())
+                if start <= point.timestamp_utc <= end
+            )
+            for token_id in token_ids
+            if token_id in stored.histories
+        },
+        failures={
+            token_id: message
+            for token_id, message in stored.failures.items()
+            if token_id in token_ids
+        },
+        failed_batches=stored.failed_batches,
+        quality={
+            token_id: quality
+            for token_id, quality in stored.quality.items()
+            if token_id in token_ids
+        },
     )
 
 
@@ -541,8 +587,13 @@ def main() -> None:
     render_match_browser_page(
         _strategy_service(),
         _gamma_client(),
-        lambda match, groups: render_dashboard(match, groups, history_loader=_history_loader),
+        lambda match, groups: render_dashboard(
+            match,
+            groups,
+            history_loader=_dashboard_history_loader,
+        ),
         _load_dashboard,
+        archive_service=_archive_service(),
     )
 
 
