@@ -314,7 +314,7 @@ def _api_failure_message(report: SyncReport) -> str | None:
         return None
     message = (
         "官方 API 请求失败："
-        f"{report.failed_matches} 场比赛归档失败、"
+        f"{report.failed_matches} 场比赛同步失败、"
         f"{report.failed_batches} 个价格批次、{report.failed_tokens} 个价格 token、"
         f"{report.failed_trade_events} 场成交历史不可用；失败数据不会回退或参与回测。"
     )

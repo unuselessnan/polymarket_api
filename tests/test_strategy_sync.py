@@ -6,6 +6,7 @@ from pathlib import Path
 from threading import Barrier, Event, Lock, get_ident
 from time import sleep
 
+import httpx
 import pytest
 
 from polymarket_dashboard.archive.service import (
@@ -1087,6 +1088,41 @@ def test_terminal_archive_collection_failure_excludes_only_failed_match():
     assert dataset.report.match_failures == (
         "Home 1 vs. Away 1：trade API unavailable",
     )
+    assert [event.phase for event in progress].count("match_failed") == 1
+    assert progress[-1].phase == "complete"
+    assert progress[-1].completed_matches == 2
+
+
+def test_match_detail_network_failure_excludes_only_failed_match():
+    gamma = FakeGammaClient()
+    gamma.events = multiple_event_payloads(2)
+    gamma.event_details["exact-1"] = httpx.ConnectError(
+        "TLS EOF",
+        request=httpx.Request(
+            "GET", "https://gamma-api.polymarket.com/events/exact-1"
+        ),
+    )
+    service = StrategyDataService(
+        gamma,
+        RecordingHistoryLoader(),
+        RecordingTradeLoader(),
+        max_workers=2,
+    )
+    selected = BacktestConfig(
+        competition_ids=("10188",),
+        date_mode="season",
+        selected_legs=legs("1-0"),
+        total_match_stake=10,
+    )
+    progress = []
+
+    dataset = service.fetch_dataset(selected, now=NOW, progress=progress.append)
+
+    assert [match.match_id for match in dataset.matches] == ["root-2"]
+    assert dataset.report.discovered_matches == 2
+    assert dataset.report.updated_matches == 1
+    assert dataset.report.failed_matches == 1
+    assert dataset.report.match_failures == ("Home 1 vs. Away 1：TLS EOF",)
     assert [event.phase for event in progress].count("match_failed") == 1
     assert progress[-1].phase == "complete"
     assert progress[-1].completed_matches == 2
