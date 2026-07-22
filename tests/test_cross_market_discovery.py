@@ -161,8 +161,66 @@ def test_sx_catalog_parses_binary_moneyline_totals_and_home_spread():
     assert by_id["sx-spread"].kind is MarketKind.SPREADS
     assert by_id["sx-spread"].proposition == "home_spread"
     assert by_id["sx-spread"].line == Decimal("-0.5")
-    assert by_id["sx-total"].market_url == ("https://api.sx.bet/markets/find?marketHashes=sx-total")
+    assert catalog.events[0].market_url == "https://sx.bet/soccer/uefa-champions-league"
+    assert by_id["sx-home"].market_url == (
+        "https://sx.bet/soccer/uefa-champions-league/1X2/"
+        "L1/TEAM_ONE_1X2/sx-home"
+    )
+    assert by_id["sx-total"].market_url == (
+        "https://sx.bet/soccer/uefa-champions-league/game-lines/"
+        "L1/OVER_UNDER/sx-total"
+    )
+    assert by_id["sx-spread"].market_url == (
+        "https://sx.bet/soccer/uefa-champions-league/game-lines/"
+        "L1/SPREAD/sx-spread"
+    )
     assert all(item.void_policy == "stake_refund" for item in catalog.markets)
+
+
+def test_sx_catalog_builds_all_1x2_website_routes():
+    base = {
+        "status": "ACTIVE",
+        "sportXeventId": "L2",
+        "sportId": 5,
+        "gameTime": int((NOW + timedelta(hours=4)).timestamp()),
+        "teamOneName": "Austria Wien",
+        "teamTwoName": "Rapid Wien",
+        "leagueLabel": "Bundesliga Österreich",
+        "outcomeVoidName": "NO_GAME",
+        "type": 1,
+    }
+    catalog = parse_sx_catalog(
+        [
+            {
+                **base,
+                "marketHash": "sx-home",
+                "outcomeOneName": "Austria Wien",
+                "outcomeTwoName": "Not Austria Wien",
+            },
+            {
+                **base,
+                "marketHash": "sx-draw",
+                "outcomeOneName": "Tie",
+                "outcomeTwoName": "Not tie",
+            },
+            {
+                **base,
+                "marketHash": "sx-away",
+                "outcomeOneName": "Rapid Wien",
+                "outcomeTwoName": "Not Rapid Wien",
+            },
+        ],
+        start_time=NOW,
+        end_time=NOW + timedelta(hours=24),
+    )
+
+    urls = {market.proposition: market.market_url for market in catalog.markets}
+    prefix = "https://sx.bet/soccer/bundesliga-%C3%B6sterreich/1X2/L2"
+    assert urls == {
+        "home_win": f"{prefix}/TEAM_ONE_1X2/sx-home",
+        "draw": f"{prefix}/TIE_1X2/sx-draw",
+        "away_win": f"{prefix}/TEAM_TWO_1X2/sx-away",
+    }
 
 
 def test_sx_catalog_preserves_distinct_duplicate_lines_for_ambiguity_rejection():
