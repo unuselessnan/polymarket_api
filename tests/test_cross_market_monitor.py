@@ -393,6 +393,22 @@ def test_analysis_with_no_matching_markets_is_a_successful_empty_snapshot():
     assert report.non_profitable == ()
 
 
+def test_analysis_uses_the_completion_clock_after_collection():
+    completed_at = NOW + timedelta(seconds=7)
+    monitor = CrossMarketMonitor(
+        FakeSource([snapshot(kickoff=NOW + timedelta(hours=2))]),
+        clock=lambda: completed_at,
+    )
+
+    report = monitor.analyze(capital_usdc=D("100"), now=NOW)
+
+    assert report.started_at == NOW
+    assert report.completed_at == completed_at
+    assert {
+        row.analysis_completed_at for row in (*report.profitable, *report.non_profitable)
+    } == {completed_at}
+
+
 def test_start_analysis_clears_old_rows_and_deduplicates_running_work():
     source = BlockingSource([snapshot(kickoff=NOW + timedelta(hours=2))])
     monitor = CrossMarketMonitor(source)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
@@ -234,11 +235,13 @@ class CrossMarketMonitor:
         source: CrossMarketSource,
         *,
         window: timedelta = DEFAULT_WINDOW,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         if window <= timedelta(0):
             raise ValueError("monitor window must be positive")
         self.source = source
         self.window = window
+        self._clock = clock
         self._lock = RLock()
         self._analysis_gate = Lock()
         self._worker: Thread | None = None
@@ -249,9 +252,8 @@ class CrossMarketMonitor:
         self._last_discovery_at: datetime | None = None
         self._last_refresh_at: datetime | None = None
 
-    @staticmethod
-    def _current(now: datetime | None) -> datetime:
-        return (now or datetime.now(UTC)).astimezone(UTC)
+    def _current(self, now: datetime | None) -> datetime:
+        return (now or self._clock()).astimezone(UTC)
 
     @staticmethod
     def _capital(value: Decimal) -> Decimal:
@@ -370,6 +372,7 @@ class CrossMarketMonitor:
         analysis_id: str,
         capital: Decimal,
         current: datetime,
+        completed_at: datetime,
         discovery: DiscoverySnapshot,
         fetched: FetchSnapshot,
     ) -> _AnalysisSnapshot:
@@ -410,7 +413,7 @@ class CrossMarketMonitor:
                     no_book,
                     allocation,
                     analysis_id=analysis_id,
-                    completed_at=current,
+                    completed_at=completed_at,
                 )
                 if opportunity.classification == "profitable":
                     profitable.append(opportunity)
@@ -434,7 +437,7 @@ class CrossMarketMonitor:
             status="succeeded",
             capital_usdc=capital,
             started_at=current,
-            completed_at=current,
+            completed_at=completed_at,
             profitable=tuple(sorted(profitable, key=order)),
             non_profitable=tuple(sorted(non_profitable, key=order)),
             excluded_summary=self._exclusion_summary(tuple(rejections)),
@@ -492,10 +495,12 @@ class CrossMarketMonitor:
         try:
             discovery = self.source.discover(now=current, end_time=current + self.window)
             fetched = self.source.fetch(discovery, now=current)
+            completed_at = self._current(None)
             completed = self._classify(
                 analysis_id=analysis_id,
                 capital=capital,
                 current=current,
+                completed_at=completed_at,
                 discovery=discovery,
                 fetched=fetched,
             )
@@ -508,7 +513,7 @@ class CrossMarketMonitor:
                 status="failed",
                 capital_usdc=capital,
                 started_at=current,
-                completed_at=current,
+                completed_at=self._current(None),
                 profitable=(),
                 non_profitable=(),
                 excluded_summary=self._exclusion_summary(
