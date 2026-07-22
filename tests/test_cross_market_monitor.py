@@ -2,6 +2,8 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
+import pytest
+
 from polymarket_dashboard.cross_market.models import (
     BookSide,
     CanonicalEvent,
@@ -130,28 +132,27 @@ class FakeSource:
         return FetchSnapshot(items=self.items, errors=())
 
 
-def test_monitor_discovers_every_five_minutes_and_refreshes_books_each_call():
+def test_analysis_forces_discovery_for_every_explicit_run():
     source = FakeSource([snapshot(kickoff=NOW + timedelta(hours=2))])
     monitor = CrossMarketMonitor(source)
 
-    monitor.refresh(now=NOW)
-    monitor.refresh(now=NOW + timedelta(seconds=60))
-    monitor.refresh(now=NOW + timedelta(seconds=301))
+    monitor.analyze(capital_usdc=D("100"), now=NOW)
+    monitor.analyze(capital_usdc=D("100"), now=NOW + timedelta(seconds=60))
 
     assert source.discover_calls == 2
-    assert source.fetch_calls == 3
+    assert source.fetch_calls == 2
 
 
 def test_monitor_uses_configured_future_window_for_discovery():
     source = FakeSource([])
     monitor = CrossMarketMonitor(source, window=timedelta(hours=6))
 
-    monitor.refresh(now=NOW)
+    monitor.analyze(capital_usdc=D("100"), now=NOW)
 
     assert source.last_end_time == NOW + timedelta(hours=6)
 
 
-def test_monitor_returns_only_positive_fresh_upcoming_rows_sorted_by_kickoff():
+def test_analysis_keeps_both_directions_for_each_upcoming_market():
     source = FakeSource(
         [
             snapshot(kickoff=NOW + timedelta(hours=4)),
@@ -160,16 +161,22 @@ def test_monitor_returns_only_positive_fresh_upcoming_rows_sorted_by_kickoff():
         ]
     )
     monitor = CrossMarketMonitor(source)
-    monitor.refresh(now=NOW)
+    report = monitor.analyze(capital_usdc=D("100"), now=NOW)
 
-    rows = monitor.opportunities(capital_usdc=D("100"), now=NOW)
-
-    assert [row.kickoff for row in rows] == [
+    rows = [*report.profitable, *report.non_profitable]
+    assert len(rows) == 4
+    assert {row.direction_key for row in rows} == {
+        "polymarket-one_sx-two",
+        "sx-one_polymarket-two",
+    }
+    assert {row.kickoff for row in rows} == {
         NOW + timedelta(hours=2),
         NOW + timedelta(hours=4),
-    ]
-    assert all(row.worst_profit > 0 for row in rows)
+    }
     assert all(row.total_capital == D("100.00") for row in rows)
+    assert all(row.analysis_id == report.analysis_id for row in rows)
+    assert all(row.classification == "profitable" for row in report.profitable)
+    assert all(row.classification == "non_profitable" for row in report.non_profitable)
 
 
 def test_monitor_hides_a_positive_top_price_gap_after_dynamic_fees_make_it_lose():
@@ -186,10 +193,11 @@ def test_monitor_hides_a_positive_top_price_gap_after_dynamic_fees_make_it_lose(
         sx_two=book("sx", "Under", "0.50"),
     )
     monitor = CrossMarketMonitor(FakeSource([item]))
-    monitor.refresh(now=NOW)
+    report = monitor.analyze(capital_usdc=D("100"), now=NOW)
 
     assert D("0.49") + D("0.50") < D("1")
-    assert monitor.opportunities(capital_usdc=D("100"), now=NOW) == []
+    assert report.profitable == ()
+    assert len(report.non_profitable) == 2
 
 
 def test_monitor_hides_a_profitable_best_price_when_full_capital_depth_is_missing():
@@ -202,11 +210,21 @@ def test_monitor_hides_a_profitable_best_price_when_full_capital_depth_is_missin
             levels=(OrderBookLevel(D("0.40"), D("10")),),
             observed_at=NOW,
         ),
+        sx_two=BookSide(
+            platform="sx",
+            outcome="Under",
+            levels=(OrderBookLevel(D("0.50"), D("10")),),
+            observed_at=NOW,
+        ),
     )
     monitor = CrossMarketMonitor(FakeSource([item]))
-    monitor.refresh(now=NOW)
+    report = monitor.analyze(capital_usdc=D("100"), now=NOW)
 
-    assert monitor.opportunities(capital_usdc=D("100"), now=NOW) == []
+    assert report.profitable == ()
+    assert {item.reason: item.count for item in report.excluded_summary} == {
+        "insufficient_depth": 1
+    }
+    assert len(report.non_profitable) == 1
 
 
 def test_monitor_hides_an_exactly_zero_profit_allocation():
@@ -217,12 +235,13 @@ def test_monitor_hides_an_exactly_zero_profit_allocation():
         sx_two=book("sx", "Under", "0.50"),
     )
     monitor = CrossMarketMonitor(FakeSource([item]))
-    monitor.refresh(now=NOW)
+    report = monitor.analyze(capital_usdc=D("100"), now=NOW)
 
-    assert monitor.opportunities(capital_usdc=D("100"), now=NOW) == []
+    zero_row = next(row for row in report.non_profitable if row.worst_profit == 0)
+    assert zero_row.classification == "non_profitable"
 
 
-def test_monitor_returns_best_non_profitable_direction_per_market():
+def test_analysis_returns_each_non_profitable_direction_sorted_by_worst_profit():
     item = snapshot(kickoff=NOW + timedelta(hours=2))
     item = replace(
         item,
@@ -232,17 +251,16 @@ def test_monitor_returns_best_non_profitable_direction_per_market():
         sx_two=book("sx", "Under", "0.50"),
     )
     monitor = CrossMarketMonitor(FakeSource([item]))
-    monitor.refresh(now=NOW)
+    report = monitor.analyze(capital_usdc=D("100"), now=NOW)
+    rows = report.non_profitable
 
-    rows = monitor.comparisons(capital_usdc=D("100"), now=NOW)
-
-    assert len(rows) == 1
+    assert len(rows) == 2
     assert rows[0].direction == "polymarket Over + sx Under"
-    assert rows[0].worst_profit < 0
-    assert rows[0].evidence.settlement_compatible is True
+    assert rows[0].worst_profit >= rows[1].worst_profit
+    assert all(row.evidence.settlement_compatible is True for row in rows)
 
 
-def test_void_policy_mismatch_is_comparison_only_even_when_normal_results_profit():
+def test_void_policy_mismatch_can_be_profitable_with_an_explicit_warning():
     item = snapshot(kickoff=NOW + timedelta(hours=2))
     item = replace(
         item,
@@ -256,18 +274,14 @@ def test_void_policy_mismatch_is_comparison_only_even_when_normal_results_profit
         ),
     )
     monitor = CrossMarketMonitor(FakeSource([item]))
-    monitor.refresh(now=NOW)
+    report = monitor.analyze(capital_usdc=D("100"), now=NOW)
 
-    assert monitor.opportunities(capital_usdc=D("100"), now=NOW) == []
-    rows = monitor.comparisons(capital_usdc=D("100"), now=NOW)
-
-    assert len(rows) == 1
-    assert rows[0].worst_profit > 0
-    assert rows[0].evidence.settlement_compatible is False
-    assert "异常结算风险" in rows[0].evidence.settlement_warning
+    assert len(report.profitable) == 1
+    assert report.profitable[0].evidence.settlement_compatible is False
+    assert "异常结算风险" in report.profitable[0].evidence.settlement_warning
 
 
-def test_monitor_comparisons_require_full_depth_and_exclude_strict_positive_markets():
+def test_analysis_counts_each_direction_that_cannot_use_the_full_capital():
     low_depth = snapshot(kickoff=NOW + timedelta(hours=2))
     low_depth = replace(
         low_depth,
@@ -296,28 +310,71 @@ def test_monitor_comparisons_require_full_depth_and_exclude_strict_positive_mark
             observed_at=NOW,
         ),
     )
-    profitable = snapshot(kickoff=NOW + timedelta(hours=3))
-    monitor = CrossMarketMonitor(FakeSource([low_depth, profitable]))
-    monitor.refresh(now=NOW)
+    monitor = CrossMarketMonitor(FakeSource([low_depth]))
+    report = monitor.analyze(capital_usdc=D("100"), now=NOW)
 
-    assert monitor.comparisons(capital_usdc=D("100"), now=NOW) == []
+    assert report.profitable == ()
+    assert report.non_profitable == ()
+    assert {item.reason: item.count for item in report.excluded_summary} == {
+        "insufficient_depth": 2
+    }
 
 
-def test_monitor_hides_stale_books_and_exposes_fetch_failures_without_old_rows():
+@pytest.mark.parametrize(
+    "observed_at",
+    (NOW - timedelta(minutes=30), NOW + timedelta(minutes=1)),
+)
+def test_analysis_treats_observed_time_as_audit_only(observed_at):
+    monitor = CrossMarketMonitor(
+        FakeSource([snapshot(kickoff=NOW + timedelta(hours=2), observed_at=observed_at)])
+    )
+
+    report = monitor.analyze(capital_usdc=D("100"), now=NOW)
+
+    assert len(report.profitable) == 1
+    assert report.profitable[0].observed_at == observed_at
+
+
+def test_analysis_does_not_filter_cross_platform_observation_skew():
+    item = snapshot(kickoff=NOW + timedelta(hours=2))
+    item = replace(
+        item,
+        polymarket_one=book("polymarket", "Over", "0.40", NOW - timedelta(minutes=5)),
+        polymarket_two=book("polymarket", "Under", "0.60", NOW - timedelta(minutes=5)),
+        sx_one=book("sx", "Over", "0.55", NOW + timedelta(minutes=1)),
+        sx_two=book("sx", "Under", "0.50", NOW + timedelta(minutes=1)),
+    )
+    monitor = CrossMarketMonitor(FakeSource([item]))
+
+    report = monitor.analyze(capital_usdc=D("100"), now=NOW)
+
+    assert len(report.profitable) == 1
+    assert len(report.non_profitable) == 1
+
+
+def test_failed_analysis_replaces_the_previous_rows_instead_of_restoring_them():
     source = FakeSource([snapshot(kickoff=NOW + timedelta(hours=2))])
     monitor = CrossMarketMonitor(source)
-    monitor.refresh(now=NOW)
-
-    assert monitor.opportunities(capital_usdc=D("100"), now=NOW + timedelta(seconds=91)) == []
-    assert monitor.comparisons(capital_usdc=D("100"), now=NOW + timedelta(seconds=91)) == []
-
+    completed = monitor.analyze(capital_usdc=D("100"), now=NOW)
     source.fail_fetch = True
-    monitor.refresh(now=NOW + timedelta(seconds=92))
 
-    assert monitor.opportunities(capital_usdc=D("100"), now=NOW + timedelta(seconds=92)) == []
-    health = monitor.health(now=NOW + timedelta(seconds=92))
-    assert health.status == "error"
-    assert "orderbook unavailable" in health.errors[0]
+    failed = monitor.analyze(capital_usdc=D("100"), now=NOW + timedelta(minutes=1))
+
+    assert completed.profitable
+    assert failed.status == "failed"
+    assert failed.profitable == ()
+    assert failed.non_profitable == ()
+    assert "orderbook unavailable" in failed.errors[0]
+
+
+def test_analysis_with_no_matching_markets_is_a_successful_empty_snapshot():
+    monitor = CrossMarketMonitor(FakeSource([]))
+
+    report = monitor.analyze(capital_usdc=D("100"), now=NOW)
+
+    assert report.status == "succeeded"
+    assert report.profitable == ()
+    assert report.non_profitable == ()
 
 
 def test_health_summarizes_in_memory_strict_match_rejection_reasons():
@@ -329,21 +386,19 @@ def test_health_summarizes_in_memory_strict_match_rejection_reasons():
     )
     monitor = CrossMarketMonitor(source)
 
-    monitor.refresh(now=NOW)
-    health = monitor.health(now=NOW)
+    report = monitor.analyze(capital_usdc=D("100"), now=NOW)
 
-    assert health.rejection_count == 3
-    assert health.rejection_reasons == (
-        "ambiguous_event_match: 1",
-        "no_strict_market_match: 2",
-    )
+    assert {item.reason: item.count for item in report.excluded_summary} == {
+        "ambiguous_event_match": 1,
+        "no_strict_market_match": 2,
+    }
 
 
 def test_monitor_detail_can_recalculate_a_manual_ratio():
     source = FakeSource([snapshot(kickoff=NOW + timedelta(hours=2))])
     monitor = CrossMarketMonitor(source)
-    monitor.refresh(now=NOW)
-    opportunity = monitor.opportunities(capital_usdc=D("100"), now=NOW)[0]
+    report = monitor.analyze(capital_usdc=D("100"), now=NOW)
+    opportunity = report.profitable[0]
 
     detail = monitor.detail(
         opportunity.opportunity_id,
@@ -358,12 +413,12 @@ def test_monitor_detail_can_recalculate_a_manual_ratio():
     assert detail.worst_profit < 0
 
 
-def test_monitor_detail_removes_an_opportunity_after_kickoff():
+def test_monitor_detail_stays_bound_to_the_completed_analysis_snapshot():
     kickoff = NOW + timedelta(seconds=30)
     source = FakeSource([snapshot(kickoff=kickoff)])
     monitor = CrossMarketMonitor(source)
-    monitor.refresh(now=NOW)
-    opportunity = monitor.opportunities(capital_usdc=D("100"), now=NOW)[0]
+    report = monitor.analyze(capital_usdc=D("100"), now=NOW)
+    opportunity = report.profitable[0]
 
     detail = monitor.detail(
         opportunity.opportunity_id,
@@ -371,7 +426,21 @@ def test_monitor_detail_removes_an_opportunity_after_kickoff():
         now=kickoff,
     )
 
-    assert detail is None
+    assert detail is not None
+    assert detail.analysis_id == report.analysis_id
+
+
+def test_report_hides_rows_when_requested_capital_does_not_match_the_snapshot():
+    monitor = CrossMarketMonitor(FakeSource([snapshot(kickoff=NOW + timedelta(hours=2))]))
+    completed = monitor.analyze(capital_usdc=D("100"), now=NOW)
+
+    mismatched = monitor.report(capital_usdc=D("200"))
+
+    assert completed.profitable
+    assert mismatched.capital_mismatch is True
+    assert mismatched.profitable == ()
+    assert mismatched.non_profitable == ()
+    assert mismatched.analysis_id == completed.analysis_id
 
 
 def test_official_source_keeps_actual_request_completion_times_as_audit_data():

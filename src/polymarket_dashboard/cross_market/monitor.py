@@ -1,4 +1,4 @@
-"""In-memory monitoring loop and opportunity projections."""
+"""In-memory one-shot cross-market analysis and atomic result projections."""
 
 from __future__ import annotations
 
@@ -6,16 +6,16 @@ import hashlib
 from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from threading import Event, RLock
 from typing import Protocol
+from uuid import uuid4
 
 from .models import BookSide, EventMatch, LevelFill, MarketMatch, MatchRejection
 from .pricing import evaluate_binary_allocation, optimize_binary_hedge
 
-DISCOVERY_INTERVAL = timedelta(minutes=5)
-BOOK_TTL = timedelta(seconds=90)
 DEFAULT_WINDOW = timedelta(hours=24)
+CENT = Decimal("0.01")
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,6 +104,9 @@ class MatchEvidence:
 @dataclass(frozen=True, slots=True)
 class Opportunity:
     opportunity_id: str
+    analysis_id: str
+    direction_key: str
+    classification: str
     kickoff: datetime
     match_title: str
     league: str
@@ -122,7 +125,29 @@ class Opportunity:
     raw_price_gap_percent: Decimal
     fee_assumptions: tuple[str, ...]
     observed_at: datetime
+    observed_times: tuple[datetime, ...]
+    analysis_completed_at: datetime
     evidence: MatchEvidence
+
+
+@dataclass(frozen=True, slots=True)
+class ExclusionCount:
+    reason: str
+    count: int
+
+
+@dataclass(frozen=True, slots=True)
+class AnalysisReport:
+    analysis_id: str | None
+    status: str
+    capital_usdc: Decimal | None
+    started_at: datetime | None
+    completed_at: datetime | None
+    profitable: tuple[Opportunity, ...]
+    non_profitable: tuple[Opportunity, ...]
+    excluded_summary: tuple[ExclusionCount, ...]
+    errors: tuple[str, ...]
+    capital_mismatch: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,6 +160,26 @@ class HealthStatus:
     rejection_count: int
     rejection_reasons: tuple[str, ...]
     errors: tuple[str, ...]
+    analysis_id: str | None
+    analysis_status: str
+    capital_usdc: Decimal | None
+    analysis_started_at: datetime | None
+    analysis_completed_at: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class _AnalyzedDirection:
+    opportunity_id: str
+    item: BookSnapshot
+    direction_key: str
+    yes_book: BookSide
+    no_book: BookSide
+
+
+@dataclass(frozen=True, slots=True)
+class _AnalysisSnapshot:
+    report: AnalysisReport
+    directions: tuple[_AnalyzedDirection, ...] = ()
 
 
 def _market_label(item: BookSnapshot) -> str:
@@ -162,6 +207,20 @@ def _opportunity_id(item: BookSnapshot, direction: str) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()[:20]
 
 
+def _empty_report() -> AnalysisReport:
+    return AnalysisReport(
+        analysis_id=None,
+        status="idle",
+        capital_usdc=None,
+        started_at=None,
+        completed_at=None,
+        profitable=(),
+        non_profitable=(),
+        excluded_summary=(),
+        errors=(),
+    )
+
+
 class CrossMarketMonitor:
     def __init__(
         self,
@@ -174,50 +233,23 @@ class CrossMarketMonitor:
         self.source = source
         self.window = window
         self._lock = RLock()
+        self._analysis = _AnalysisSnapshot(_empty_report())
         self._discovery: DiscoverySnapshot | None = None
         self._items: tuple[BookSnapshot, ...] = ()
         self._errors: tuple[str, ...] = ()
         self._last_discovery_at: datetime | None = None
         self._last_refresh_at: datetime | None = None
 
-    def refresh(self, *, now: datetime | None = None) -> None:
-        current = (now or datetime.now(UTC)).astimezone(UTC)
-        try:
-            with self._lock:
-                needs_discovery = (
-                    self._discovery is None
-                    or self._last_discovery_at is None
-                    or current - self._last_discovery_at >= DISCOVERY_INTERVAL
-                )
-                discovery = self._discovery
-            if needs_discovery:
-                discovery = self.source.discover(now=current, end_time=current + self.window)
-                with self._lock:
-                    self._discovery = discovery
-                    self._last_discovery_at = current
-            if discovery is None:
-                raise RuntimeError("discovery did not return a snapshot")
-            fetched = self.source.fetch(discovery, now=current)
-        except Exception as error:
-            with self._lock:
-                self._items = ()
-                self._errors = (f"{error.__class__.__name__}: {error}",)
-                self._last_refresh_at = current
-            return
-
-        with self._lock:
-            self._items = fetched.items
-            self._errors = discovery.errors + fetched.errors
-            self._last_refresh_at = current
+    @staticmethod
+    def _current(now: datetime | None) -> datetime:
+        return (now or datetime.now(UTC)).astimezone(UTC)
 
     @staticmethod
-    def _is_fresh(item: BookSnapshot, *, now: datetime) -> bool:
-        times = item.observed_times
-        if len(times) != 4:
-            return False
-        if max(times) - min(times) > timedelta(seconds=10):
-            return False
-        return all(timedelta(0) <= now - value <= BOOK_TTL for value in times)
+    def _capital(value: Decimal) -> Decimal:
+        capital = Decimal(str(value)).quantize(CENT, rounding=ROUND_HALF_UP)
+        if not capital.is_finite() or capital < CENT * 2:
+            raise ValueError("total capital must fund both legs")
+        return capital
 
     @staticmethod
     def _directions(item: BookSnapshot) -> tuple[tuple[str, BookSide, BookSide], ...]:
@@ -233,10 +265,14 @@ class CrossMarketMonitor:
         yes_book: BookSide,
         no_book: BookSide,
         allocation,
+        *,
+        analysis_id: str,
+        completed_at: datetime,
     ) -> Opportunity:
         if allocation.yes_fill.average_price is None or allocation.no_fill.average_price is None:
             raise ValueError("filled opportunity has no average price")
-        observed_at = max(item.observed_times)
+        observed_times = item.observed_times
+        observed_at = max(observed_times, default=completed_at)
         yes_leg = LegExecution(
             platform=yes_book.platform,
             outcome=yes_book.outcome,
@@ -266,15 +302,21 @@ class CrossMarketMonitor:
         event = item.event_match
         market = item.market_match.polymarket
         sx_market = item.market_match.sx
-        direction = f"{yes_book.platform} {yes_book.outcome} + {no_book.platform} {no_book.outcome}"
+        classification = "profitable" if allocation.worst_profit > 0 else "non_profitable"
         return Opportunity(
             opportunity_id=_opportunity_id(item, direction_key),
+            analysis_id=analysis_id,
+            direction_key=direction_key,
+            classification=classification,
             kickoff=event.polymarket.kickoff,
             match_title=f"{event.polymarket.home_team} vs. {event.polymarket.away_team}",
             league=event.polymarket.league,
             market_kind=market.kind.value,
             market_label=_market_label(item),
-            direction=direction,
+            direction=(
+                f"{yes_book.platform} {yes_book.outcome} + "
+                f"{no_book.platform} {no_book.outcome}"
+            ),
             total_capital=allocation.total_capital,
             yes_leg=yes_leg,
             no_leg=no_leg,
@@ -293,6 +335,8 @@ class CrossMarketMonitor:
                 "SX Bet single-market fee is assumed to be 0",
             ),
             observed_at=observed_at,
+            observed_times=observed_times,
+            analysis_completed_at=completed_at,
             evidence=MatchEvidence(
                 kickoff_delta_seconds=event.kickoff_delta_seconds,
                 home_similarity=Decimal(str(event.home_similarity)),
@@ -306,42 +350,190 @@ class CrossMarketMonitor:
             ),
         )
 
+    @staticmethod
+    def _exclusion_summary(rejections: tuple[MatchRejection, ...]) -> tuple[ExclusionCount, ...]:
+        counts = Counter(rejection.reason for rejection in rejections)
+        return tuple(ExclusionCount(reason, count) for reason, count in sorted(counts.items()))
+
+    def _classify(
+        self,
+        *,
+        analysis_id: str,
+        capital: Decimal,
+        current: datetime,
+        discovery: DiscoverySnapshot,
+        fetched: FetchSnapshot,
+    ) -> _AnalysisSnapshot:
+        profitable: list[Opportunity] = []
+        non_profitable: list[Opportunity] = []
+        directions: list[_AnalyzedDirection] = []
+        rejections = [*discovery.rejections, *fetched.rejections]
+
+        for item in fetched.items:
+            kickoff = item.event_match.polymarket.kickoff
+            if not current < kickoff <= current + self.window:
+                rejections.append(
+                    MatchRejection(
+                        source_id=item.market_match.polymarket.market_id,
+                        reason="outside_upcoming_window",
+                    )
+                )
+                continue
+            for direction_key, yes_book, no_book in self._directions(item):
+                opportunity_id = _opportunity_id(item, direction_key)
+                if not yes_book.levels or not no_book.levels:
+                    rejections.append(
+                        MatchRejection(opportunity_id, "missing_orderbook_side")
+                    )
+                    continue
+                allocation = optimize_binary_hedge(
+                    yes_book=yes_book,
+                    no_book=no_book,
+                    total_capital=capital,
+                )
+                if allocation is None:
+                    rejections.append(MatchRejection(opportunity_id, "insufficient_depth"))
+                    continue
+                opportunity = self._build_opportunity(
+                    item,
+                    direction_key,
+                    yes_book,
+                    no_book,
+                    allocation,
+                    analysis_id=analysis_id,
+                    completed_at=current,
+                )
+                if opportunity.classification == "profitable":
+                    profitable.append(opportunity)
+                else:
+                    non_profitable.append(opportunity)
+                directions.append(
+                    _AnalyzedDirection(
+                        opportunity_id=opportunity_id,
+                        item=item,
+                        direction_key=direction_key,
+                        yes_book=yes_book,
+                        no_book=no_book,
+                    )
+                )
+
+        def order(item: Opportunity) -> tuple[Decimal, datetime, str]:
+            return (-item.worst_profit, item.kickoff, item.opportunity_id)
+
+        report = AnalysisReport(
+            analysis_id=analysis_id,
+            status="succeeded",
+            capital_usdc=capital,
+            started_at=current,
+            completed_at=current,
+            profitable=tuple(sorted(profitable, key=order)),
+            non_profitable=tuple(sorted(non_profitable, key=order)),
+            excluded_summary=self._exclusion_summary(tuple(rejections)),
+            errors=discovery.errors + fetched.errors,
+        )
+        return _AnalysisSnapshot(report=report, directions=tuple(directions))
+
+    def analyze(
+        self,
+        *,
+        capital_usdc: Decimal,
+        now: datetime | None = None,
+    ) -> AnalysisReport:
+        current = self._current(now)
+        capital = self._capital(capital_usdc)
+        analysis_id = uuid4().hex
+        running = AnalysisReport(
+            analysis_id=analysis_id,
+            status="running",
+            capital_usdc=capital,
+            started_at=current,
+            completed_at=None,
+            profitable=(),
+            non_profitable=(),
+            excluded_summary=(),
+            errors=(),
+        )
+        with self._lock:
+            self._analysis = _AnalysisSnapshot(running)
+            self._discovery = None
+            self._items = ()
+            self._errors = ()
+            self._last_discovery_at = None
+            self._last_refresh_at = current
+
+        discovery: DiscoverySnapshot | None = None
+        try:
+            discovery = self.source.discover(now=current, end_time=current + self.window)
+            fetched = self.source.fetch(discovery, now=current)
+            completed = self._classify(
+                analysis_id=analysis_id,
+                capital=capital,
+                current=current,
+                discovery=discovery,
+                fetched=fetched,
+            )
+        except Exception as error:
+            errors = tuple(discovery.errors if discovery else ()) + (
+                f"{error.__class__.__name__}: {error}",
+            )
+            failed_report = AnalysisReport(
+                analysis_id=analysis_id,
+                status="failed",
+                capital_usdc=capital,
+                started_at=current,
+                completed_at=current,
+                profitable=(),
+                non_profitable=(),
+                excluded_summary=self._exclusion_summary(
+                    tuple(discovery.rejections if discovery else ())
+                ),
+                errors=errors,
+            )
+            completed = _AnalysisSnapshot(failed_report)
+
+        with self._lock:
+            self._analysis = completed
+            self._discovery = discovery
+            self._items = fetched.items if completed.report.status == "succeeded" else ()
+            self._errors = completed.report.errors
+            self._last_discovery_at = current if discovery is not None else None
+            self._last_refresh_at = current
+            return completed.report
+
+    def report(self, *, capital_usdc: Decimal | None = None) -> AnalysisReport:
+        with self._lock:
+            report = self._analysis.report
+        mismatch = (
+            capital_usdc is not None
+            and report.capital_usdc is not None
+            and self._capital(capital_usdc) != report.capital_usdc
+        )
+        if not mismatch:
+            return report
+        return AnalysisReport(
+            analysis_id=report.analysis_id,
+            status=report.status,
+            capital_usdc=report.capital_usdc,
+            started_at=report.started_at,
+            completed_at=report.completed_at,
+            profitable=(),
+            non_profitable=(),
+            excluded_summary=report.excluded_summary,
+            errors=report.errors,
+            capital_mismatch=True,
+        )
+
+    def refresh(self, *, now: datetime | None = None) -> None:
+        self.analyze(capital_usdc=Decimal("100"), now=now)
+
     def opportunities(
         self,
         *,
         capital_usdc: Decimal,
         now: datetime | None = None,
     ) -> list[Opportunity]:
-        current = (now or datetime.now(UTC)).astimezone(UTC)
-        with self._lock:
-            items = self._items
-        opportunities: list[Opportunity] = []
-        for item in items:
-            if not item.market_match.settlement_compatible:
-                continue
-            kickoff = item.event_match.polymarket.kickoff
-            if not current < kickoff <= current + self.window or not self._is_fresh(
-                item, now=current
-            ):
-                continue
-            for direction_key, yes_book, no_book in self._directions(item):
-                allocation = optimize_binary_hedge(
-                    yes_book=yes_book,
-                    no_book=no_book,
-                    total_capital=capital_usdc,
-                )
-                if allocation is None or not allocation.is_profitable:
-                    continue
-                opportunities.append(
-                    self._build_opportunity(
-                        item,
-                        direction_key,
-                        yes_book,
-                        no_book,
-                        allocation,
-                    )
-                )
-        return sorted(opportunities, key=lambda item: (item.kickoff, item.opportunity_id))
+        del now
+        return list(self.report(capital_usdc=capital_usdc).profitable)
 
     def comparisons(
         self,
@@ -349,48 +541,8 @@ class CrossMarketMonitor:
         capital_usdc: Decimal,
         now: datetime | None = None,
     ) -> list[Opportunity]:
-        """Return the best fully fillable direction for each non-actionable market."""
-        current = (now or datetime.now(UTC)).astimezone(UTC)
-        with self._lock:
-            items = self._items
-        comparisons: list[Opportunity] = []
-        for item in items:
-            kickoff = item.event_match.polymarket.kickoff
-            if not current < kickoff <= current + self.window or not self._is_fresh(
-                item, now=current
-            ):
-                continue
-            candidates: list[Opportunity] = []
-            for direction_key, yes_book, no_book in self._directions(item):
-                allocation = optimize_binary_hedge(
-                    yes_book=yes_book,
-                    no_book=no_book,
-                    total_capital=capital_usdc,
-                )
-                if allocation is None:
-                    continue
-                candidates.append(
-                    self._build_opportunity(
-                        item,
-                        direction_key,
-                        yes_book,
-                        no_book,
-                        allocation,
-                    )
-                )
-            if not candidates:
-                continue
-            if item.market_match.settlement_compatible and any(
-                candidate.worst_profit > 0 for candidate in candidates
-            ):
-                continue
-            comparisons.append(
-                max(candidates, key=lambda candidate: (candidate.worst_profit, candidate.direction))
-            )
-        return sorted(
-            comparisons,
-            key=lambda item: (-item.worst_profit, item.kickoff, item.opportunity_id),
-        )
+        del now
+        return list(self.report(capital_usdc=capital_usdc).non_profitable)
 
     def detail(
         self,
@@ -400,80 +552,83 @@ class CrossMarketMonitor:
         yes_stake_usdc: Decimal | None = None,
         now: datetime | None = None,
     ) -> Opportunity | None:
-        current = (now or datetime.now(UTC)).astimezone(UTC)
+        del now
+        capital = self._capital(capital_usdc)
         with self._lock:
-            items = self._items
-        for item in items:
-            kickoff = item.event_match.polymarket.kickoff
-            if not current < kickoff <= current + self.window or not self._is_fresh(
-                item, now=current
-            ):
+            analysis = self._analysis
+        report = analysis.report
+        if report.status != "succeeded" or report.capital_usdc != capital:
+            return None
+        for direction in analysis.directions:
+            if direction.opportunity_id != opportunity_id:
                 continue
-            for direction_key, yes_book, no_book in self._directions(item):
-                if _opportunity_id(item, direction_key) != opportunity_id:
-                    continue
-                allocation = (
-                    evaluate_binary_allocation(
-                        yes_book=yes_book,
-                        no_book=no_book,
-                        total_capital=capital_usdc,
-                        yes_stake=yes_stake_usdc,
-                    )
-                    if yes_stake_usdc is not None
-                    else optimize_binary_hedge(
-                        yes_book=yes_book,
-                        no_book=no_book,
-                        total_capital=capital_usdc,
-                    )
-                )
-                if allocation is None:
-                    return None
-                return self._build_opportunity(
-                    item,
-                    direction_key,
-                    yes_book,
-                    no_book,
-                    allocation,
-                )
+            existing = next(
+                (
+                    item
+                    for item in (*report.profitable, *report.non_profitable)
+                    if item.opportunity_id == opportunity_id
+                ),
+                None,
+            )
+            if yes_stake_usdc is None:
+                return existing
+            allocation = evaluate_binary_allocation(
+                yes_book=direction.yes_book,
+                no_book=direction.no_book,
+                total_capital=capital,
+                yes_stake=yes_stake_usdc,
+            )
+            if allocation is None or report.analysis_id is None or report.completed_at is None:
+                return None
+            return self._build_opportunity(
+                direction.item,
+                direction.direction_key,
+                direction.yes_book,
+                direction.no_book,
+                allocation,
+                analysis_id=report.analysis_id,
+                completed_at=report.completed_at,
+            )
         return None
 
     def health(self, *, now: datetime | None = None) -> HealthStatus:
         del now
         with self._lock:
-            if self._errors and not self._items:
-                status = "error"
-            elif self._errors:
-                status = "degraded"
-            else:
-                status = "ok"
-            rejection_count = self._discovery.rejection_count if self._discovery else 0
-            counts = Counter(
-                rejection.reason
-                for rejection in (self._discovery.rejections if self._discovery else ())
-            )
-            return HealthStatus(
-                status=status,
-                last_discovery_at=self._last_discovery_at,
-                last_refresh_at=self._last_refresh_at,
-                next_discovery_at=(
-                    self._last_discovery_at + DISCOVERY_INTERVAL
-                    if self._last_discovery_at
-                    else None
-                ),
-                snapshot_items=len(self._items),
-                rejection_count=rejection_count,
-                rejection_reasons=tuple(
-                    f"{reason}: {count}" for reason, count in sorted(counts.items())
-                ),
-                errors=self._errors,
-            )
+            report = self._analysis.report
+            snapshot_items = len(self._items)
+            last_discovery_at = self._last_discovery_at
+            last_refresh_at = self._last_refresh_at
+        status = report.status
+        if report.status == "succeeded":
+            status = "degraded" if report.errors else "ok"
+        elif report.status == "failed":
+            status = "error"
+        rejection_count = sum(item.count for item in report.excluded_summary)
+        return HealthStatus(
+            status=status,
+            last_discovery_at=last_discovery_at,
+            last_refresh_at=last_refresh_at,
+            next_discovery_at=None,
+            snapshot_items=snapshot_items,
+            rejection_count=rejection_count,
+            rejection_reasons=tuple(
+                f"{item.reason}: {item.count}" for item in report.excluded_summary
+            ),
+            errors=report.errors,
+            analysis_id=report.analysis_id,
+            analysis_status=report.status,
+            capital_usdc=report.capital_usdc,
+            analysis_started_at=report.started_at,
+            analysis_completed_at=report.completed_at,
+        )
 
     def run_forever(
         self,
         stop_event: Event,
         *,
         interval_seconds: int = 60,
+        capital_usdc: Decimal = Decimal("100"),
     ) -> None:
         while not stop_event.is_set():
-            self.refresh()
+            self.analyze(capital_usdc=capital_usdc)
             stop_event.wait(interval_seconds)
