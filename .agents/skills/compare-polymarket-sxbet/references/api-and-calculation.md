@@ -9,7 +9,7 @@
 - SX Bet order/odds conversion: <https://docs.sx.bet/developers/fetching-odds>
 - SX Bet fees: <https://docs.sx.bet/user-guides/trading/fees>
 
-Use official API responses only. Do not scrape either website's DOM. The monitor keeps live data in memory and never writes market, price, or synchronization data to SQLite, `D:\poly_data`, or another file.
+Use official API responses only. Read every Gamma keyset page, SX `nextKey` page, SX order page, and required CLOB batch. Do not scrape either website's DOM. Live market data and analysis results stay in memory and are never written to SQLite, `D:\poly_data`, or another file.
 
 ## Strict matching
 
@@ -20,17 +20,16 @@ An event match requires all of the following:
 - both normalized team similarities pass the threshold;
 - the candidate is unique.
 
-A market match additionally requires full-match scope, the same market kind and proposition, an exact decimal line for totals/spreads, complementary official outcomes, and the same void/cancellation cashflow. Treat a Polymarket 50/50 split as `split_0.5` and an SX Bet return of the original wager as `stake_refund`; these are not equivalent and must not match. Reject ambiguous or mismatched candidates and retain their diagnostic count.
-
-For the website's non-actionable comparison list only, a second unique match may ignore the void-policy field while keeping every normal-result requirement above. Mark the two policies and an exceptional-settlement warning explicitly. Never promote such a row into the strict opportunity list, even when its normal-settlement return is positive.
+A market match requires full-match regulation scope, the same market kind and proposition, an exact decimal line for totals/spreads, complementary official outcomes, and a unique candidate. Cancellation/void policy is not part of the normal-settlement match key. Preserve both platforms' official policies and set an explicit warning when they differ; such a direction may still be classified as profitable when its normal-settlement worst profit is positive.
 
 ## Order-book execution
 
-Walk every consumed level and allow a partial fill only on the final level. Reject an allocation if either requested stake cannot be filled completely.
+Walk every consumed level and allow a partial fill only on the final level. Reject a direction if the two legs cannot consume the complete requested capital.
 
 - Polymarket buys consume asks for the official outcome token.
 - SX maker orders are converted to the taker complement. For maker probability `p`, taker price is `1 - p`; remaining taker shares include official pending fills and are derived from the maker-side remaining amount.
-- The four source books must be no more than 90 seconds old and their collection timestamps may differ by no more than 10 seconds.
+- Read complete order books rather than top-of-book prices.
+- Preserve all official collection timestamps. The observed timestamps are audit data: age, cross-platform collection skew, and a future observed timestamp do not filter analysis rows.
 
 For a Polymarket fill at price `p` with `q` shares and the market's dynamic official rate `r`:
 
@@ -38,17 +37,24 @@ For a Polymarket fill at price `p` with `q` shares and the market's dynamic offi
 fee = q × r × p × (1 - p)
 ```
 
-Apply the official precision per fill. Do not hard-code a sports fee rate. SX Bet single-market fee is currently configured as zero and must remain visible as an assumption.
+Apply the official five-decimal fee precision per fill. Do not hard-code a sports fee rate. SX Bet single-market fee is currently configured as zero and remains visible as an assumption.
 
-## Capital allocation
+## Capital allocation and classification
 
-For total capital `B`, enumerate the all-in Yes-leg budget `x` in 0.01 USDC increments and place the all-in budget `B - x` on the complementary No leg. Fees are paid from each leg's budget, so they reduce the acquired shares and are not subtracted a second time:
+For total capital `B`, enumerate the first-leg budget `x` in 0.01 USDC increments and place `B - x` on the complementary leg. Fees are paid from each leg's budget, so they reduce acquired shares and are not subtracted twice:
 
 ```text
-yes_profit = yes_payout - B
-no_profit  = no_payout  - B
-objective  = max_x min(yes_profit, no_profit)
-roi        = min(yes_profit, no_profit) / B × 100
+outcome_one_profit = outcome_one_payout - B
+outcome_two_profit = outcome_two_payout - B
+worst_profit       = min(outcome_one_profit, outcome_two_profit)
+roi                = worst_profit / B × 100
 ```
 
-Evaluate both cross-platform directions. The actionable list returns only strict rows where `min(yes_profit, no_profit) > 0`. The diagnostic comparison list keeps the best fully fillable direction per remaining market, including negative values, and sorts it by best worst-profit first. The raw top-price gap is informational, not a filter. Actual execution and exceptional settlement remain operational risks, so describe the metric as normal-settlement worst-case net return rather than guaranteed profit.
+Evaluate both cross-platform directions independently. Keep every fully fillable direction and sort each result class by `worst_profit` descending:
+
+- `worst_profit > 0`: profitable;
+- `worst_profit <= 0`: non-profitable.
+
+Missing matches, ambiguous matches, invalid official token mappings, missing book sides, upstream market errors, and insufficient depth do not enter result arrays. Count them in the atomic analysis `excluded_summary`.
+
+The raw top-price gap is informational, not a filter. Actual execution and exceptional settlement remain operational risks, so describe the metric as normal-settlement worst-case net return rather than guaranteed profit.

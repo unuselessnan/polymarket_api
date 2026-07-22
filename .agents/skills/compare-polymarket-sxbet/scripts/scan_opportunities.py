@@ -71,30 +71,31 @@ def _json_default(value: Any) -> str:
     raise TypeError(f"cannot serialize {value.__class__.__name__}")
 
 
-def _payload(monitor: CrossMarketMonitor, capital: Decimal) -> dict[str, Any]:
+def _payload(monitor: CrossMarketMonitor, report: Any) -> dict[str, Any]:
     health = monitor.health()
-    opportunities = monitor.opportunities(capital_usdc=capital)
     return {
         "health": asdict(health),
-        "capital_usdc": capital.quantize(Decimal("0.01")),
-        "opportunities": [asdict(item) for item in opportunities],
+        **asdict(report),
     }
 
 
 def _print_text(payload: dict[str, Any]) -> None:
     health = payload["health"]
     print(
-        f"status={health['status']} opportunities={len(payload['opportunities'])} "
+        f"status={payload['status']} profitable={len(payload['profitable'])} "
+        f"non_profitable={len(payload['non_profitable'])} "
         f"rejections={health['rejection_count']}"
     )
-    for error in health["errors"]:
+    for error in payload["errors"]:
         print(f"ERROR: {error}", file=sys.stderr)
-    if not payload["opportunities"]:
-        print("No executable positive opportunity passed every strict rule.")
+    rows = [*payload["profitable"], *payload["non_profitable"]]
+    if not rows:
+        print("No fully fillable direction was available in this analysis.")
         return
-    for item in payload["opportunities"]:
+    for item in rows:
         print(
-            f"{item['kickoff'].isoformat()} | {item['match_title']} | "
+            f"{item['classification']} | {item['kickoff'].isoformat()} | "
+            f"{item['match_title']} | "
             f"{item['market_label']} | {item['direction']} | "
             f"stakes {item['yes_leg']['stake']}/{item['no_leg']['stake']} USDC | "
             f"worst {item['worst_profit']} USDC ({item['roi_percent']}%)"
@@ -102,13 +103,13 @@ def _print_text(payload: dict[str, Any]) -> None:
 
 
 def _scan(monitor: CrossMarketMonitor, capital: Decimal, *, as_json: bool) -> int:
-    monitor.refresh()
-    payload = _payload(monitor, capital)
+    report = monitor.analyze(capital_usdc=capital)
+    payload = _payload(monitor, report)
     if as_json:
         print(json.dumps(payload, default=_json_default, ensure_ascii=False))
     else:
         _print_text(payload)
-    return 2 if payload["health"]["status"] == "error" else 0
+    return 2 if payload["status"] == "failed" else 0
 
 
 def main(argv: list[str] | None = None) -> int:
