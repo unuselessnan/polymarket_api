@@ -71,6 +71,10 @@ def _json_default(value: Any) -> str:
     raise TypeError(f"cannot serialize {value.__class__.__name__}")
 
 
+def _json_text(payload: dict[str, Any]) -> str:
+    return json.dumps(payload, default=_json_default, ensure_ascii=True)
+
+
 def _payload(monitor: CrossMarketMonitor, report: Any) -> dict[str, Any]:
     health = monitor.health()
     return {
@@ -106,7 +110,7 @@ def _scan(monitor: CrossMarketMonitor, capital: Decimal, *, as_json: bool) -> in
     report = monitor.analyze(capital_usdc=capital)
     payload = _payload(monitor, report)
     if as_json:
-        print(json.dumps(payload, default=_json_default, ensure_ascii=False))
+        print(_json_text(payload))
     else:
         _print_text(payload)
     return 2 if payload["status"] == "failed" else 0

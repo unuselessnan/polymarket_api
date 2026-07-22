@@ -87,3 +87,15 @@ def test_project_skill_one_shot_scan_uses_requested_capital_and_atomic_report(ca
     assert payload["profitable"] == []
     assert payload["non_profitable"] == []
     assert payload["excluded_summary"] == []
+
+
+def test_project_skill_json_output_is_safe_for_windows_legacy_console_encodings():
+    spec = importlib.util.spec_from_file_location("scan_opportunities_encoding_test", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    text = module._json_text({"match_title": "Tromsø vs. 北京国安"})
+
+    assert text.isascii()
+    assert json.loads(text) == {"match_title": "Tromsø vs. 北京国安"}
