@@ -3,16 +3,16 @@
 ## Goal
 
 Add a default Streamlit page that discovers football and esports matches whose first
-official root-event market began accepting orders during the rolling three hours before
-the current UTC time. Display one row per match, newest first, using only live official
-Gamma API data and no persistent cache.
+official root-event market began accepting orders during the rolling twelve hours before
+the current UTC time. Display one row per match, highest liquidity first, using only live
+official Gamma API data and no persistent cache.
 
 ## Chosen approach
 
 Use the official Gamma markets endpoint ordered by `acceptingOrdersTimestamp` descending.
 Query the official `soccer` and `esports` tag IDs independently, paginate until the oldest
 market on a page is before the cutoff, and discard markets outside the inclusive
-`[now - 3 hours, now]` interval.
+`[now - 12 hours, now]` interval.
 
 This is preferred over ordering events by `createdAt`, which describes metadata creation
 rather than trading availability. A WebSocket listener is out of scope because this page
@@ -33,8 +33,8 @@ only needs a one-minute discovery cadence and must not persist observations.
 - Deduplicate by canonical Event ID. When an Event is returned through both sport queries,
   retain one match and combine its official sport labels.
 - Count unique candidate market IDs and list their distinct `sportsMarketType` values for
-  the row. Sort matches by opening time descending, then canonical Event ID ascending for
-  deterministic ties.
+  the row. Sort matches by liquidity descending, then opening time descending, then
+  canonical Event ID ascending for deterministic ties.
 - Missing Event relations, invalid timestamps, missing root Events, and malformed payloads
   are rejected and included in an ignored-record count. Future timestamps are never
   treated as open.
@@ -44,7 +44,7 @@ only needs a one-minute discovery cadence and must not persist observations.
 - Add `最新开盘` as the first and default navigation option. Preserve `单场盘口`,
   `策略回测`, and `跨平台套利` unchanged.
 - Default the sport filter to both `足球` and `电竞`. Filtering uses the already fetched
-  result and does not change the three-hour definition.
+  result and does not change the twelve-hour definition.
 - Refresh the discovery fragment every 60 seconds and provide a manual refresh button.
   Display the official-data observation time and the exact Shanghai-time cutoff.
 - Show summary counts for all matches, football, esports, and ignored records.
@@ -79,7 +79,7 @@ only needs a one-minute discovery cadence and must not persist observations.
 
 - Client tests verify official tag resolution, query parameters, descending order,
   pagination, cutoff termination, and failure propagation.
-- Discovery tests verify the exact three-hour boundaries, future and missing timestamps,
+- Discovery tests verify the exact twelve-hour boundaries, future and missing timestamps,
   tradability filters, football parent aggregation, esports root aggregation, cross-query
   deduplication, opening-time calculation, market counts/types, and deterministic sorting.
 - Streamlit tests verify the new default page, both sports selected by default, local sport

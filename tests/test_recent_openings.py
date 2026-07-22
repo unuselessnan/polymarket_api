@@ -7,7 +7,7 @@ import pytest
 from polymarket_dashboard.recent_openings import discover_recent_openings
 
 NOW = datetime(2026, 7, 22, 10, 0, tzinfo=UTC)
-CUTOFF = NOW - timedelta(hours=3)
+CUTOFF = NOW - timedelta(hours=12)
 
 
 def candidate_market(
@@ -102,7 +102,7 @@ class FakeGamma:
         return self.roots.get(event_id)
 
 
-def test_discovery_aggregates_parent_and_root_events_and_sorts_newest_first():
+def test_discovery_aggregates_parent_and_root_events_and_sorts_by_liquidity():
     soccer = [
         candidate_market(
             "score",
@@ -155,21 +155,88 @@ def test_discovery_aggregates_parent_and_root_events_and_sorts_newest_first():
     assert client.market_calls == [("100350", CUTOFF), ("64", CUTOFF)]
     assert client.root_calls == ["esports-root", "football-root"]
     assert [match.event_id for match in result.matches] == [
-        "esports-root",
         "football-root",
+        "esports-root",
     ]
-    newest, football = result.matches
-    assert newest.sports == ("电竞",)
-    assert newest.competition == "VCT Game Changers"
-    assert newest.opened_at == NOW - timedelta(minutes=5)
-    assert newest.url == "https://polymarket.com/event/match-esports-root"
-    assert newest.liquidity == 987.65
+    football, esports_match = result.matches
     assert football.sports == ("足球",)
     assert football.competition == "Liga Promerica"
     assert football.opened_at == NOW - timedelta(hours=2)
     assert football.recent_market_count == 2
     assert football.market_types == ("soccer_exact_score", "totals")
+    assert esports_match.sports == ("电竞",)
+    assert esports_match.competition == "VCT Game Changers"
+    assert esports_match.opened_at == NOW - timedelta(minutes=5)
+    assert esports_match.url == "https://polymarket.com/event/match-esports-root"
+    assert esports_match.liquidity == 987.65
     assert result.ignored_records == 0
+
+
+def test_default_discovery_window_includes_prior_twelve_hours():
+    opened_at = NOW - timedelta(hours=11)
+    client = FakeGamma(
+        esports=[
+            candidate_market(
+                "eleven-hours-old",
+                opened_at=opened_at,
+                event_id="long-window-root",
+            )
+        ],
+        roots={
+            "long-window-root": root_event(
+                "long-window-root",
+                opened_at=(opened_at,),
+            )
+        },
+    )
+
+    result = discover_recent_openings(client, now=NOW)
+
+    assert result.cutoff == NOW - timedelta(hours=12)
+    assert [match.event_id for match in result.matches] == ["long-window-root"]
+
+
+def test_discovery_sorts_by_liquidity_then_opening_time_and_event_id():
+    candidates = [
+        candidate_market(
+            "low-new", opened_at=NOW - timedelta(minutes=5), event_id="low"
+        ),
+        candidate_market(
+            "high-old", opened_at=NOW - timedelta(hours=2), event_id="high-old"
+        ),
+        candidate_market(
+            "high-new-z", opened_at=NOW - timedelta(hours=1), event_id="high-z"
+        ),
+        candidate_market(
+            "high-new-a", opened_at=NOW - timedelta(hours=1), event_id="high-a"
+        ),
+    ]
+    client = FakeGamma(
+        esports=candidates,
+        roots={
+            "low": root_event(
+                "low", opened_at=(NOW - timedelta(minutes=5),), liquidity=100
+            ),
+            "high-old": root_event(
+                "high-old", opened_at=(NOW - timedelta(hours=2),), liquidity=300
+            ),
+            "high-z": root_event(
+                "high-z", opened_at=(NOW - timedelta(hours=1),), liquidity=300
+            ),
+            "high-a": root_event(
+                "high-a", opened_at=(NOW - timedelta(hours=1),), liquidity=300
+            ),
+        },
+    )
+
+    result = discover_recent_openings(client, now=NOW)
+
+    assert [match.event_id for match in result.matches] == [
+        "high-a",
+        "high-z",
+        "high-old",
+        "low",
+    ]
 
 
 def test_discovery_keeps_esports_attached_event_as_canonical_root():
