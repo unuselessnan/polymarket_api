@@ -374,15 +374,39 @@ def test_monitor_detail_removes_an_opportunity_after_kickoff():
     assert detail is None
 
 
-def test_official_source_rejects_actual_request_completion_skew():
+def test_official_source_keeps_actual_request_completion_times_as_audit_data():
     item = snapshot(kickoff=NOW + timedelta(hours=2))
+    poly_market = item.market_match.polymarket
+    sx_market = replace(
+        item.market_match.sx,
+        outcome_one_ref="sx-market:one",
+        outcome_two_ref="sx-market:two",
+    )
+    discovered = DiscoveredMarket(
+        item.event_match,
+        MarketMatch(poly_market, sx_market),
+    )
+
+    from threading import local
+
+    observed = local()
 
     class Clob:
         def get_order_books(self, _token_ids):
-            return {}
+            observed.value = NOW - timedelta(minutes=30)
+            return {
+                "poly-over": {"asks": [{"price": "0.40", "size": "1000"}]},
+                "poly-under": {"asks": [{"price": "0.60", "size": "1000"}]},
+            }
 
         def get_clob_market_info(self, _condition_id):
-            return {}
+            return {
+                "t": [
+                    {"t": "poly-over", "o": "Over"},
+                    {"t": "poly-under", "o": "Under"},
+                ],
+                "fd": {"r": "0.05"},
+            }
 
     class Sx:
         def get_usdc_address(self):
@@ -390,23 +414,108 @@ def test_official_source_rejects_actual_request_completion_skew():
 
         def get_orders(self, _market_hashes, *, usdc_address):
             assert usdc_address == "0x-usdc"
-            return []
+            observed.value = NOW + timedelta(minutes=1)
+            return [
+                {
+                    "marketHash": "sx-market",
+                    "totalBetSize": "1000000000",
+                    "fillAmount": "0",
+                    "pendingFillAmount": "0",
+                    "percentageOdds": "50000000000000000000",
+                    "isMakerBettingOutcomeOne": False,
+                    "baseToken": "0x-usdc",
+                    "orderStatus": "ACTIVE",
+                },
+                {
+                    "marketHash": "sx-market",
+                    "totalBetSize": "1000000000",
+                    "fillAmount": "0",
+                    "pendingFillAmount": "0",
+                    "percentageOdds": "50000000000000000000",
+                    "isMakerBettingOutcomeOne": True,
+                    "baseToken": "0x-usdc",
+                    "orderStatus": "ACTIVE",
+                },
+            ]
 
-    observed_times = iter((NOW, NOW + timedelta(seconds=20)))
     source = OfficialCrossMarketSource(
         clob_client=Clob(),
         sx_client=Sx(),
-        clock=lambda: next(observed_times),
+        clock=lambda: observed.value,
     )
     result = source.fetch(
         DiscoverySnapshot(
-            items=(DiscoveredMarket(item.event_match, item.market_match),),
+            items=(discovered,),
         ),
         now=NOW,
     )
 
-    assert result.items == ()
-    assert result.errors == ("cross-platform snapshot skew exceeds 10 seconds",)
+    assert len(result.items) == 1
+    assert result.items[0].polymarket_one.observed_at == NOW - timedelta(minutes=30)
+    assert result.items[0].sx_one.observed_at == NOW + timedelta(minutes=1)
+    assert result.errors == ()
+
+
+def test_official_source_keeps_valid_markets_when_one_market_info_request_fails():
+    first = snapshot(kickoff=NOW + timedelta(hours=2))
+    second = snapshot(kickoff=NOW + timedelta(hours=3))
+    second_poly = replace(
+        second.market_match.polymarket,
+        market_id="poly-market-failed",
+        condition_id="condition-failed",
+    )
+    discovery = DiscoverySnapshot(
+        items=(
+            DiscoveredMarket(first.event_match, first.market_match),
+            DiscoveredMarket(
+                second.event_match,
+                MarketMatch(second_poly, second.market_match.sx),
+            ),
+        )
+    )
+
+    class Clob:
+        def get_order_books(self, _token_ids):
+            return {
+                "poly-over": {"asks": [{"price": "0.40", "size": "1000"}]},
+                "poly-under": {"asks": [{"price": "0.60", "size": "1000"}]},
+            }
+
+        def get_clob_market_info(self, condition_id):
+            if condition_id == "condition-failed":
+                raise RuntimeError("fee unavailable")
+            return {
+                "t": [
+                    {"t": "poly-over", "o": "Over"},
+                    {"t": "poly-under", "o": "Under"},
+                ],
+                "fd": {"r": "0.05"},
+            }
+
+    class Sx:
+        def get_usdc_address(self):
+            return "0x-usdc"
+
+        def get_orders(self, _market_hashes, *, usdc_address):
+            return []
+
+    source = OfficialCrossMarketSource(
+        clob_client=Clob(),
+        sx_client=Sx(),
+        clock=lambda: NOW,
+    )
+
+    result = source.fetch(discovery, now=NOW)
+
+    assert len(result.items) == 1
+    assert result.items[0].market_match.polymarket.market_id == "poly-market"
+    assert result.rejections == (
+        MatchRejection(
+            source_id="poly-market-failed",
+            reason="market_response_error",
+            details="RuntimeError: fee unavailable",
+        ),
+    )
 
 
 def test_official_source_discovers_void_mismatch_for_normal_settlement_comparison():

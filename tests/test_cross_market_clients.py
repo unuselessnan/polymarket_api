@@ -33,6 +33,33 @@ def test_gamma_lists_open_soccer_events_with_a_rolling_window():
     assert params["start_time_max"] == (NOW + timedelta(hours=24)).isoformat()
 
 
+def test_gamma_lists_every_keyset_page_for_the_rolling_window():
+    requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if "after_cursor" not in request.url.params:
+            return httpx.Response(
+                200,
+                json={"events": [{"id": "event-1"}], "next_cursor": "page-two"},
+            )
+        return httpx.Response(
+            200,
+            json={"events": [{"id": "event-2"}], "next_cursor": None},
+        )
+
+    client = GammaClient(http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+
+    events = client.list_events_by_tag(
+        "soccer",
+        start_time_min=NOW,
+        start_time_max=NOW + timedelta(hours=24),
+    )
+
+    assert [event["id"] for event in events] == ["event-1", "event-2"]
+    assert requests[1].url.params["after_cursor"] == "page-two"
+
+
 def test_clob_fetches_batch_books_and_dynamic_market_fee_details():
     requests = []
 
@@ -105,6 +132,31 @@ def test_sx_active_markets_follow_pagination_and_filter_to_future_24_hours():
     assert calls[0].url.params["sportIds"] == "5"
     assert calls[0].url.params["gameTime"] == str(int(NOW.timestamp()))
     assert calls[1].url.params["paginationKey"] == "next-page"
+
+
+def test_sx_orders_follow_every_page_for_each_market_batch():
+    calls = []
+    first_page = [
+        {
+            "orderHash": f"order-{index}",
+            "marketHash": "market-1",
+        }
+        for index in range(1000)
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        page = int(request.url.params["page"])
+        data = first_page if page == 0 else [{"orderHash": "last", "marketHash": "market-1"}]
+        return httpx.Response(200, json={"status": "success", "data": data})
+
+    client = SxBetClient(http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+
+    orders = client.get_orders(["market-1"], usdc_address="0xusdc")
+
+    assert len(orders) == 1001
+    assert [call.url.params["page"] for call in calls] == ["0", "1"]
+    assert all(call.url.params["perPage"] == "1000" for call in calls)
 
 
 def test_sx_orders_are_converted_from_maker_to_taker_perspective_with_pending_fills():

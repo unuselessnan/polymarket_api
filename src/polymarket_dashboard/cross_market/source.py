@@ -16,7 +16,7 @@ from .matching import (
     match_markets,
     match_markets_for_normal_settlement,
 )
-from .models import BookSide, CanonicalMarket, OrderBookLevel
+from .models import BookSide, CanonicalMarket, MatchRejection, OrderBookLevel
 from .monitor import (
     BookSnapshot,
     DiscoveredMarket,
@@ -154,9 +154,10 @@ class OfficialCrossMarketSource:
     def _market_infos(
         self,
         markets: list[CanonicalMarket],
-    ) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    ) -> tuple[dict[str, dict[str, Any]], list[str], list[MatchRejection]]:
         infos: dict[str, dict[str, Any]] = {}
         errors: list[str] = []
+        rejections: list[MatchRejection] = []
         with ThreadPoolExecutor(max_workers=min(16, max(1, len(markets)))) as executor:
             futures = {
                 executor.submit(
@@ -170,11 +171,16 @@ class OfficialCrossMarketSource:
                 try:
                     infos[market.market_id] = future.result()
                 except Exception as error:
-                    errors.append(
-                        f"Polymarket market info {market.market_id}: "
-                        f"{error.__class__.__name__}: {error}"
+                    details = f"{error.__class__.__name__}: {error}"
+                    errors.append(f"Polymarket market info {market.market_id}: {details}")
+                    rejections.append(
+                        MatchRejection(
+                            source_id=market.market_id,
+                            reason="market_response_error",
+                            details=details,
+                        )
                     )
-        return infos, errors
+        return infos, errors, rejections
 
     def fetch(self, discovery: DiscoverySnapshot, *, now: datetime) -> FetchSnapshot:
         if not discovery.items:
@@ -215,12 +221,8 @@ class OfficialCrossMarketSource:
             infos_future = executor.submit(self._market_infos, poly_markets)
             poly_books, poly_observed = poly_books_future.result()
             sx_orders, sx_observed = sx_orders_future.result()
-            infos, errors = infos_future.result()
+            infos, errors, rejections = infos_future.result()
 
-        if abs((poly_observed - sx_observed).total_seconds()) > 10:
-            return FetchSnapshot(
-                items=(), errors=("cross-platform snapshot skew exceeds 10 seconds",)
-            )
         sx_books = sx_orders_to_books(
             markets=sx_markets,
             orders=sx_orders,
@@ -260,6 +262,17 @@ class OfficialCrossMarketSource:
                 )
             except (KeyError, ValueError) as error:
                 errors.append(f"market {poly.market_id}/{sx.market_id}: {error}")
+                rejections.append(
+                    MatchRejection(
+                        source_id=f"{poly.market_id}/{sx.market_id}",
+                        reason="invalid_market_response",
+                        details=f"{error.__class__.__name__}: {error}",
+                    )
+                )
                 continue
             items.append(item)
-        return FetchSnapshot(items=tuple(items), errors=tuple(errors))
+        return FetchSnapshot(
+            items=tuple(items),
+            errors=tuple(errors),
+            rejections=tuple(rejections),
+        )

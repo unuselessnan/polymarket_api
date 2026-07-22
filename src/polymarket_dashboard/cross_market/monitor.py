@@ -59,6 +59,7 @@ class BookSnapshot:
 class FetchSnapshot:
     items: tuple[BookSnapshot, ...]
     errors: tuple[str, ...] = ()
+    rejections: tuple[MatchRejection, ...] = ()
 
 
 class CrossMarketSource(Protocol):
