@@ -127,7 +127,16 @@ def create_app(
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
         if item is None:
-            raise HTTPException(status_code=404, detail="opportunity not found or not executable")
+            known_ids = {
+                opportunity.opportunity_id
+                for opportunity in (*report.profitable, *report.non_profitable)
+            }
+            if yes_stake_usdc is not None and opportunity_id in known_ids:
+                raise HTTPException(
+                    status_code=422,
+                    detail="manual allocation is not fully executable",
+                )
+            raise HTTPException(status_code=404, detail="opportunity not found")
         return JSONResponse(_serialize(item))
 
     return app

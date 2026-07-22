@@ -5,6 +5,7 @@ from threading import Event
 
 import pytest
 
+import polymarket_dashboard.cross_market.source as source_module
 from polymarket_dashboard.cross_market.models import (
     BookSide,
     CanonicalEvent,
@@ -14,6 +15,7 @@ from polymarket_dashboard.cross_market.models import (
     MarketMatch,
     MatchRejection,
     OrderBookLevel,
+    PlatformCatalog,
 )
 from polymarket_dashboard.cross_market.monitor import (
     BookSnapshot,
@@ -102,6 +104,33 @@ def snapshot(*, kickoff: datetime, observed_at: datetime = NOW) -> BookSnapshot:
         polymarket_two=book("polymarket", "Under", "0.60", observed_at),
         sx_one=book("sx", "Over", "0.55", observed_at),
         sx_two=book("sx", "Under", "0.50", observed_at),
+    )
+
+
+def two_market_discovery() -> DiscoverySnapshot:
+    first = snapshot(kickoff=NOW + timedelta(hours=2))
+    second = snapshot(kickoff=NOW + timedelta(hours=3))
+    second_poly = replace(
+        second.market_match.polymarket,
+        market_id="poly-market-failed",
+        outcome_one_ref="poly-failed-over",
+        outcome_two_ref="poly-failed-under",
+        condition_id="condition-failed",
+    )
+    second_sx = replace(
+        second.market_match.sx,
+        market_id="sx-market-failed",
+        outcome_one_ref="sx-market-failed:one",
+        outcome_two_ref="sx-market-failed:two",
+    )
+    return DiscoverySnapshot(
+        items=(
+            DiscoveredMarket(first.event_match, first.market_match),
+            DiscoveredMarket(
+                second.event_match,
+                MarketMatch(second_poly, second_sx),
+            ),
+        )
     )
 
 
@@ -673,6 +702,141 @@ def test_official_source_keeps_valid_markets_when_one_market_info_request_fails(
     )
 
 
+def test_official_source_keeps_valid_market_when_one_clob_book_request_fails():
+    discovery = two_market_discovery()
+
+    class Clob:
+        def get_order_books(self, token_ids):
+            if "poly-failed-over" in token_ids:
+                raise RuntimeError("CLOB batch unavailable")
+            return {
+                token_id: {"asks": [{"price": "0.50", "size": "1000"}]}
+                for token_id in token_ids
+            }
+
+        def get_clob_market_info(self, condition_id):
+            failed = condition_id == "condition-failed"
+            prefix = "poly-failed" if failed else "poly"
+            return {
+                "t": [
+                    {"t": f"{prefix}-over", "o": "Over"},
+                    {"t": f"{prefix}-under", "o": "Under"},
+                ],
+                "fd": {"r": "0.05"},
+            }
+
+    class Sx:
+        def get_usdc_address(self):
+            return "0x-usdc"
+
+        def get_orders(self, _market_hashes, *, usdc_address):
+            return []
+
+    result = OfficialCrossMarketSource(
+        clob_client=Clob(),
+        sx_client=Sx(),
+        clock=lambda: NOW,
+    ).fetch(discovery, now=NOW)
+
+    assert [item.market_match.polymarket.market_id for item in result.items] == [
+        "poly-market"
+    ]
+    assert [(item.source_id, item.reason) for item in result.rejections] == [
+        ("poly-market-failed", "market_response_error")
+    ]
+
+
+def test_official_source_keeps_valid_market_when_one_sx_order_request_fails():
+    discovery = two_market_discovery()
+
+    class Clob:
+        def get_order_books(self, token_ids):
+            return {
+                token_id: {"asks": [{"price": "0.50", "size": "1000"}]}
+                for token_id in token_ids
+            }
+
+        def get_clob_market_info(self, condition_id):
+            failed = condition_id == "condition-failed"
+            prefix = "poly-failed" if failed else "poly"
+            return {
+                "t": [
+                    {"t": f"{prefix}-over", "o": "Over"},
+                    {"t": f"{prefix}-under", "o": "Under"},
+                ],
+                "fd": {"r": "0.05"},
+            }
+
+    class Sx:
+        def get_usdc_address(self):
+            return "0x-usdc"
+
+        def get_orders(self, market_hashes, *, usdc_address):
+            if "sx-market-failed" in market_hashes:
+                raise RuntimeError("SX page unavailable")
+            return []
+
+    result = OfficialCrossMarketSource(
+        clob_client=Clob(),
+        sx_client=Sx(),
+        clock=lambda: NOW,
+    ).fetch(discovery, now=NOW)
+
+    assert [item.market_match.sx.market_id for item in result.items] == ["sx-market"]
+    assert [(item.source_id, item.reason) for item in result.rejections] == [
+        ("sx-market-failed", "market_response_error")
+    ]
+
+
+def test_official_source_keeps_valid_market_when_one_sx_order_is_malformed():
+    discovery = two_market_discovery()
+
+    class Clob:
+        def get_order_books(self, token_ids):
+            return {
+                token_id: {"asks": [{"price": "0.50", "size": "1000"}]}
+                for token_id in token_ids
+            }
+
+        def get_clob_market_info(self, condition_id):
+            failed = condition_id == "condition-failed"
+            prefix = "poly-failed" if failed else "poly"
+            return {
+                "t": [
+                    {"t": f"{prefix}-over", "o": "Over"},
+                    {"t": f"{prefix}-under", "o": "Under"},
+                ],
+                "fd": {"r": "0.05"},
+            }
+
+    class Sx:
+        def get_usdc_address(self):
+            return "0x-usdc"
+
+        def get_orders(self, market_hashes, *, usdc_address):
+            if market_hashes == ["sx-market-failed"]:
+                return [
+                    {
+                        "marketHash": "sx-market-failed",
+                        "baseToken": usdc_address,
+                        "orderStatus": "ACTIVE",
+                        "percentageOdds": "not-a-decimal",
+                    }
+                ]
+            return []
+
+    result = OfficialCrossMarketSource(
+        clob_client=Clob(),
+        sx_client=Sx(),
+        clock=lambda: NOW,
+    ).fetch(discovery, now=NOW)
+
+    assert [item.market_match.sx.market_id for item in result.items] == ["sx-market"]
+    assert [(item.source_id, item.reason) for item in result.rejections] == [
+        ("sx-market-failed", "invalid_market_response")
+    ]
+
+
 def test_official_source_discovers_void_mismatch_for_normal_settlement_comparison():
     from test_cross_market_discovery import polymarket_event
 
@@ -712,3 +876,53 @@ def test_official_source_discovers_void_mismatch_for_normal_settlement_compariso
     assert result.items[0].market_match.settlement_compatible is False
     assert result.items[0].market_match.polymarket.market_id == "poly-total"
     assert result.items[0].market_match.sx.market_id == "sx-total"
+    assert all(rejection.reason != "no_strict_market_match" for rejection in result.rejections)
+
+
+def test_official_source_rejects_void_agnostic_market_ambiguity(monkeypatch):
+    item = snapshot(kickoff=NOW + timedelta(hours=2))
+    poly = item.market_match.polymarket
+    exact_sx = item.market_match.sx
+    other_sx = replace(
+        exact_sx,
+        market_id="sx-market-other-void",
+        outcome_one_ref="sx-market-other-void:one",
+        outcome_two_ref="sx-market-other-void:two",
+        void_policy="stake_refund",
+    )
+    monkeypatch.setattr(
+        source_module,
+        "parse_polymarket_catalog",
+        lambda *_args, **_kwargs: PlatformCatalog(
+            events=(item.event_match.polymarket,),
+            markets=(poly,),
+            rejections=(),
+        ),
+    )
+    monkeypatch.setattr(
+        source_module,
+        "parse_sx_catalog",
+        lambda *_args, **_kwargs: PlatformCatalog(
+            events=(item.event_match.sx,),
+            markets=(exact_sx, other_sx),
+            rejections=(),
+        ),
+    )
+
+    class Gamma:
+        def list_events_by_tag(self, *_args, **_kwargs):
+            return []
+
+    class Sx:
+        def list_active_football_markets(self, **_kwargs):
+            return []
+
+    result = OfficialCrossMarketSource(gamma_client=Gamma(), sx_client=Sx()).discover(
+        now=NOW,
+        end_time=NOW + timedelta(hours=24),
+    )
+
+    assert result.items == ()
+    assert [(item.source_id, item.reason) for item in result.rejections] == [
+        (poly.market_id, "ambiguous_normal_settlement_match")
+    ]

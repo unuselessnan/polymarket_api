@@ -5,7 +5,7 @@ from decimal import Decimal
 from fastapi.testclient import TestClient
 from test_cross_market_monitor import NOW, BlockingSource, FakeSource, book, snapshot
 
-from polymarket_dashboard.cross_market.models import MatchRejection
+from polymarket_dashboard.cross_market.models import MatchRejection, OrderBookLevel
 from polymarket_dashboard.cross_market.monitor import (
     CrossMarketMonitor,
     FetchSnapshot,
@@ -117,6 +117,32 @@ def test_api_exposes_manual_detail_from_the_current_analysis_snapshot():
     assert detail.json()["yes_leg"]["stake"] == "60.00"
     assert detail.json()["no_leg"]["stake"] == "40.00"
     assert mismatched.status_code == 409
+
+
+def test_api_returns_422_for_known_opportunity_with_unfillable_manual_split():
+    item = snapshot(kickoff=NOW + timedelta(hours=2))
+    item = replace(
+        item,
+        polymarket_one=replace(
+            item.polymarket_one,
+            levels=(OrderBookLevel(Decimal("0.40"), Decimal("150")),),
+        ),
+    )
+    monitor = CrossMarketMonitor(FakeSource([item]))
+    report = monitor.analyze(capital_usdc=Decimal("100"), now=NOW)
+    opportunity = next(
+        row for row in report.profitable if row.direction_key == "polymarket-one_sx-two"
+    )
+    app = create_app(monitor, clock=lambda: NOW)
+
+    with TestClient(app) as client:
+        response = client.get(
+            f"/api/v1/opportunities/{opportunity.opportunity_id}",
+            params={"capital_usdc": "100", "yes_stake_usdc": "99.99"},
+        )
+
+    assert response.status_code == 422
+    assert "fully executable" in response.json()["detail"]
 
 
 def test_partial_market_failure_is_a_successful_analysis_with_exclusions():

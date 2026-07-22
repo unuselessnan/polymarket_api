@@ -13,7 +13,6 @@ from .clients import SxBetClient, sx_orders_to_books
 from .discovery import parse_polymarket_catalog, parse_sx_catalog
 from .matching import (
     match_events,
-    match_markets,
     match_markets_for_normal_settlement,
 )
 from .models import BookSide, CanonicalMarket, MatchRejection, OrderBookLevel
@@ -119,7 +118,7 @@ class OfficialCrossMarketSource:
         for event_match in event_result.matches:
             polymarket_markets = poly_by_event.get(event_match.polymarket.event_id, [])
             sx_markets = sx_by_event.get(event_match.sx.event_id, [])
-            market_result = match_markets(
+            market_result = match_markets_for_normal_settlement(
                 polymarket_markets,
                 sx_markets,
             )
@@ -127,23 +126,6 @@ class OfficialCrossMarketSource:
             items.extend(
                 DiscoveredMarket(event_match=event_match, market_match=market_match)
                 for market_match in market_result.matches
-            )
-            matched_poly_ids = {
-                match.polymarket.market_id for match in market_result.matches
-            }
-            matched_sx_ids = {match.sx.market_id for match in market_result.matches}
-            normal_result = match_markets_for_normal_settlement(
-                [
-                    market
-                    for market in polymarket_markets
-                    if market.market_id not in matched_poly_ids
-                ],
-                [market for market in sx_markets if market.market_id not in matched_sx_ids],
-            )
-            rejections.extend(normal_result.rejections)
-            items.extend(
-                DiscoveredMarket(event_match=event_match, market_match=market_match)
-                for market_match in normal_result.matches
             )
         return DiscoverySnapshot(
             items=tuple(items),
@@ -182,6 +164,95 @@ class OfficialCrossMarketSource:
                     )
         return infos, errors, rejections
 
+    def _book_payloads(
+        self,
+        markets: list[CanonicalMarket],
+    ) -> tuple[
+        dict[str, tuple[dict[str, Any], datetime]],
+        list[str],
+        list[MatchRejection],
+    ]:
+        payloads: dict[str, tuple[dict[str, Any], datetime]] = {}
+        errors: list[str] = []
+        rejections: list[MatchRejection] = []
+        with ThreadPoolExecutor(max_workers=min(16, max(1, len(markets)))) as executor:
+            futures = {
+                executor.submit(
+                    self._fetch_observed,
+                    self.clob_client.get_order_books,
+                    [market.outcome_one_ref, market.outcome_two_ref],
+                ): market
+                for market in markets
+            }
+            for future in as_completed(futures):
+                market = futures[future]
+                try:
+                    books, observed_at = future.result()
+                    payloads[market.market_id] = (dict(books), observed_at)
+                except Exception as error:
+                    details = f"{error.__class__.__name__}: {error}"
+                    errors.append(f"Polymarket order book {market.market_id}: {details}")
+                    rejections.append(
+                        MatchRejection(
+                            source_id=market.market_id,
+                            reason="market_response_error",
+                            details=details,
+                        )
+                    )
+        return payloads, errors, rejections
+
+    def _sx_books(
+        self,
+        markets: list[CanonicalMarket],
+    ) -> tuple[dict[str, dict[str, BookSide]], list[str], list[MatchRejection]]:
+        books_by_market: dict[str, dict[str, BookSide]] = {}
+        errors: list[str] = []
+        rejections: list[MatchRejection] = []
+        assert self._usdc_address is not None
+        with ThreadPoolExecutor(max_workers=min(16, max(1, len(markets)))) as executor:
+            futures = {
+                executor.submit(
+                    self._fetch_observed,
+                    self.sx_client.get_orders,
+                    [market.market_id],
+                    usdc_address=self._usdc_address,
+                ): market
+                for market in markets
+            }
+            for future in as_completed(futures):
+                market = futures[future]
+                try:
+                    orders, observed_at = future.result()
+                except Exception as error:
+                    details = f"{error.__class__.__name__}: {error}"
+                    errors.append(f"SX Bet order book {market.market_id}: {details}")
+                    rejections.append(
+                        MatchRejection(
+                            source_id=market.market_id,
+                            reason="market_response_error",
+                            details=details,
+                        )
+                    )
+                    continue
+                try:
+                    books_by_market[market.market_id] = sx_orders_to_books(
+                        markets=[market],
+                        orders=orders,
+                        usdc_address=self._usdc_address,
+                        observed_at=observed_at,
+                    )
+                except Exception as error:
+                    details = f"{error.__class__.__name__}: {error}"
+                    errors.append(f"SX Bet order book {market.market_id}: {details}")
+                    rejections.append(
+                        MatchRejection(
+                            source_id=market.market_id,
+                            reason="invalid_market_response",
+                            details=details,
+                        )
+                    )
+        return books_by_market, errors, rejections
+
     def fetch(self, discovery: DiscoverySnapshot, *, now: datetime) -> FetchSnapshot:
         if not discovery.items:
             return FetchSnapshot(items=())
@@ -196,47 +267,29 @@ class OfficialCrossMarketSource:
                 item.market_match.sx.market_id: item.market_match.sx for item in discovery.items
             }.values()
         )
-        token_ids = list(
-            dict.fromkeys(
-                ref
-                for market in poly_markets
-                for ref in (market.outcome_one_ref, market.outcome_two_ref)
-            )
-        )
         if self._usdc_address is None:
             self._usdc_address = self.sx_client.get_usdc_address()
 
         with ThreadPoolExecutor(max_workers=3) as executor:
-            poly_books_future = executor.submit(
-                self._fetch_observed,
-                self.clob_client.get_order_books,
-                token_ids,
-            )
-            sx_orders_future = executor.submit(
-                self._fetch_observed,
-                self.sx_client.get_orders,
-                [market.market_id for market in sx_markets],
-                usdc_address=self._usdc_address,
-            )
+            poly_books_future = executor.submit(self._book_payloads, poly_markets)
+            sx_books_future = executor.submit(self._sx_books, sx_markets)
             infos_future = executor.submit(self._market_infos, poly_markets)
-            poly_books, poly_observed = poly_books_future.result()
-            sx_orders, sx_observed = sx_orders_future.result()
-            infos, errors, rejections = infos_future.result()
-
-        sx_books = sx_orders_to_books(
-            markets=sx_markets,
-            orders=sx_orders,
-            usdc_address=self._usdc_address,
-            observed_at=sx_observed,
-        )
+            poly_books, poly_errors, poly_rejections = poly_books_future.result()
+            sx_books, sx_errors, sx_rejections = sx_books_future.result()
+            infos, info_errors, info_rejections = infos_future.result()
+        errors = [*poly_errors, *sx_errors, *info_errors]
+        rejections = [*poly_rejections, *sx_rejections, *info_rejections]
 
         items: list[BookSnapshot] = []
         for discovered in discovery.items:
             poly = discovered.market_match.polymarket
             sx = discovered.market_match.sx
             info = infos.get(poly.market_id)
-            if info is None:
+            poly_payload = poly_books.get(poly.market_id)
+            sx_payload = sx_books.get(sx.market_id)
+            if info is None or poly_payload is None or sx_payload is None:
                 continue
+            book_payload, poly_observed = poly_payload
             try:
                 item = BookSnapshot(
                     event_match=discovered.event_match,
@@ -245,7 +298,7 @@ class OfficialCrossMarketSource:
                         market=poly,
                         outcome=poly.outcome_one,
                         token_id=poly.outcome_one_ref,
-                        payload=poly_books.get(poly.outcome_one_ref, {}),
+                        payload=book_payload.get(poly.outcome_one_ref, {}),
                         info=info,
                         observed_at=poly_observed,
                     ),
@@ -253,12 +306,12 @@ class OfficialCrossMarketSource:
                         market=poly,
                         outcome=poly.outcome_two,
                         token_id=poly.outcome_two_ref,
-                        payload=poly_books.get(poly.outcome_two_ref, {}),
+                        payload=book_payload.get(poly.outcome_two_ref, {}),
                         info=info,
                         observed_at=poly_observed,
                     ),
-                    sx_one=sx_books[sx.outcome_one_ref],
-                    sx_two=sx_books[sx.outcome_two_ref],
+                    sx_one=sx_payload[sx.outcome_one_ref],
+                    sx_two=sx_payload[sx.outcome_two_ref],
                 )
             except (KeyError, ValueError) as error:
                 errors.append(f"market {poly.market_id}/{sx.market_id}: {error}")

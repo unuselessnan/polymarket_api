@@ -166,6 +166,7 @@ def test_analysis_csv_combines_categories_with_utf8_bom_and_stable_order():
     content = analysis_csv_bytes([profitable], [non_profitable])
 
     assert content.startswith(b"\xef\xbb\xbf")
+    assert content.decode("utf-8-sig").splitlines()[0].split(",")[:2] == ["分类", "ID"]
     frame = pd.read_csv(io.BytesIO(content), encoding="utf-8-sig")
     assert frame["分类"].tolist() == ["盈利", "非盈利"]
     assert frame["ID"].tolist() == ["profit", "loss"]
@@ -278,6 +279,43 @@ render_cross_market_page(Api())
     assert any("正在分析" in item.value for item in app.info)
 
 
+def test_page_rejects_results_from_a_replacement_analysis_id():
+    script = r"""
+from polymarket_dashboard.cross_market.page import render_cross_market_page
+
+class Api:
+    def start_analysis(self, capital):
+        return {"result": "started", "status": "running", "analysis_id": "analysis-one"}
+    def health(self):
+        return {
+            "status": "ok",
+            "analysis_status": "succeeded",
+            "analysis_id": "analysis-one",
+            "errors": [],
+        }
+    def opportunities(self, capital):
+        return {
+            "capital_usdc": "100.00",
+            "analysis_id": "analysis-two",
+            "status": "running",
+            "completed_at": None,
+            "profitable": [],
+            "non_profitable": [],
+            "excluded_summary": [],
+            "errors": [],
+            "capital_mismatch": False,
+        }
+
+render_cross_market_page(Api())
+"""
+    app = AppTest.from_string(script).run()
+    app.button[0].click().run()
+
+    assert not app.exception
+    assert any("已被另一轮替换" in item.value for item in app.error)
+    assert not app.dataframe
+
+
 def test_page_surfaces_analysis_failure_without_showing_old_rows():
     script = r"""
 from polymarket_dashboard.cross_market.page import render_cross_market_page
@@ -344,7 +382,7 @@ class Api:
     def opportunities(self, capital):
         return {{
             "capital_usdc": "100.00",
-            "analysis_id": "one",
+            "analysis_id": "1",
             "status": "succeeded",
             "completed_at": "2026-07-22T10:00:00+00:00",
             "profitable": [{item!r}],

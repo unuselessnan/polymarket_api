@@ -102,8 +102,8 @@ def _datetime(value: str) -> datetime:
 
 
 ANALYSIS_COLUMNS = (
-    "ID",
     "分类",
+    "ID",
     "开赛时间",
     "联赛",
     "比赛",
@@ -386,6 +386,7 @@ _STATE_PAYLOAD = "cross_market_analysis_payload"
 _STATE_CAPITAL = "cross_market_analysis_capital"
 _STATE_ERROR = "cross_market_analysis_error"
 _STATE_EXCLUSIONS = "cross_market_analysis_exclusions"
+_STATE_ANALYSIS_ID = "cross_market_analysis_id"
 
 
 def _initialize_analysis_state() -> None:
@@ -394,12 +395,14 @@ def _initialize_analysis_state() -> None:
     st.session_state.setdefault(_STATE_CAPITAL, None)
     st.session_state.setdefault(_STATE_ERROR, None)
     st.session_state.setdefault(_STATE_EXCLUSIONS, [])
+    st.session_state.setdefault(_STATE_ANALYSIS_ID, None)
 
 
 def _clear_analysis_result(*, capital: Decimal | None = None) -> None:
     st.session_state[_STATE_PAYLOAD] = None
     st.session_state[_STATE_ERROR] = None
     st.session_state[_STATE_EXCLUSIONS] = []
+    st.session_state[_STATE_ANALYSIS_ID] = None
     if capital is not None:
         st.session_state[_STATE_CAPITAL] = f"{capital:.2f}"
 
@@ -425,8 +428,21 @@ def _render_running_analysis(api: OpportunityApi, capital: Decimal) -> None:
         st.rerun()
         return
 
+    expected_id = str(st.session_state.get(_STATE_ANALYSIS_ID) or "")
+    health_id = str(health.get("analysis_id") or "")
+    if expected_id and health_id and health_id != expected_id:
+        st.session_state[_STATE_ACTIVE] = False
+        st.session_state[_STATE_ERROR] = "本轮分析已被另一轮替换，请重新分析。"
+        st.rerun()
+        return
+
     status = str(health.get("analysis_status") or health.get("status") or "idle")
-    if status in {"idle", "running"}:
+    if status == "idle":
+        st.session_state[_STATE_ACTIVE] = False
+        st.session_state[_STATE_ERROR] = "分析服务已重启，本轮结果不可用，请重新分析。"
+        st.rerun()
+        return
+    if status == "running":
         return
     if status == "succeeded":
         try:
@@ -434,6 +450,13 @@ def _render_running_analysis(api: OpportunityApi, capital: Decimal) -> None:
         except httpx.HTTPError as error:
             st.session_state[_STATE_ACTIVE] = False
             st.session_state[_STATE_ERROR] = f"读取本轮分析结果失败：{error}"
+            st.rerun()
+            return
+        payload_status = str(payload.get("status") or "")
+        payload_id = str(payload.get("analysis_id") or "")
+        if payload_status != "succeeded" or (expected_id and payload_id != expected_id):
+            st.session_state[_STATE_ACTIVE] = False
+            st.session_state[_STATE_ERROR] = "本轮分析已被另一轮替换，请重新分析。"
             st.rerun()
             return
         if payload.get("capital_mismatch"):
@@ -606,6 +629,7 @@ def render_cross_market_page(api: OpportunityApi) -> None:
             st.session_state[_STATE_ERROR] = f"启动分析失败：{error}"
         else:
             st.session_state[_STATE_ACTIVE] = started.get("status") == "running"
+            st.session_state[_STATE_ANALYSIS_ID] = started.get("analysis_id")
         st.rerun()
 
     if st.session_state[_STATE_ACTIVE]:
