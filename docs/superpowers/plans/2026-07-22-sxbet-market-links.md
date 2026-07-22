@@ -220,8 +220,13 @@ Run this read-only smoke check:
 
 ```powershell
 @'
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path.cwd() / "src"))
+
 from datetime import UTC, datetime, timedelta
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from polymarket_dashboard.cross_market.clients import SxBetClient
 from polymarket_dashboard.cross_market.discovery import parse_sx_catalog
@@ -237,8 +242,8 @@ else:
     source = next(item for item in payloads if item["marketHash"] == market.market_id)
     parsed = urlparse(market.market_url)
     assert parsed.netloc == "sx.bet"
-    assert source["sportXeventId"] in parsed.path
-    assert source["marketHash"] in parsed.path
+    assert quote(str(source["sportXeventId"]), safe="") in parsed.path
+    assert quote(str(source["marketHash"]), safe="") in parsed.path
     print(market.market_url)
 '@ | python -
 ```
