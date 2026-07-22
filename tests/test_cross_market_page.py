@@ -450,7 +450,7 @@ def test_partial_market_errors_remain_visible_with_successful_rows():
 
 
 def test_app_navigation_includes_cross_platform_monitor():
-    assert PAGE_OPTIONS == ("单场盘口", "策略回测", "跨平台套利")
+    assert PAGE_OPTIONS == ("最新开盘", "单场盘口", "策略回测", "跨平台套利")
 
 
 def test_launcher_builds_backend_and_streamlit_commands_from_same_python():

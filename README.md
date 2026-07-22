@@ -1,11 +1,12 @@
-# Polymarket 足球盘口分析
+# Polymarket 比赛盘口分析
 
-一个面向 Polymarket 足球赛事的本地数据分析仪表盘。应用包含单场盘口分析，以及多赛事精确比分/全场总球数策略回测，并使用官方 CLOB 一分钟历史价格和 Data API 成交。
+一个面向 Polymarket 足球与电竞新盘口发现、足球单场分析和策略回测的本地数据仪表盘。历史分析使用官方 CLOB 一分钟价格和 Data API 成交。
 
 默认示例是 2026 世界杯 Brazil vs. Norway：`gameId=90086997`。
 
 ## 功能
 
+- 默认“最新开盘”页按官方 `acceptingOrdersTimestamp` 查找最近 3 小时首次开盘且当前仍可交易的足球与电竞比赛，同场附加盘合并为一行，每 60 秒刷新；这类实时发现数据仅驻留内存，不写入任何持久化存储。
 - 通过 Gamma API 解析比赛并合并 `game_id`、`parent_event_id` 关联事件。
 - 支持无 gameId 的角球、球员等子事件回溯到主比赛。
 - 按关联事件组和 `sportsMarketType` 筛选盘口。

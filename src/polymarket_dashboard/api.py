@@ -42,6 +42,16 @@ def _safe_endpoint(path: str) -> str:
     return path
 
 
+def _aware_datetime(value: Any) -> datetime | None:
+    if value in (None, ""):
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.utcoffset() is not None else None
+
+
 def _request_json_with_retry(
     *,
     api: str,
@@ -285,6 +295,75 @@ class GammaClient:
             start_time_min=start_time_min.isoformat(),
             start_time_max=start_time_max.isoformat(),
         )
+
+    def list_markets_opened_since(
+        self,
+        tag_id: str,
+        *,
+        cutoff: datetime,
+    ) -> list[dict[str, Any]]:
+        """List official markets ordered by accepting-orders time down to cutoff."""
+        if cutoff.utcoffset() is None:
+            raise ValueError("cutoff must be timezone-aware")
+
+        page_size = 100
+        offset = 0
+        markets: list[dict[str, Any]] = []
+        seen_pages: set[tuple[str, ...]] = set()
+        previous_timestamp: datetime | None = None
+        while True:
+            page = self._get(
+                "/markets",
+                params={
+                    "limit": page_size,
+                    "offset": offset,
+                    "order": "acceptingOrdersTimestamp",
+                    "ascending": "false",
+                    "closed": "false",
+                    "tag_id": tag_id,
+                    "related_tags": "true",
+                },
+            )
+            if not isinstance(page, list):
+                raise ValueError("Gamma markets response must be a list")
+
+            signature = tuple(
+                str(item.get("id") or "") if isinstance(item, dict) else repr(item)
+                for item in page
+            )
+            if signature in seen_pages:
+                raise RuntimeError("Gamma markets pagination returned a repeated page")
+            seen_pages.add(signature)
+
+            timestamps = [
+                _aware_datetime(item.get("acceptingOrdersTimestamp"))
+                if isinstance(item, dict)
+                else None
+                for item in page
+            ]
+            for timestamp in timestamps:
+                if timestamp is None:
+                    continue
+                if previous_timestamp is not None and timestamp > previous_timestamp:
+                    raise ValueError(
+                        "Gamma markets are not ordered by acceptingOrdersTimestamp descending"
+                    )
+                previous_timestamp = timestamp
+
+            for item, timestamp in zip(page, timestamps, strict=True):
+                if not isinstance(item, dict):
+                    markets.append({"_invalid_payload": item})
+                    continue
+                if timestamp is None:
+                    markets.append(item)
+                    continue
+                if timestamp < cutoff:
+                    return markets
+                markets.append(item)
+
+            if len(page) < page_size:
+                return markets
+            offset += page_size
 
     def list_events_by_game_id(self, game_id: str) -> list[dict[str, Any]]:
         events: dict[str, dict[str, Any]] = {}

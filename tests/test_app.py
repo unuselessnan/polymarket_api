@@ -352,28 +352,21 @@ def test_dashboard_history_loader_uses_active_archive_without_api_fallback(monke
     assert result.histories == {"token": (PricePoint(timestamp, 0.25),)}
 
 
-def test_app_initial_state_uses_the_competition_date_browser_without_a_search():
+def test_app_initial_state_uses_the_recent_openings_page():
     script = r'''
-from datetime import UTC, datetime
+import streamlit as st
 import polymarket_dashboard.app as app_module
-from polymarket_dashboard.strategy_sync import CompetitionInfo
 
-class Service:
-    def load_competitions(self, *, now):
-        return [CompetitionInfo("10188", "epl", "Premier League", "epl", None, True, now)]
-
-app_module._strategy_service = lambda: Service()
 app_module._gamma_client = lambda: object()
+app_module.render_recent_openings_page = lambda client: st.caption("recent openings ready")
 app_module.main()
 '''
     app = AppTest.from_string(script, default_timeout=10).run()
 
     assert not app.exception
     assert app.radio[0].label == "功能页"
-    assert app.radio[0].options == ["单场盘口", "策略回测", "跨平台套利"]
-    assert app.selectbox[0].label == "赛事"
-    assert app.date_input[0].label == "日期范围"
-    assert app.button[0].label == "查询比赛"
+    assert app.radio[0].options == ["最新开盘", "单场盘口", "策略回测", "跨平台套利"]
+    assert app.caption[0].value == "recent openings ready"
 
 
 def test_render_dashboard_exposes_group_market_and_selection_controls():

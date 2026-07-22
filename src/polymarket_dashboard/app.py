@@ -26,6 +26,7 @@ from polymarket_dashboard.history import HistoryFetchResult, fetch_price_histori
 from polymarket_dashboard.interactive_chart import render_interactive_chart
 from polymarket_dashboard.match_browser_page import render_match_browser_page
 from polymarket_dashboard.models import EventGroup, MarketSeries, ResolvedMatch
+from polymarket_dashboard.recent_openings_page import render_recent_openings_page
 from polymarket_dashboard.resolver import discover_related_events, resolve_match_reference
 from polymarket_dashboard.strategy_page import render_strategy_page
 from polymarket_dashboard.strategy_sync import CompetitionCatalogCache, StrategyDataService
@@ -33,7 +34,7 @@ from polymarket_dashboard.trades import TradeFetchResult, fetch_trade_histories
 from polymarket_dashboard.ui_state import SelectionAction, update_selection
 
 HistoryLoader = Callable[[list[MarketSeries], int, int, bool], HistoryFetchResult]
-PAGE_OPTIONS = ("单场盘口", "策略回测", "跨平台套利")
+PAGE_OPTIONS = ("最新开盘", "单场盘口", "策略回测", "跨平台套利")
 
 
 PAGE_STYLES = """
@@ -579,7 +580,7 @@ def _render_header() -> None:
 def main() -> None:
     configure_runtime_logging()
     st.set_page_config(
-        page_title="Polymarket 足球盘口分析",
+        page_title="Polymarket 比赛盘口分析",
         page_icon=None,
         layout="wide",
         initial_sidebar_state="collapsed",
@@ -591,6 +592,9 @@ def main() -> None:
         horizontal=True,
         label_visibility="collapsed",
     )
+    if page == "最新开盘":
+        render_recent_openings_page(_gamma_client())
+        return
     if page == "跨平台套利":
         render_cross_market_page(_cross_market_api())
         return

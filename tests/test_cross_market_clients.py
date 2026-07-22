@@ -75,6 +75,138 @@ def test_gamma_rejects_a_repeated_keyset_cursor_instead_of_accepting_partial_dat
         )
 
 
+def test_gamma_lists_markets_opened_since_with_inclusive_cutoff_and_pagination():
+    requests: list[httpx.Request] = []
+    cutoff = NOW - timedelta(hours=3)
+    first_page = [
+        {
+            "id": f"market-{index}",
+            "acceptingOrdersTimestamp": (NOW - timedelta(minutes=index)).isoformat(),
+        }
+        for index in range(100)
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.params["offset"] == "0":
+            return httpx.Response(200, json=first_page)
+        return httpx.Response(
+            200,
+            json=[
+                {"id": "boundary", "acceptingOrdersTimestamp": cutoff.isoformat()},
+                {
+                    "id": "too-old",
+                    "acceptingOrdersTimestamp": (cutoff - timedelta(seconds=1)).isoformat(),
+                },
+            ],
+        )
+
+    client = GammaClient(http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+
+    markets = client.list_markets_opened_since("100350", cutoff=cutoff)
+
+    assert [market["id"] for market in markets][-1] == "boundary"
+    assert len(markets) == 101
+    assert [request.url.params["offset"] for request in requests] == ["0", "100"]
+    params = requests[0].url.params
+    assert params["limit"] == "100"
+    assert params["order"] == "acceptingOrdersTimestamp"
+    assert params["ascending"] == "false"
+    assert params["closed"] == "false"
+    assert params["tag_id"] == "100350"
+    assert params["related_tags"] == "true"
+
+
+def test_gamma_markets_opened_since_rejects_repeated_page():
+    page = [
+        {
+            "id": f"market-{index}",
+            "acceptingOrdersTimestamp": (NOW - timedelta(seconds=index)).isoformat(),
+        }
+        for index in range(100)
+    ]
+    client = GammaClient(
+        http_client=httpx.Client(
+            transport=httpx.MockTransport(lambda _request: httpx.Response(200, json=page))
+        )
+    )
+
+    with pytest.raises(RuntimeError, match="repeated"):
+        client.list_markets_opened_since("64", cutoff=NOW - timedelta(hours=3))
+
+
+def test_gamma_markets_opened_since_rejects_non_list_response():
+    client = GammaClient(
+        http_client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda _request: httpx.Response(200, json={"markets": []})
+            )
+        )
+    )
+
+    with pytest.raises(ValueError, match="list"):
+        client.list_markets_opened_since("64", cutoff=NOW - timedelta(hours=3))
+
+
+def test_gamma_markets_opened_since_rejects_increasing_official_order():
+    client = GammaClient(
+        http_client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda _request: httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "id": "older",
+                            "acceptingOrdersTimestamp": (NOW - timedelta(minutes=2)).isoformat(),
+                        },
+                        {
+                            "id": "newer",
+                            "acceptingOrdersTimestamp": (NOW - timedelta(minutes=1)).isoformat(),
+                        },
+                    ],
+                )
+            )
+        )
+    )
+
+    with pytest.raises(ValueError, match="descending"):
+        client.list_markets_opened_since("64", cutoff=NOW - timedelta(hours=3))
+
+
+def test_gamma_markets_opened_since_validates_order_past_cutoff():
+    cutoff = NOW - timedelta(hours=3)
+    client = GammaClient(
+        http_client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda _request: httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "id": "inside-window",
+                            "acceptingOrdersTimestamp": (
+                                cutoff + timedelta(minutes=1)
+                            ).isoformat(),
+                        },
+                        {
+                            "id": "too-old",
+                            "acceptingOrdersTimestamp": (
+                                cutoff - timedelta(seconds=1)
+                            ).isoformat(),
+                        },
+                        {
+                            "id": "unexpected-newer",
+                            "acceptingOrdersTimestamp": cutoff.isoformat(),
+                        },
+                    ],
+                )
+            )
+        )
+    )
+
+    with pytest.raises(ValueError, match="descending"):
+        client.list_markets_opened_since("64", cutoff=cutoff)
+
+
 def test_clob_fetches_batch_books_and_dynamic_market_fee_details():
     requests = []
 
