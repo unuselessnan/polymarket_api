@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import os
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo
@@ -84,6 +86,134 @@ class CrossMarketApiClient:
 
 def _datetime(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+ANALYSIS_COLUMNS = (
+    "ID",
+    "分类",
+    "开赛时间",
+    "联赛",
+    "比赛",
+    "盘口",
+    "购买方向",
+    "第一腿平台 / 结果",
+    "第一腿投入",
+    "第一腿成交均价",
+    "第二腿平台 / 结果",
+    "第二腿投入",
+    "第二腿成交均价",
+    "总费用",
+    "结果一净利润",
+    "结果二净利润",
+    "最差净利润",
+    "收益率",
+    "表面价差",
+    "结算风险",
+    "Polymarket 市场",
+    "SX Bet 市场",
+    "分析完成时间",
+)
+
+
+def _platform_label(value: Any) -> str:
+    labels = {"polymarket": "Polymarket", "sx": "SX Bet"}
+    return labels.get(str(value).casefold(), str(value))
+
+
+def analysis_rows(
+    items: list[dict[str, Any]],
+    *,
+    classification: str,
+) -> list[dict[str, str]]:
+    ordered = sorted(
+        items,
+        key=lambda value: (
+            -Decimal(str(value["worst_profit"])),
+            str(value["kickoff"]),
+            str(value["opportunity_id"]),
+        ),
+    )
+    rows: list[dict[str, str]] = []
+    for item in ordered:
+        kickoff = _datetime(str(item["kickoff"])).astimezone(SHANGHAI)
+        completed = _datetime(str(item["analysis_completed_at"])).astimezone(SHANGHAI)
+        first_leg = dict(item["yes_leg"])
+        second_leg = dict(item["no_leg"])
+        evidence = dict(item.get("evidence") or {})
+        warning = str(evidence.get("settlement_warning") or "")
+        settlement_risk = "一致"
+        if not evidence.get("settlement_compatible", True):
+            settlement_risk = "结算规则不同" + (f"：{warning}" if warning else "")
+        legs = (first_leg, second_leg)
+        polymarket_url = next(
+            (
+                str(leg.get("market_url") or "")
+                for leg in legs
+                if str(leg.get("platform") or "").casefold() == "polymarket"
+            ),
+            "",
+        )
+        sx_url = next(
+            (
+                str(leg.get("market_url") or "")
+                for leg in legs
+                if str(leg.get("platform") or "").casefold() == "sx"
+            ),
+            "",
+        )
+        rows.append(
+            {
+                "ID": str(item["opportunity_id"]),
+                "分类": classification,
+                "开赛时间": kickoff.strftime("%Y-%m-%d %H:%M"),
+                "联赛": str(item.get("league") or ""),
+                "比赛": str(item["match_title"]),
+                "盘口": str(item["market_label"]),
+                "购买方向": str(item["direction"]),
+                "第一腿平台 / 结果": (
+                    f"{_platform_label(first_leg.get('platform'))} / {first_leg.get('outcome')}"
+                ),
+                "第一腿投入": f"{Decimal(str(first_leg['stake'])):.2f}",
+                "第一腿成交均价": f"{Decimal(str(first_leg['average_price'])):.5f}",
+                "第二腿平台 / 结果": (
+                    f"{_platform_label(second_leg.get('platform'))} / {second_leg.get('outcome')}"
+                ),
+                "第二腿投入": f"{Decimal(str(second_leg['stake'])):.2f}",
+                "第二腿成交均价": f"{Decimal(str(second_leg['average_price'])):.5f}",
+                "总费用": f"{Decimal(str(item['total_fees'])):.5f}",
+                "结果一净利润": f"{Decimal(str(item['yes_profit'])):.2f}",
+                "结果二净利润": f"{Decimal(str(item['no_profit'])):.2f}",
+                "最差净利润": f"{Decimal(str(item['worst_profit'])):.2f}",
+                "收益率": f"{Decimal(str(item['roi_percent'])):.2f}%",
+                "表面价差": f"{Decimal(str(item['raw_price_gap_percent'])):.2f}%",
+                "结算风险": settlement_risk,
+                "Polymarket 市场": polymarket_url,
+                "SX Bet 市场": sx_url,
+                "分析完成时间": completed.strftime("%Y-%m-%d %H:%M:%S"),
+            }
+        )
+    return rows
+
+
+def analysis_csv_bytes(
+    profitable: list[dict[str, Any]],
+    non_profitable: list[dict[str, Any]],
+) -> bytes:
+    rows = [
+        *analysis_rows(profitable, classification="盈利"),
+        *analysis_rows(non_profitable, classification="非盈利"),
+    ]
+    output = io.StringIO(newline="")
+    writer = csv.DictWriter(output, fieldnames=ANALYSIS_COLUMNS, lineterminator="\n")
+    writer.writeheader()
+    writer.writerows(rows)
+    return output.getvalue().encode("utf-8-sig")
+
+
+def analysis_csv_filename(completed_at: datetime, capital_usdc: Decimal) -> str:
+    timestamp = completed_at.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
+    capital = Decimal(str(capital_usdc)).quantize(Decimal("0.01"))
+    return f"polymarket_sxbet_{timestamp}_{capital:.2f}USDC.csv"
 
 
 def opportunity_rows(opportunities: list[dict[str, Any]]) -> list[dict[str, str]]:

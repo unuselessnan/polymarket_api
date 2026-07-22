@@ -1,3 +1,4 @@
+import io
 import os
 import subprocess
 import sys
@@ -6,14 +7,16 @@ from decimal import Decimal
 from pathlib import Path
 
 import httpx
+import pandas as pd
 from streamlit.testing.v1 import AppTest
 
 from polymarket_dashboard.app import PAGE_OPTIONS
 from polymarket_dashboard.cross_market.launcher import build_commands
 from polymarket_dashboard.cross_market.page import (
     CrossMarketApiClient,
-    comparison_rows,
-    opportunity_rows,
+    analysis_csv_bytes,
+    analysis_csv_filename,
+    analysis_rows,
 )
 
 NOW = datetime(2026, 7, 22, 10, 0, tzinfo=UTC)
@@ -27,14 +30,39 @@ def opportunity(opportunity_id="one", kickoff="2026-07-22T12:00:00+00:00"):
         "league": "UEFA Champions League",
         "market_label": "总进球 2.5",
         "direction": "polymarket Over + sx Under",
+        "direction_key": "polymarket-one_sx-two",
+        "classification": "profitable",
         "total_capital": "100.00",
-        "yes_leg": {"stake": "44.44", "fee": "0.42"},
-        "no_leg": {"stake": "55.56", "fee": "0"},
+        "yes_leg": {
+            "platform": "polymarket",
+            "outcome": "Over",
+            "stake": "44.44",
+            "average_price": "0.41234",
+            "shares": "107.77",
+            "fee": "0.42",
+            "levels_used": 2,
+            "fills": [],
+            "market_url": "https://polymarket.com/event/test",
+        },
+        "no_leg": {
+            "platform": "sx",
+            "outcome": "Under",
+            "stake": "55.56",
+            "average_price": "0.52100",
+            "shares": "106.64",
+            "fee": "0",
+            "levels_used": 1,
+            "fills": [],
+            "market_url": "https://sx.bet/market/test",
+        },
+        "yes_profit": "7.77",
+        "no_profit": "6.64",
         "worst_profit": "2.84",
         "roi_percent": "2.84",
         "total_fees": "0.42",
         "raw_price_gap_percent": "4.00",
         "observed_at": "2026-07-22T10:00:00+00:00",
+        "analysis_completed_at": "2026-07-22T10:00:00+00:00",
         "evidence": {
             "settlement_compatible": True,
             "settlement_warning": "",
@@ -69,21 +97,33 @@ def test_api_client_calls_local_read_only_endpoints_with_decimal_parameters():
     assert requests[2].url.params["yes_stake_usdc"] == "60"
 
 
-def test_table_rows_are_sorted_by_kickoff_and_use_shanghai_time():
-    rows = opportunity_rows(
-        [
-            opportunity("late", "2026-07-22T15:00:00+00:00"),
-            opportunity("early", "2026-07-22T12:00:00+00:00"),
-        ]
-    )
+def test_analysis_rows_are_sorted_by_worst_profit_and_include_full_fields():
+    lower = opportunity("lower", "2026-07-22T12:00:00+00:00")
+    lower["worst_profit"] = "1.24"
+    higher = opportunity("higher", "2026-07-22T15:00:00+00:00")
+    higher["worst_profit"] = "3.18"
 
-    assert [row["ID"] for row in rows] == ["early", "late"]
-    assert rows[0]["开赛时间"] == "2026-07-22 20:00"
-    assert rows[0]["最差净收益率"] == "2.84%"
-    assert rows[0]["最优投入"] == "44.44 / 55.56"
+    rows = analysis_rows([lower, higher], classification="盈利")
+
+    assert [row["ID"] for row in rows] == ["higher", "lower"]
+    assert rows[1]["开赛时间"] == "2026-07-22 20:00"
+    assert rows[0]["分类"] == "盈利"
+    assert rows[0]["联赛"] == "UEFA Champions League"
+    assert rows[0]["比赛"] == "Team A vs. Team B"
+    assert rows[0]["盘口"] == "总进球 2.5"
+    assert rows[0]["第一腿平台 / 结果"] == "Polymarket / Over"
+    assert rows[0]["第一腿投入"] == "44.44"
+    assert rows[0]["第一腿成交均价"] == "0.41234"
+    assert rows[0]["第二腿平台 / 结果"] == "SX Bet / Under"
+    assert rows[0]["结果一净利润"] == "7.77"
+    assert rows[0]["结果二净利润"] == "6.64"
+    assert rows[0]["收益率"] == "2.84%"
+    assert rows[0]["Polymarket 市场"] == "https://polymarket.com/event/test"
+    assert rows[0]["SX Bet 市场"] == "https://sx.bet/market/test"
+    assert rows[0]["分析完成时间"] == "2026-07-22 18:00:00"
 
 
-def test_comparison_rows_show_negative_profit_and_settlement_risk():
+def test_analysis_rows_show_negative_profit_and_settlement_risk():
     lower = opportunity("lower")
     lower["worst_profit"] = "-8.24"
     lower["roi_percent"] = "-8.24"
@@ -95,12 +135,34 @@ def test_comparison_rows_show_negative_profit_and_settlement_risk():
     higher["worst_profit"] = "-2.10"
     higher["roi_percent"] = "-2.10"
 
-    rows = comparison_rows([lower, higher])
+    rows = analysis_rows([lower, higher], classification="非盈利")
 
     assert [row["ID"] for row in rows] == ["higher", "lower"]
-    assert rows[0]["正常结算最优收益"] == "-2.10 USDC"
-    assert rows[0]["正常结算收益率"] == "-2.10%"
-    assert rows[1]["结算风险"] == "作废规则不同"
+    assert rows[0]["最差净利润"] == "-2.10"
+    assert rows[0]["收益率"] == "-2.10%"
+    assert "结算规则不同" in rows[1]["结算风险"]
+
+
+def test_analysis_csv_combines_categories_with_utf8_bom_and_stable_order():
+    profitable = opportunity("profit")
+    non_profitable = opportunity("loss")
+    non_profitable["classification"] = "non_profitable"
+    non_profitable["worst_profit"] = "-2.10"
+    non_profitable["roi_percent"] = "-2.10"
+
+    content = analysis_csv_bytes([profitable], [non_profitable])
+
+    assert content.startswith(b"\xef\xbb\xbf")
+    frame = pd.read_csv(io.BytesIO(content), encoding="utf-8-sig")
+    assert frame["分类"].tolist() == ["盈利", "非盈利"]
+    assert frame["ID"].tolist() == ["profit", "loss"]
+    assert len(frame) == 2
+
+
+def test_analysis_csv_filename_contains_time_and_capital():
+    assert analysis_csv_filename(NOW, Decimal("100")) == (
+        "polymarket_sxbet_20260722T100000Z_100.00USDC.csv"
+    )
 
 
 EMPTY_SCRIPT = r"""
