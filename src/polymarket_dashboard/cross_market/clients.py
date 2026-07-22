@@ -77,8 +77,10 @@ class SxBetClient:
                 if int(start_time.timestamp()) < game_time <= int(end_time.timestamp()):
                     markets.append(dict(market))
             next_key = str(data.get("nextKey") or "")
-            if not next_key or next_key in seen:
+            if not next_key:
                 break
+            if next_key in seen:
+                raise RuntimeError("SX Bet returned a repeated pagination cursor")
             seen.add(next_key)
             pagination_key = next_key
         return markets

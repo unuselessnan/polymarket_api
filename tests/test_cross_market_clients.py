@@ -2,6 +2,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import httpx
+import pytest
 
 from polymarket_dashboard.api import ClobClient, GammaClient
 from polymarket_dashboard.cross_market.clients import SxBetClient, sx_orders_to_books
@@ -58,6 +59,20 @@ def test_gamma_lists_every_keyset_page_for_the_rolling_window():
 
     assert [event["id"] for event in events] == ["event-1", "event-2"]
     assert requests[1].url.params["after_cursor"] == "page-two"
+
+
+def test_gamma_rejects_a_repeated_keyset_cursor_instead_of_accepting_partial_data():
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"events": [], "next_cursor": "stuck"})
+
+    client = GammaClient(http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+
+    with pytest.raises(RuntimeError, match="repeated pagination cursor"):
+        client.list_events_by_tag(
+            "soccer",
+            start_time_min=NOW,
+            start_time_max=NOW + timedelta(hours=24),
+        )
 
 
 def test_clob_fetches_batch_books_and_dynamic_market_fee_details():
@@ -132,6 +147,25 @@ def test_sx_active_markets_follow_pagination_and_filter_to_future_24_hours():
     assert calls[0].url.params["sportIds"] == "5"
     assert calls[0].url.params["gameTime"] == str(int(NOW.timestamp()))
     assert calls[1].url.params["paginationKey"] == "next-page"
+
+
+def test_sx_rejects_a_repeated_pagination_key_instead_of_accepting_partial_data():
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "status": "success",
+                "data": {"markets": [], "nextKey": "stuck"},
+            },
+        )
+
+    client = SxBetClient(http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+
+    with pytest.raises(RuntimeError, match="repeated pagination cursor"):
+        client.list_active_football_markets(
+            start_time=NOW,
+            end_time=NOW + timedelta(hours=24),
+        )
 
 
 def test_sx_orders_follow_every_page_for_each_market_batch():

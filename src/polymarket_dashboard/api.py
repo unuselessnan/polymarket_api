@@ -204,10 +204,13 @@ class GammaClient:
             payload = self._get("/events/keyset", params=request_params)
             events.extend(payload.get("events") or [])
             next_cursor = payload.get("next_cursor")
-            if not next_cursor or next_cursor in seen_cursors:
+            if not next_cursor:
                 break
-            seen_cursors.add(next_cursor)
-            cursor = str(next_cursor)
+            normalized_cursor = str(next_cursor)
+            if normalized_cursor in seen_cursors:
+                raise RuntimeError("Gamma returned a repeated pagination cursor")
+            seen_cursors.add(normalized_cursor)
+            cursor = normalized_cursor
         return events
 
     def get_sports_metadata(self) -> list[dict[str, Any]]:
