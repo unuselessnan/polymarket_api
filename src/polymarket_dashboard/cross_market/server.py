@@ -36,7 +36,7 @@ def _serialize(value: Any) -> Any:
 def create_app(
     monitor: CrossMarketMonitor,
     *,
-    start_background: bool = True,
+    start_background: bool = False,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> FastAPI:
     @asynccontextmanager
@@ -64,23 +64,43 @@ def create_app(
     def health() -> JSONResponse:
         return JSONResponse(_serialize(monitor.health(now=clock())))
 
+    def start_analysis(capital_usdc: Decimal) -> JSONResponse:
+        try:
+            started = monitor.start_analysis(
+                capital_usdc=capital_usdc,
+                now=clock(),
+            )
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        return JSONResponse(_serialize(started))
+
+    @app.post("/api/v1/analysis")
+    def analysis(
+        capital_usdc: Annotated[Decimal, Query(gt=0)] = Decimal("100"),
+    ) -> JSONResponse:
+        return start_analysis(capital_usdc)
+
+    @app.post("/api/v1/refresh")
+    def refresh(
+        capital_usdc: Annotated[Decimal, Query(gt=0)] = Decimal("100"),
+        trigger: str = "manual",
+    ) -> JSONResponse:
+        del trigger
+        return start_analysis(capital_usdc)
+
     @app.get("/api/v1/opportunities")
     def opportunities(
         capital_usdc: Annotated[Decimal, Query(gt=0)] = Decimal("100"),
     ) -> JSONResponse:
-        current = clock()
-        rows = monitor.opportunities(capital_usdc=capital_usdc, now=current)
-        comparisons = monitor.comparisons(capital_usdc=capital_usdc, now=current)
-        return JSONResponse(
-            _serialize(
-                {
-                    "capital_usdc": capital_usdc.quantize(Decimal("0.01")),
-                    "generated_at": current,
-                    "opportunities": rows,
-                    "comparisons": comparisons,
-                }
-            )
-        )
+        try:
+            report = monitor.report(capital_usdc=capital_usdc)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        payload = _serialize(report)
+        payload["opportunities"] = payload["profitable"]
+        payload["comparisons"] = payload["non_profitable"]
+        payload["generated_at"] = payload["completed_at"]
+        return JSONResponse(payload)
 
     @app.get("/api/v1/opportunities/{opportunity_id}")
     def detail(
@@ -88,6 +108,15 @@ def create_app(
         capital_usdc: Annotated[Decimal, Query(gt=0)] = Decimal("100"),
         yes_stake_usdc: Annotated[Decimal | None, Query(gt=0)] = None,
     ) -> JSONResponse:
+        try:
+            report = monitor.report(capital_usdc=capital_usdc)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        if report.status != "succeeded" or report.capital_mismatch:
+            raise HTTPException(
+                status_code=409,
+                detail="analysis is not complete for the requested capital",
+            )
         try:
             item = monitor.detail(
                 opportunity_id,
