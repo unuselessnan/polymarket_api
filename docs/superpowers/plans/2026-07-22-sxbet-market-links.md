@@ -184,7 +184,8 @@ Expected: all discovery tests pass.
 Run:
 
 ```powershell
-python -m pytest tests/test_cross_market_*.py -q
+$crossMarketTests = rg --files tests -g 'test_cross_market_*.py'
+python -m pytest $crossMarketTests -q
 ```
 
 Expected: all cross-market tests pass; no table, CSV, or monitor change is required because they already preserve `market_url`.

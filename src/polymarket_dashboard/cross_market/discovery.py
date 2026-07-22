@@ -8,6 +8,7 @@ from collections import defaultdict
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
+from urllib.parse import quote
 
 from .matching import normalize_team_name
 from .models import (
@@ -210,6 +211,46 @@ def _sx_void_policy(value: Any) -> str:
     return "stake_refund" if "NO_GAME" in text else "unknown"
 
 
+def _sx_slug(value: Any) -> str:
+    normalized = str(value or "").strip().casefold().replace(" ", "-")
+    return quote(normalized, safe="-_()")
+
+
+def _sx_league_url(payload: dict[str, Any]) -> str:
+    league_slug = _sx_slug(payload.get("leagueLabel"))
+    if not league_slug:
+        return "https://sx.bet/soccer"
+    return f"https://sx.bet/soccer/{league_slug}"
+
+
+def _sx_market_url(payload: dict[str, Any], *, proposition: str) -> str:
+    base = _sx_league_url(payload)
+    if not _sx_slug(payload.get("leagueLabel")):
+        return base
+    event_id = quote(str(payload.get("sportXeventId") or ""), safe="")
+    market_hash = quote(str(payload.get("marketHash") or ""), safe="")
+    type_id = int(payload.get("type") or 0)
+    if type_id == 1:
+        target = {
+            "home_win": "TEAM_ONE_1X2",
+            "draw": "TIE_1X2",
+            "away_win": "TEAM_TWO_1X2",
+        }.get(proposition)
+        bet_group = "1X2"
+    elif type_id == 2:
+        target = "OVER_UNDER"
+        bet_group = "game-lines"
+    elif type_id == 3:
+        target = "SPREAD"
+        bet_group = "game-lines"
+    else:
+        target = None
+        bet_group = ""
+    if not event_id or not market_hash or not target:
+        return base
+    return f"{base}/{bet_group}/{event_id}/{target}/{market_hash}"
+
+
 def parse_sx_catalog(
     payloads: list[dict[str, Any]],
     *,
@@ -244,7 +285,7 @@ def parse_sx_catalog(
             away_aliases=(away,),
             league=str(representative.get("leagueLabel") or ""),
             kickoff=kickoff,
-            market_url="https://sx.bet/",
+            market_url=_sx_league_url(representative),
         )
         events.append(event)
         canonical: dict[str, CanonicalMarket] = {}
@@ -305,7 +346,7 @@ def parse_sx_catalog(
                 outcome_two=outcome_two,
                 outcome_one_ref=outcome_one_ref,
                 outcome_two_ref=outcome_two_ref,
-                market_url=f"https://api.sx.bet/markets/find?marketHashes={market_id}",
+                market_url=_sx_market_url(item, proposition=proposition),
                 settlement_scope="regulation",
                 void_policy=_sx_void_policy(item.get("outcomeVoidName")),
             )
