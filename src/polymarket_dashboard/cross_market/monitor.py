@@ -12,7 +12,14 @@ from threading import Event, Lock, RLock, Thread
 from typing import Protocol
 from uuid import uuid4
 
-from .models import BookSide, EventMatch, LevelFill, MarketMatch, MatchRejection
+from .models import (
+    BookSide,
+    EventMatch,
+    HedgeAllocation,
+    LevelFill,
+    MarketMatch,
+    MatchRejection,
+)
 from .pricing import evaluate_binary_allocation, optimize_binary_hedge
 
 DEFAULT_WINDOW = timedelta(hours=24)
@@ -372,13 +379,13 @@ class CrossMarketMonitor:
         analysis_id: str,
         capital: Decimal,
         current: datetime,
-        completed_at: datetime,
         discovery: DiscoverySnapshot,
         fetched: FetchSnapshot,
     ) -> _AnalysisSnapshot:
         profitable: list[Opportunity] = []
         non_profitable: list[Opportunity] = []
         directions: list[_AnalyzedDirection] = []
+        evaluated: list[tuple[_AnalyzedDirection, HedgeAllocation]] = []
         rejections = [*discovery.rejections, *fetched.rejections]
 
         for item in fetched.items:
@@ -406,28 +413,31 @@ class CrossMarketMonitor:
                 if allocation is None:
                     rejections.append(MatchRejection(opportunity_id, "insufficient_depth"))
                     continue
-                opportunity = self._build_opportunity(
-                    item,
-                    direction_key,
-                    yes_book,
-                    no_book,
-                    allocation,
-                    analysis_id=analysis_id,
-                    completed_at=completed_at,
+                direction = _AnalyzedDirection(
+                    opportunity_id=opportunity_id,
+                    item=item,
+                    direction_key=direction_key,
+                    yes_book=yes_book,
+                    no_book=no_book,
                 )
-                if opportunity.classification == "profitable":
-                    profitable.append(opportunity)
-                else:
-                    non_profitable.append(opportunity)
-                directions.append(
-                    _AnalyzedDirection(
-                        opportunity_id=opportunity_id,
-                        item=item,
-                        direction_key=direction_key,
-                        yes_book=yes_book,
-                        no_book=no_book,
-                    )
-                )
+                directions.append(direction)
+                evaluated.append((direction, allocation))
+
+        completed_at = self._current(None)
+        for direction, allocation in evaluated:
+            opportunity = self._build_opportunity(
+                direction.item,
+                direction.direction_key,
+                direction.yes_book,
+                direction.no_book,
+                allocation,
+                analysis_id=analysis_id,
+                completed_at=completed_at,
+            )
+            if opportunity.classification == "profitable":
+                profitable.append(opportunity)
+            else:
+                non_profitable.append(opportunity)
 
         def order(item: Opportunity) -> tuple[Decimal, datetime, str]:
             return (-item.worst_profit, item.kickoff, item.opportunity_id)
@@ -495,12 +505,10 @@ class CrossMarketMonitor:
         try:
             discovery = self.source.discover(now=current, end_time=current + self.window)
             fetched = self.source.fetch(discovery, now=current)
-            completed_at = self._current(None)
             completed = self._classify(
                 analysis_id=analysis_id,
                 capital=capital,
                 current=current,
-                completed_at=completed_at,
                 discovery=discovery,
                 fetched=fetched,
             )

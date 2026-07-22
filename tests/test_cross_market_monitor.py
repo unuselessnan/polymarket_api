@@ -5,6 +5,7 @@ from threading import Event
 
 import pytest
 
+import polymarket_dashboard.cross_market.monitor as monitor_module
 import polymarket_dashboard.cross_market.source as source_module
 from polymarket_dashboard.cross_market.models import (
     BookSide,
@@ -436,6 +437,27 @@ def test_analysis_uses_the_completion_clock_after_collection():
     assert {
         row.analysis_completed_at for row in (*report.profitable, *report.non_profitable)
     } == {completed_at}
+
+
+def test_analysis_completion_clock_runs_after_direction_optimization(monkeypatch):
+    optimized = False
+    original_optimize = monitor_module.optimize_binary_hedge
+
+    def track_optimization(**kwargs):
+        nonlocal optimized
+        result = original_optimize(**kwargs)
+        optimized = True
+        return result
+
+    monkeypatch.setattr(monitor_module, "optimize_binary_hedge", track_optimization)
+    monitor = CrossMarketMonitor(
+        FakeSource([snapshot(kickoff=NOW + timedelta(hours=2))]),
+        clock=lambda: NOW + timedelta(seconds=7 if optimized else 1),
+    )
+
+    report = monitor.analyze(capital_usdc=D("100"), now=NOW)
+
+    assert report.completed_at == NOW + timedelta(seconds=7)
 
 
 def test_start_analysis_clears_old_rows_and_deduplicates_running_work():
