@@ -7,7 +7,7 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
-from threading import Event, RLock
+from threading import Event, Lock, RLock, Thread
 from typing import Protocol
 from uuid import uuid4
 
@@ -151,6 +151,13 @@ class AnalysisReport:
 
 
 @dataclass(frozen=True, slots=True)
+class AnalysisStart:
+    result: str
+    analysis_id: str | None
+    status: str
+
+
+@dataclass(frozen=True, slots=True)
 class HealthStatus:
     status: str
     last_discovery_at: datetime | None
@@ -233,6 +240,8 @@ class CrossMarketMonitor:
         self.source = source
         self.window = window
         self._lock = RLock()
+        self._analysis_gate = Lock()
+        self._worker: Thread | None = None
         self._analysis = _AnalysisSnapshot(_empty_report())
         self._discovery: DiscoverySnapshot | None = None
         self._items: tuple[BookSnapshot, ...] = ()
@@ -433,14 +442,20 @@ class CrossMarketMonitor:
         )
         return _AnalysisSnapshot(report=report, directions=tuple(directions))
 
-    def analyze(
+    def _begin_analysis(
         self,
         *,
-        capital_usdc: Decimal,
-        now: datetime | None = None,
-    ) -> AnalysisReport:
-        current = self._current(now)
-        capital = self._capital(capital_usdc)
+        capital: Decimal,
+        current: datetime,
+    ) -> AnalysisStart:
+        if not self._analysis_gate.acquire(blocking=False):
+            with self._lock:
+                report = self._analysis.report
+            return AnalysisStart(
+                result="already_running",
+                analysis_id=report.analysis_id,
+                status=report.status,
+            )
         analysis_id = uuid4().hex
         running = AnalysisReport(
             analysis_id=analysis_id,
@@ -460,7 +475,19 @@ class CrossMarketMonitor:
             self._errors = ()
             self._last_discovery_at = None
             self._last_refresh_at = current
+        return AnalysisStart(
+            result="started",
+            analysis_id=analysis_id,
+            status="running",
+        )
 
+    def _perform_analysis(
+        self,
+        *,
+        analysis_id: str,
+        capital: Decimal,
+        current: datetime,
+    ) -> AnalysisReport:
         discovery: DiscoverySnapshot | None = None
         try:
             discovery = self.source.discover(now=current, end_time=current + self.window)
@@ -499,6 +526,76 @@ class CrossMarketMonitor:
             self._last_discovery_at = current if discovery is not None else None
             self._last_refresh_at = current
             return completed.report
+
+    def analyze(
+        self,
+        *,
+        capital_usdc: Decimal,
+        now: datetime | None = None,
+    ) -> AnalysisReport:
+        current = self._current(now)
+        capital = self._capital(capital_usdc)
+        started = self._begin_analysis(capital=capital, current=current)
+        if started.result != "started" or started.analysis_id is None:
+            raise RuntimeError("analysis already running")
+        try:
+            return self._perform_analysis(
+                analysis_id=started.analysis_id,
+                capital=capital,
+                current=current,
+            )
+        finally:
+            self._analysis_gate.release()
+
+    def _analysis_worker(
+        self,
+        *,
+        analysis_id: str,
+        capital: Decimal,
+        current: datetime,
+    ) -> None:
+        try:
+            self._perform_analysis(
+                analysis_id=analysis_id,
+                capital=capital,
+                current=current,
+            )
+        finally:
+            self._analysis_gate.release()
+
+    def start_analysis(
+        self,
+        *,
+        capital_usdc: Decimal,
+        now: datetime | None = None,
+    ) -> AnalysisStart:
+        current = self._current(now)
+        capital = self._capital(capital_usdc)
+        started = self._begin_analysis(capital=capital, current=current)
+        if started.result != "started" or started.analysis_id is None:
+            return started
+        worker = Thread(
+            target=self._analysis_worker,
+            kwargs={
+                "analysis_id": started.analysis_id,
+                "capital": capital,
+                "current": current,
+            },
+            name="cross-market-analysis",
+            daemon=True,
+        )
+        with self._lock:
+            self._worker = worker
+        worker.start()
+        return started
+
+    def wait_for_analysis(self, timeout: float | None = None) -> bool:
+        with self._lock:
+            worker = self._worker
+        if worker is None:
+            return self.report().status != "running"
+        worker.join(timeout=timeout)
+        return not worker.is_alive()
 
     def report(self, *, capital_usdc: Decimal | None = None) -> AnalysisReport:
         with self._lock:

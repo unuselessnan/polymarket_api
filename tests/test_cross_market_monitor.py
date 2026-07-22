@@ -1,6 +1,7 @@
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from threading import Event
 
 import pytest
 
@@ -130,6 +131,21 @@ class FakeSource:
         if self.fail_fetch:
             raise RuntimeError("orderbook unavailable")
         return FetchSnapshot(items=self.items, errors=())
+
+
+class BlockingSource(FakeSource):
+    def __init__(self, items):
+        super().__init__(items)
+        self.block_fetch = False
+        self.started = Event()
+        self.release = Event()
+
+    def fetch(self, discovery, *, now):
+        if self.block_fetch:
+            self.started.set()
+            if not self.release.wait(timeout=2):
+                raise TimeoutError("test source was not released")
+        return super().fetch(discovery, now=now)
 
 
 def test_analysis_forces_discovery_for_every_explicit_run():
@@ -375,6 +391,60 @@ def test_analysis_with_no_matching_markets_is_a_successful_empty_snapshot():
     assert report.status == "succeeded"
     assert report.profitable == ()
     assert report.non_profitable == ()
+
+
+def test_start_analysis_clears_old_rows_and_deduplicates_running_work():
+    source = BlockingSource([snapshot(kickoff=NOW + timedelta(hours=2))])
+    monitor = CrossMarketMonitor(source)
+    previous = monitor.analyze(capital_usdc=D("100"), now=NOW)
+    source.block_fetch = True
+
+    first = monitor.start_analysis(
+        capital_usdc=D("200"),
+        now=NOW + timedelta(minutes=1),
+    )
+    assert source.started.wait(timeout=1)
+    second = monitor.start_analysis(
+        capital_usdc=D("200"),
+        now=NOW + timedelta(minutes=1),
+    )
+    running = monitor.report()
+
+    assert previous.profitable
+    assert first.result == "started"
+    assert second.result == "already_running"
+    assert second.analysis_id == first.analysis_id
+    assert running.status == "running"
+    assert running.capital_usdc == D("200.00")
+    assert running.profitable == ()
+    assert running.non_profitable == ()
+
+    source.release.set()
+    assert monitor.wait_for_analysis(timeout=2)
+    completed = monitor.report()
+    assert completed.status == "succeeded"
+    assert completed.analysis_id == first.analysis_id
+
+
+def test_failed_async_analysis_does_not_restore_the_previous_snapshot():
+    source = FakeSource([snapshot(kickoff=NOW + timedelta(hours=2))])
+    monitor = CrossMarketMonitor(source)
+    previous = monitor.analyze(capital_usdc=D("100"), now=NOW)
+    source.fail_fetch = True
+
+    started = monitor.start_analysis(
+        capital_usdc=D("100"),
+        now=NOW + timedelta(minutes=1),
+    )
+
+    assert started.result == "started"
+    assert monitor.wait_for_analysis(timeout=2)
+    failed = monitor.report()
+    assert previous.profitable
+    assert failed.status == "failed"
+    assert failed.profitable == ()
+    assert failed.non_profitable == ()
+    assert "orderbook unavailable" in failed.errors[0]
 
 
 def test_health_summarizes_in_memory_strict_match_rejection_reasons():
