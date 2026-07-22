@@ -269,6 +269,20 @@ class GammaClient:
             events.setdefault(str(event["id"]), event)
         return list(events.values())
 
+    def list_events_by_tag(
+        self,
+        tag_slug: str,
+        *,
+        start_time_min: datetime,
+        start_time_max: datetime,
+    ) -> list[dict[str, Any]]:
+        return self._list_keyset(
+            tag_slug=tag_slug,
+            closed="false",
+            start_time_min=start_time_min.isoformat(),
+            start_time_max=start_time_max.isoformat(),
+        )
+
     def list_events_by_game_id(self, game_id: str) -> list[dict[str, Any]]:
         events: dict[str, dict[str, Any]] = {}
         for closed in ("false", "true"):
@@ -299,7 +313,15 @@ class ClobClient:
         )
         self.sleep = sleep
 
-    def _post(self, path: str, *, json: dict[str, Any]) -> Any:
+    def _get(self, path: str, *, params: dict[str, Any] | None = None) -> Any:
+        return _request_json_with_retry(
+            api="clob",
+            path=path,
+            request=lambda: self.http_client.get(f"{self.base_url}{path}", params=params),
+            sleep=self.sleep,
+        )
+
+    def _post(self, path: str, *, json: Any) -> Any:
         return _request_json_with_retry(
             api="clob",
             path=path,
@@ -327,6 +349,21 @@ class ClobClient:
             },
         )
         return dict(payload.get("history") or {})
+
+    def get_order_books(self, token_ids: list[str]) -> dict[str, dict[str, Any]]:
+        books: dict[str, dict[str, Any]] = {}
+        for start in range(0, len(token_ids), 500):
+            batch = token_ids[start : start + 500]
+            payload = self._post(
+                "/books",
+                json=[{"token_id": token_id} for token_id in batch],
+            )
+            for item in payload or []:
+                books[str(item["asset_id"])] = dict(item)
+        return books
+
+    def get_clob_market_info(self, condition_id: str) -> dict[str, Any]:
+        return dict(self._get(f"/clob-markets/{condition_id}") or {})
 
 
 class DataApiClient:

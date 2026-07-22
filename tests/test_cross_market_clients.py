@@ -1,0 +1,189 @@
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+
+import httpx
+
+from polymarket_dashboard.api import ClobClient, GammaClient
+from polymarket_dashboard.cross_market.clients import SxBetClient, sx_orders_to_books
+from polymarket_dashboard.cross_market.models import CanonicalMarket, MarketKind
+
+NOW = datetime(2026, 7, 22, 10, 0, tzinfo=UTC)
+
+
+def test_gamma_lists_open_soccer_events_with_a_rolling_window():
+    requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"events": [{"id": "event-1"}], "next_cursor": None})
+
+    client = GammaClient(http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+
+    events = client.list_events_by_tag(
+        "soccer",
+        start_time_min=NOW,
+        start_time_max=NOW + timedelta(hours=24),
+    )
+
+    assert events == [{"id": "event-1"}]
+    params = requests[0].url.params
+    assert params["tag_slug"] == "soccer"
+    assert params["closed"] == "false"
+    assert params["start_time_min"] == NOW.isoformat()
+    assert params["start_time_max"] == (NOW + timedelta(hours=24)).isoformat()
+
+
+def test_clob_fetches_batch_books_and_dynamic_market_fee_details():
+    requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path == "/books":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "asset_id": "yes-token",
+                        "timestamp": "1784714400000",
+                        "asks": [{"price": "0.41", "size": "200"}],
+                    }
+                ],
+            )
+        return httpx.Response(200, json={"fd": {"r": 0.05, "e": 1, "to": True}})
+
+    client = ClobClient(http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+
+    books = client.get_order_books(["yes-token"])
+    info = client.get_clob_market_info("condition")
+
+    assert books["yes-token"]["asks"][0] == {"price": "0.41", "size": "200"}
+    assert info["fd"]["r"] == 0.05
+    assert requests[0].url.path == "/books"
+    assert requests[0].read() == b'[{"token_id":"yes-token"}]'
+    assert requests[1].url.path == "/clob-markets/condition"
+
+
+def test_sx_active_markets_follow_pagination_and_filter_to_future_24_hours():
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        if "paginationKey" not in request.url.params:
+            return httpx.Response(
+                200,
+                json={
+                    "status": "success",
+                    "data": {
+                        "markets": [
+                            {"marketHash": "inside", "gameTime": int(NOW.timestamp()) + 60},
+                            {"marketHash": "late", "gameTime": int(NOW.timestamp()) + 90000},
+                        ],
+                        "nextKey": "next-page",
+                    },
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "status": "success",
+                "data": {
+                    "markets": [
+                        {"marketHash": "boundary", "gameTime": int(NOW.timestamp()) + 86400}
+                    ]
+                },
+            },
+        )
+
+    client = SxBetClient(http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+
+    markets = client.list_active_football_markets(
+        start_time=NOW,
+        end_time=NOW + timedelta(hours=24),
+    )
+
+    assert [market["marketHash"] for market in markets] == ["inside", "boundary"]
+    assert calls[0].url.params["sportIds"] == "5"
+    assert calls[0].url.params["gameTime"] == str(int(NOW.timestamp()))
+    assert calls[1].url.params["paginationKey"] == "next-page"
+
+
+def test_sx_orders_are_converted_from_maker_to_taker_perspective_with_pending_fills():
+    market = CanonicalMarket(
+        platform="sx",
+        market_id="market-hash",
+        event_id="event",
+        kind=MarketKind.TOTALS,
+        proposition="total",
+        line=Decimal("2.5"),
+        outcome_one="Over 2.5",
+        outcome_two="Under 2.5",
+        outcome_one_ref="market-hash:one",
+        outcome_two_ref="market-hash:two",
+        market_url="https://sx.bet/market-hash",
+        settlement_scope="regulation",
+        void_policy="refund",
+    )
+    orders = [
+        {
+            "marketHash": "market-hash",
+            "totalBetSize": "60000000",
+            "fillAmount": "10000000",
+            "pendingFillAmount": "10000000",
+            "percentageOdds": "80000000000000000000",
+            "isMakerBettingOutcomeOne": False,
+            "baseToken": "0xUSDC",
+            "orderStatus": "ACTIVE",
+        }
+    ]
+
+    books = sx_orders_to_books(
+        markets=[market],
+        orders=orders,
+        usdc_address="0xusdc",
+        observed_at=NOW,
+    )
+
+    over = books["market-hash:one"]
+    assert over.levels[0].price == Decimal("0.2")
+    assert over.levels[0].size == Decimal("50")
+    assert over.levels[0].price * over.levels[0].size == Decimal("10")
+    assert books["market-hash:two"].levels == ()
+
+
+def test_sx_order_conversion_respects_reordered_canonical_outcome_refs():
+    market = CanonicalMarket(
+        platform="sx",
+        market_id="market-hash",
+        event_id="event",
+        kind=MarketKind.TOTALS,
+        proposition="total",
+        line=Decimal("3.5"),
+        outcome_one="Over 3.5",
+        outcome_two="Under 3.5",
+        outcome_one_ref="market-hash:two",
+        outcome_two_ref="market-hash:one",
+        market_url="https://api.sx.bet/markets/find?marketHashes=market-hash",
+        settlement_scope="regulation",
+        void_policy="refund",
+    )
+    order = {
+        "marketHash": "market-hash",
+        "totalBetSize": "10000000",
+        "fillAmount": "0",
+        "pendingFillAmount": "0",
+        "percentageOdds": "50000000000000000000",
+        "isMakerBettingOutcomeOne": False,
+        "baseToken": "0xUSDC",
+        "orderStatus": "ACTIVE",
+    }
+
+    books = sx_orders_to_books(
+        markets=[market],
+        orders=[order],
+        usdc_address="0xusdc",
+        observed_at=NOW,
+    )
+
+    assert books[market.outcome_two_ref].outcome == "Under 3.5"
+    assert len(books[market.outcome_two_ref].levels) == 1
+    assert books[market.outcome_one_ref].levels == ()

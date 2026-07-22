@@ -12,6 +12,7 @@ import streamlit as st
 from polymarket_dashboard.api import ClobClient, DataApiClient, GammaClient
 from polymarket_dashboard.archive.service import ArchiveLoadResult, MatchArchiveService
 from polymarket_dashboard.chart import SHANGHAI, build_probability_figure
+from polymarket_dashboard.cross_market.page import CrossMarketApiClient, render_cross_market_page
 from polymarket_dashboard.dashboard import (
     build_market_series,
     choose_default_group,
@@ -32,6 +33,7 @@ from polymarket_dashboard.trades import TradeFetchResult, fetch_trade_histories
 from polymarket_dashboard.ui_state import SelectionAction, update_selection
 
 HistoryLoader = Callable[[list[MarketSeries], int, int, bool], HistoryFetchResult]
+PAGE_OPTIONS = ("单场盘口", "策略回测", "跨平台套利")
 
 
 PAGE_STYLES = """
@@ -434,6 +436,11 @@ def _competition_catalog() -> CompetitionCatalogCache:
     return CompetitionCatalogCache(_gamma_client())
 
 
+@st.cache_resource
+def _cross_market_api() -> CrossMarketApiClient:
+    return CrossMarketApiClient()
+
+
 def _build_strategy_service() -> StrategyDataService:
     return StrategyDataService(
         _gamma_client(),
@@ -578,14 +585,17 @@ def main() -> None:
         initial_sidebar_state="collapsed",
     )
     st.markdown(PAGE_STYLES, unsafe_allow_html=True)
-    _render_header()
-
     page = st.radio(
         "功能页",
-        options=("单场盘口", "策略回测"),
+        options=PAGE_OPTIONS,
         horizontal=True,
         label_visibility="collapsed",
     )
+    if page == "跨平台套利":
+        render_cross_market_page(_cross_market_api())
+        return
+
+    _render_header()
     if page == "策略回测":
         render_strategy_page(_strategy_service())
         return

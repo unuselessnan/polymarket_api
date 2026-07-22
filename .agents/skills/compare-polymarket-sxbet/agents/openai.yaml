@@ -1,0 +1,7 @@
+interface:
+  display_name: "Polymarket × SX Bet 足球比价"
+  short_description: "从官方订单簿扫描并计算足球跨平台可执行对冲净收益机会"
+  default_prompt: "Use $compare-polymarket-sxbet to scan the next 24 hours of football markets and report executable positive hedges."
+
+policy:
+  allow_implicit_invocation: true

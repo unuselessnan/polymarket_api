@@ -24,6 +24,7 @@
 - 策略同步不写入 SQLite。终场比赛优先读取验证通过的 Parquet 归档；未命中时从官方 API 完整收集后归档，进行中数据只留在当前 Streamlit 会话。成交按所选盘口的 `conditionId` 获取，只保留所选 outcome token 的真实 `BUY` taker，用于验证挂出的 maker `SELL` 止盈单；原始、所选 token、有效 BUY、忽略 SELL、其他 token 和异常中性成交均显示审计计数。官方缺少 `finishedTimestamp` 时使用盘口关闭时间，并把推断窗口限制在开赛后 3 小时内。
 - 策略页提供独立的“同步并回测”和“运行网格测试”按钮：“同步并回测”只按当前输入的止盈系数生成常规回测；“运行网格测试”会优先读取 `D:\poly_data` 中验证通过的终场归档，缺失时可自动从官方 API 完整同步并归档，然后只显示网格结果。精确比分和全场总球数都支持网格；每个已选盘口/outcome 独立一条曲线，横轴从 101% 按 1% 递增至该盘口有效场次中的最高合法 `1 - tick` 系数，纵轴显示按当前平均单腿投入计算的每场平均盈利。各场超过自己的合法上限后按官方结算，样本在整条曲线上保持固定；平均盈利相同的连续整数系数会无损合并为阶梯线段。网格结果本身不写入持久化数据，也不会合成相反 outcome 的价格。
 - 展示合并指标、赛事总览、赛事 × 盘口止盈统计、累计盈亏、逐场汇总、组合总览、每页四张可放大的单腿图、纵向分腿明细和数据排除原因。组合与单腿图均显示 CLOB 参考线及每个 UTC 分钟内真实 BUY 成交最低/最高区间，缺分钟断带。
+- “跨平台套利”页只扫描当前时间起未来 24 小时内尚未开赛的足球比赛，严格匹配 Polymarket 与 SX Bet 的全场 1X2、大小球和亚洲让球。它按完整订单簿深度、Polymarket 动态官方费率和 0.01 USDC 资金精度计算两种跨平台方向，只展示 100 USDC 两腿均能成交且两种正常结算结果都盈利的机会。
 
 ## 安装
 
@@ -39,7 +40,22 @@ python -m pip install -e ".[dev]"
 python -m streamlit run src/polymarket_dashboard/app.py
 ```
 
-浏览器打开 Streamlit 给出的本地地址后，页面顶部可切换“单场盘口”和“策略回测”。单场盘口默认使用以下流程：
+跨平台监控需要独立采集后端。以下一条命令会同时启动仅监听 `127.0.0.1:8765` 的 FastAPI 服务和 `127.0.0.1:8501` 的 Streamlit 页面，并在退出时清理两个子进程：
+
+```powershell
+python scripts/run_cross_market.py
+```
+
+采集服务提供 `GET /health`、`GET /api/v1/opportunities?capital_usdc=100` 和 `GET /api/v1/opportunities/{id}`。赛事每 5 分钟重新发现，订单簿每 60 秒刷新；跨平台实时数据只驻留内存，不写入 SQLite、`D:\poly_data` 或其他文件。页面只读，不连接钱包或自动下单。严格匹配会区分 Polymarket 的 `split_0.5` 取消结算与 SX Bet 的 `stake_refund` 原投注退回，因此规则现金流不同的盘口即使名称和盘口线相同也会被排除，并在健康接口中汇总原因。
+
+也可用项目内 Skill 单次扫描或持续输出到终端：
+
+```powershell
+python .agents/skills/compare-polymarket-sxbet/scripts/scan_opportunities.py --capital-usdc 100 --window-hours 24 --json
+python .agents/skills/compare-polymarket-sxbet/scripts/scan_opportunities.py --watch --interval 60
+```
+
+浏览器打开 Streamlit 给出的本地地址后，页面顶部可切换“单场盘口”、“策略回测”和“跨平台套利”。单场盘口默认使用以下流程：
 
 1. 选择一个官方足球赛事。首次进入默认选择英格兰超级联赛。
 2. 选择日期范围。默认范围与回测一致，为过去 365 天至今天；页面按 Asia/Shanghai 自然日换算官方 API 的 UTC 查询边界。

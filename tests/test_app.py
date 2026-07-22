@@ -370,7 +370,7 @@ app_module.main()
 
     assert not app.exception
     assert app.radio[0].label == "功能页"
-    assert app.radio[0].options == ["单场盘口", "策略回测"]
+    assert app.radio[0].options == ["单场盘口", "策略回测", "跨平台套利"]
     assert app.selectbox[0].label == "赛事"
     assert app.date_input[0].label == "日期范围"
     assert app.button[0].label == "查询比赛"

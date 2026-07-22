@@ -1,0 +1,170 @@
+import os
+import subprocess
+import sys
+from datetime import UTC, datetime
+from decimal import Decimal
+from pathlib import Path
+
+import httpx
+from streamlit.testing.v1 import AppTest
+
+from polymarket_dashboard.app import PAGE_OPTIONS
+from polymarket_dashboard.cross_market.launcher import build_commands
+from polymarket_dashboard.cross_market.page import CrossMarketApiClient, opportunity_rows
+
+NOW = datetime(2026, 7, 22, 10, 0, tzinfo=UTC)
+
+
+def opportunity(opportunity_id="one", kickoff="2026-07-22T12:00:00+00:00"):
+    return {
+        "opportunity_id": opportunity_id,
+        "kickoff": kickoff,
+        "match_title": "Team A vs. Team B",
+        "league": "UEFA Champions League",
+        "market_label": "总进球 2.5",
+        "direction": "polymarket Over + sx Under",
+        "total_capital": "100.00",
+        "yes_leg": {"stake": "44.44", "fee": "0.42"},
+        "no_leg": {"stake": "55.56", "fee": "0"},
+        "worst_profit": "2.84",
+        "roi_percent": "2.84",
+        "total_fees": "0.42",
+        "raw_price_gap_percent": "4.00",
+        "observed_at": "2026-07-22T10:00:00+00:00",
+    }
+
+
+def test_api_client_calls_local_read_only_endpoints_with_decimal_parameters():
+    requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok", "errors": []})
+        if request.url.path.endswith("/one"):
+            return httpx.Response(200, json=opportunity())
+        return httpx.Response(
+            200,
+            json={"capital_usdc": "100.00", "generated_at": NOW.isoformat(), "opportunities": []},
+        )
+
+    api = CrossMarketApiClient(
+        base_url="http://127.0.0.1:8765",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+    assert api.health()["status"] == "ok"
+    api.opportunities(Decimal("100"))
+    api.detail("one", Decimal("100"), yes_stake_usdc=Decimal("60"))
+
+    assert requests[1].url.params["capital_usdc"] == "100"
+    assert requests[2].url.params["yes_stake_usdc"] == "60"
+
+
+def test_table_rows_are_sorted_by_kickoff_and_use_shanghai_time():
+    rows = opportunity_rows(
+        [
+            opportunity("late", "2026-07-22T15:00:00+00:00"),
+            opportunity("early", "2026-07-22T12:00:00+00:00"),
+        ]
+    )
+
+    assert [row["ID"] for row in rows] == ["early", "late"]
+    assert rows[0]["开赛时间"] == "2026-07-22 20:00"
+    assert rows[0]["最差净收益率"] == "2.84%"
+    assert rows[0]["最优投入"] == "44.44 / 55.56"
+
+
+EMPTY_SCRIPT = r"""
+from polymarket_dashboard.cross_market.page import render_cross_market_page
+
+class Api:
+    def health(self):
+        return {"status": "ok", "last_refresh_at": "2026-07-22T10:00:00+00:00", "errors": []}
+    def opportunities(self, capital):
+        return {
+            "capital_usdc": "100.00",
+            "generated_at": "2026-07-22T10:00:00+00:00",
+            "opportunities": [],
+        }
+
+render_cross_market_page(Api())
+"""
+
+
+def test_page_has_100_usdc_default_and_clear_empty_state():
+    app = AppTest.from_string(EMPTY_SCRIPT).run()
+
+    assert not app.exception
+    assert app.number_input[0].label == "总资金（USDC）"
+    assert app.number_input[0].value == 100.0
+    assert "当前没有满足严格规则的正收益机会" in app.info[0].value
+
+
+def test_page_surfaces_backend_failure_instead_of_showing_stale_rows():
+    script = EMPTY_SCRIPT.replace(
+        'return {"status": "ok", "last_refresh_at": "2026-07-22T10:00:00+00:00", "errors": []}',
+        'return {"status": "error", "last_refresh_at": None, "errors": ["SX unavailable"]}',
+    )
+    app = AppTest.from_string(script).run()
+
+    assert not app.exception
+    assert "SX unavailable" in app.error[0].value
+    assert not app.info
+
+
+def test_app_navigation_includes_cross_platform_monitor():
+    assert PAGE_OPTIONS == ("单场盘口", "策略回测", "跨平台套利")
+
+
+def test_launcher_builds_backend_and_streamlit_commands_from_same_python():
+    project = Path("C:/repo")
+
+    backend, frontend = build_commands(
+        python="C:/Python/python.exe",
+        project_root=project,
+        backend_port=8765,
+        frontend_port=8501,
+    )
+
+    assert backend == [
+        "C:/Python/python.exe",
+        "-m",
+        "uvicorn",
+        "polymarket_dashboard.cross_market.server:app",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8765",
+    ]
+    assert frontend[:4] == ["C:/Python/python.exe", "-m", "streamlit", "run"]
+    assert frontend[-6:] == [
+        "--server.address",
+        "127.0.0.1",
+        "--server.port",
+        "8501",
+        "--server.headless",
+        "true",
+    ]
+
+
+def test_launcher_script_imports_the_current_checkout_without_editable_install():
+    environment = os.environ.copy()
+    environment.pop("PYTHONPATH", None)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import runpy; "
+                "runpy.run_path('scripts/run_cross_market.py', run_name='launcher_import_test')"
+            ),
+        ],
+        cwd=Path(__file__).resolve().parents[1],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
