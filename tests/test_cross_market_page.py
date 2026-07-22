@@ -25,6 +25,7 @@ NOW = datetime(2026, 7, 22, 10, 0, tzinfo=UTC)
 def opportunity(opportunity_id="one", kickoff="2026-07-22T12:00:00+00:00"):
     return {
         "opportunity_id": opportunity_id,
+        "analysis_id": "analysis-one",
         "kickoff": kickoff,
         "match_title": "Team A vs. Team B",
         "league": "UEFA Champions League",
@@ -75,8 +76,16 @@ def test_api_client_calls_local_read_only_endpoints_with_decimal_parameters():
 
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
+        if request.method == "POST":
+            return httpx.Response(
+                200,
+                json={"result": "started", "status": "running", "analysis_id": "one"},
+            )
         if request.url.path == "/health":
-            return httpx.Response(200, json={"status": "ok", "errors": []})
+            return httpx.Response(
+                200,
+                json={"status": "ok", "analysis_status": "succeeded", "errors": []},
+            )
         if request.url.path.endswith("/one"):
             return httpx.Response(200, json=opportunity())
         return httpx.Response(
@@ -89,12 +98,16 @@ def test_api_client_calls_local_read_only_endpoints_with_decimal_parameters():
         http_client=httpx.Client(transport=httpx.MockTransport(handler)),
     )
 
+    api.start_analysis(Decimal("100"))
     assert api.health()["status"] == "ok"
     api.opportunities(Decimal("100"))
     api.detail("one", Decimal("100"), yes_stake_usdc=Decimal("60"))
 
-    assert requests[1].url.params["capital_usdc"] == "100"
-    assert requests[2].url.params["yes_stake_usdc"] == "60"
+    assert requests[0].method == "POST"
+    assert requests[0].url.path == "/api/v1/analysis"
+    assert requests[0].url.params["capital_usdc"] == "100"
+    assert requests[2].url.params["capital_usdc"] == "100"
+    assert requests[3].url.params["yes_stake_usdc"] == "60"
 
 
 def test_analysis_rows_are_sorted_by_worst_profit_and_include_full_fields():
@@ -165,60 +178,237 @@ def test_analysis_csv_filename_contains_time_and_capital():
     )
 
 
-EMPTY_SCRIPT = r"""
+NO_AUTO_SCRIPT = r"""
 from polymarket_dashboard.cross_market.page import render_cross_market_page
 
 class Api:
+    def start_analysis(self, capital):
+        raise AssertionError("page entry must not start analysis")
     def health(self):
-        return {"status": "ok", "last_refresh_at": "2026-07-22T10:00:00+00:00", "errors": []}
+        raise AssertionError("page entry must not poll health")
     def opportunities(self, capital):
-        return {
-            "capital_usdc": "100.00",
-            "generated_at": "2026-07-22T10:00:00+00:00",
-            "opportunities": [],
-            "comparisons": [],
-        }
+        raise AssertionError("page entry must not load results")
 
 render_cross_market_page(Api())
 """
 
 
-def test_page_has_100_usdc_default_and_clear_empty_state():
-    app = AppTest.from_string(EMPTY_SCRIPT).run()
+def success_script(*, profitable=None, non_profitable=None, errors=None, exclusions=None):
+    profitable = [] if profitable is None else profitable
+    non_profitable = [] if non_profitable is None else non_profitable
+    errors = [] if errors is None else errors
+    exclusions = [] if exclusions is None else exclusions
+    return f'''
+from polymarket_dashboard.cross_market.page import render_cross_market_page
+
+class Api:
+    def start_analysis(self, capital):
+        return {{"result": "started", "status": "running", "analysis_id": "analysis-one"}}
+    def health(self):
+        return {{"status": "ok", "analysis_status": "succeeded", "errors": {errors!r}}}
+    def opportunities(self, capital):
+        return {{
+            "capital_usdc": "100.00",
+            "analysis_id": "analysis-one",
+            "status": "succeeded",
+            "completed_at": "2026-07-22T10:00:00+00:00",
+            "profitable": {profitable!r},
+            "non_profitable": {non_profitable!r},
+            "excluded_summary": {exclusions!r},
+            "errors": {errors!r},
+            "capital_mismatch": False,
+        }}
+    def detail(self, opportunity_id, capital, yes_stake_usdc=None):
+        raise AssertionError("detail is only loaded after row selection")
+
+render_cross_market_page(Api())
+'''
+
+
+def test_page_entry_has_100_usdc_default_without_calling_any_analysis_api():
+    app = AppTest.from_string(NO_AUTO_SCRIPT).run()
 
     assert not app.exception
     assert app.number_input[0].label == "总资金（USDC）"
     assert app.number_input[0].value == 100.0
-    assert "当前没有满足严格规则的正收益机会" in app.info[0].value
+    assert app.button[0].label == "开始分析"
+    assert not app.dataframe
 
 
-def test_page_keeps_non_profitable_comparisons_in_a_collapsed_section():
-    comparison = opportunity("negative")
-    comparison["worst_profit"] = "-2.10"
-    comparison["roi_percent"] = "-2.10"
-    script = EMPTY_SCRIPT.replace(
-        '"comparisons": [],',
-        f'"comparisons": [{comparison!r}],',
-    )
+def test_clicking_start_renders_profitable_and_non_profitable_tables_and_csv():
+    profitable = opportunity("profit")
+    non_profitable = opportunity("loss")
+    non_profitable["classification"] = "non_profitable"
+    non_profitable["worst_profit"] = "-2.10"
+    non_profitable["roi_percent"] = "-2.10"
+    app = AppTest.from_string(
+        success_script(profitable=[profitable], non_profitable=[non_profitable])
+    ).run()
 
-    app = AppTest.from_string(script).run()
+    assert not app.dataframe
+    app.button[0].click().run()
 
     assert not app.exception
-    assert app.expander[0].label == "未形成严格套利 / 非盈利比赛（1）"
-    assert app.expander[0].proto.expanded is False
-    assert "仅比较正常结算" in app.expander[0].caption[0].value
+    assert len(app.dataframe) == 2
+    assert len(app.download_button) == 1
+    assert app.download_button[0].label == "下载全部 CSV"
+    assert any("盈利盘口" in heading.value for heading in app.subheader)
+    assert any("非盈利盘口" in heading.value for heading in app.subheader)
 
 
-def test_page_surfaces_backend_failure_instead_of_showing_stale_rows():
-    script = EMPTY_SCRIPT.replace(
-        'return {"status": "ok", "last_refresh_at": "2026-07-22T10:00:00+00:00", "errors": []}',
-        'return {"status": "error", "last_refresh_at": None, "errors": ["SX unavailable"]}',
-    )
+def test_page_disables_start_while_analysis_is_running():
+    script = r"""
+from polymarket_dashboard.cross_market.page import render_cross_market_page
+
+class Api:
+    def start_analysis(self, capital):
+        return {"result": "started", "status": "running", "analysis_id": "one"}
+    def health(self):
+        return {"status": "running", "analysis_status": "running", "errors": []}
+    def opportunities(self, capital):
+        raise AssertionError("running analysis has no results")
+
+render_cross_market_page(Api())
+"""
     app = AppTest.from_string(script).run()
+    app.button[0].click().run()
+
+    assert not app.exception
+    assert app.button[0].disabled is True
+    assert any("正在分析" in item.value for item in app.info)
+
+
+def test_page_surfaces_analysis_failure_without_showing_old_rows():
+    script = r"""
+from polymarket_dashboard.cross_market.page import render_cross_market_page
+
+class Api:
+    def start_analysis(self, capital):
+        return {"result": "started", "status": "running", "analysis_id": "one"}
+    def health(self):
+        return {
+            "status": "error",
+            "analysis_status": "failed",
+            "errors": ["SX unavailable"],
+            "rejection_reasons": ["market_response_error: 2"],
+        }
+    def opportunities(self, capital):
+        raise AssertionError("failed analysis has no results")
+
+render_cross_market_page(Api())
+"""
+    app = AppTest.from_string(script).run()
+    app.button[0].click().run()
 
     assert not app.exception
     assert "SX unavailable" in app.error[0].value
-    assert not app.info
+    assert not app.dataframe
+
+
+def test_successful_empty_analysis_has_clear_empty_state():
+    app = AppTest.from_string(success_script()).run()
+    app.button[0].click().run()
+
+    assert not app.exception
+    assert any("本轮没有可展示方向" in item.value for item in app.info)
+    assert not app.dataframe
+
+
+def test_changing_capital_invalidates_old_tables_and_download():
+    app = AppTest.from_string(success_script(profitable=[opportunity("profit")])).run()
+    app.button[0].click().run()
+    assert app.dataframe
+    assert app.download_button
+
+    app.number_input[0].set_value(200.0).run()
+
+    assert not app.dataframe
+    assert not app.download_button
+
+
+def test_starting_a_new_analysis_clears_the_previous_tables_immediately():
+    item = opportunity("profit")
+    script = f'''
+import streamlit as st
+from polymarket_dashboard.cross_market.page import render_cross_market_page
+
+class Api:
+    def __init__(self):
+        self.starts = 0
+    def start_analysis(self, capital):
+        self.starts += 1
+        return {{"result": "started", "status": "running", "analysis_id": str(self.starts)}}
+    def health(self):
+        status = "succeeded" if self.starts == 1 else "running"
+        return {{"status": status, "analysis_status": status, "errors": []}}
+    def opportunities(self, capital):
+        return {{
+            "capital_usdc": "100.00",
+            "analysis_id": "one",
+            "status": "succeeded",
+            "completed_at": "2026-07-22T10:00:00+00:00",
+            "profitable": [{item!r}],
+            "non_profitable": [],
+            "excluded_summary": [],
+            "errors": [],
+            "capital_mismatch": False,
+        }}
+
+if "cross_market_test_api" not in st.session_state:
+    st.session_state.cross_market_test_api = Api()
+render_cross_market_page(st.session_state.cross_market_test_api)
+'''
+    app = AppTest.from_string(script).run()
+    app.button[0].click().run()
+    assert app.dataframe
+
+    app.button[0].click().run()
+
+    assert not app.dataframe
+    assert not app.download_button
+    assert app.button[0].disabled is True
+
+
+def test_page_surfaces_analysis_start_api_failures():
+    script = r"""
+import httpx
+from polymarket_dashboard.cross_market.page import render_cross_market_page
+
+class Api:
+    def start_analysis(self, capital):
+        raise httpx.ConnectError(
+            "backend unavailable",
+            request=httpx.Request("POST", "http://127.0.0.1:8765/api/v1/analysis"),
+        )
+    def health(self):
+        raise AssertionError("failed start must not poll")
+    def opportunities(self, capital):
+        raise AssertionError("failed start must not load results")
+
+render_cross_market_page(Api())
+"""
+    app = AppTest.from_string(script).run()
+    app.button[0].click().run()
+
+    assert not app.exception
+    assert "启动分析失败" in app.error[0].value
+    assert not app.dataframe
+
+
+def test_partial_market_errors_remain_visible_with_successful_rows():
+    app = AppTest.from_string(
+        success_script(
+            profitable=[opportunity("profit")],
+            errors=["one market failed"],
+            exclusions=[{"reason": "market_response_error", "count": 1}],
+        )
+    ).run()
+    app.button[0].click().run()
+
+    assert not app.exception
+    assert app.dataframe
+    assert any("one market failed" in item.value for item in app.warning)
+    assert any("market_response_error: 1" in item.value for item in app.caption)
 
 
 def test_app_navigation_includes_cross_platform_monitor():

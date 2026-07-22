@@ -33,6 +33,8 @@ CROSS_MARKET_STYLES = """
 
 
 class OpportunityApi(Protocol):
+    def start_analysis(self, capital_usdc: Decimal) -> dict[str, Any]: ...
+
     def health(self) -> dict[str, Any]: ...
 
     def opportunities(self, capital_usdc: Decimal) -> dict[str, Any]: ...
@@ -61,6 +63,17 @@ class CrossMarketApiClient:
         response = self.http_client.get(f"{self.base_url}{path}", params=params)
         response.raise_for_status()
         return dict(response.json())
+
+    def _post(self, path: str, *, params: dict[str, str] | None = None) -> dict[str, Any]:
+        response = self.http_client.post(f"{self.base_url}{path}", params=params)
+        response.raise_for_status()
+        return dict(response.json())
+
+    def start_analysis(self, capital_usdc: Decimal) -> dict[str, Any]:
+        return self._post(
+            "/api/v1/analysis",
+            params={"capital_usdc": str(capital_usdc)},
+        )
 
     def health(self) -> dict[str, Any]:
         return self._get("/health")
@@ -368,110 +381,196 @@ def _render_detail(api: OpportunityApi, item: dict[str, Any], capital: Decimal) 
     st.caption("只读分析，不会连接钱包或提交订单。实际成交前请重新核对盘口、深度和结算规则。")
 
 
-@st.fragment(run_every="60s")
-def _render_live_snapshot(api: OpportunityApi, capital: Decimal) -> None:
+_STATE_ACTIVE = "cross_market_analysis_active"
+_STATE_PAYLOAD = "cross_market_analysis_payload"
+_STATE_CAPITAL = "cross_market_analysis_capital"
+_STATE_ERROR = "cross_market_analysis_error"
+_STATE_EXCLUSIONS = "cross_market_analysis_exclusions"
+
+
+def _initialize_analysis_state() -> None:
+    st.session_state.setdefault(_STATE_ACTIVE, False)
+    st.session_state.setdefault(_STATE_PAYLOAD, None)
+    st.session_state.setdefault(_STATE_CAPITAL, None)
+    st.session_state.setdefault(_STATE_ERROR, None)
+    st.session_state.setdefault(_STATE_EXCLUSIONS, [])
+
+
+def _clear_analysis_result(*, capital: Decimal | None = None) -> None:
+    st.session_state[_STATE_PAYLOAD] = None
+    st.session_state[_STATE_ERROR] = None
+    st.session_state[_STATE_EXCLUSIONS] = []
+    if capital is not None:
+        st.session_state[_STATE_CAPITAL] = f"{capital:.2f}"
+
+
+def _exclusion_text(values: list[Any]) -> str:
+    parts: list[str] = []
+    for item in values:
+        if isinstance(item, dict):
+            parts.append(f"{item.get('reason', 'unknown')}: {item.get('count', 0)}")
+        else:
+            parts.append(str(item))
+    return "；".join(parts)
+
+
+@st.fragment(run_every="1s")
+def _render_running_analysis(api: OpportunityApi, capital: Decimal) -> None:
+    st.info("正在分析未来 24 小时赛事、完整订单簿和两个购买方向……")
     try:
         health = api.health()
     except httpx.HTTPError as error:
-        st.error(f"无法连接本机采集服务：{error}")
+        st.session_state[_STATE_ACTIVE] = False
+        st.session_state[_STATE_ERROR] = f"读取分析状态失败：{error}"
+        st.rerun()
         return
+
+    status = str(health.get("analysis_status") or health.get("status") or "idle")
+    if status in {"idle", "running"}:
+        return
+    if status == "succeeded":
+        try:
+            payload = api.opportunities(capital)
+        except httpx.HTTPError as error:
+            st.session_state[_STATE_ACTIVE] = False
+            st.session_state[_STATE_ERROR] = f"读取本轮分析结果失败：{error}"
+            st.rerun()
+            return
+        if payload.get("capital_mismatch"):
+            st.session_state[_STATE_ACTIVE] = False
+            st.session_state[_STATE_ERROR] = "本轮分析资金与当前输入不一致，请重新分析。"
+            st.rerun()
+            return
+        st.session_state[_STATE_PAYLOAD] = payload
+        st.session_state[_STATE_ACTIVE] = False
+        st.session_state[_STATE_ERROR] = None
+        st.session_state[_STATE_EXCLUSIONS] = list(payload.get("excluded_summary") or [])
+        st.rerun()
+        return
+
+    st.session_state[_STATE_ACTIVE] = False
     errors = [str(item) for item in health.get("errors") or []]
-    if health.get("status") == "error":
-        st.error("；".join(errors) or "采集服务当前不可用")
+    st.session_state[_STATE_ERROR] = "；".join(errors) or "本轮分析失败。"
+    st.session_state[_STATE_EXCLUSIONS] = list(health.get("rejection_reasons") or [])
+    st.rerun()
+
+
+def _render_analysis_table(
+    items: list[dict[str, Any]],
+    *,
+    classification: str,
+    key: str,
+) -> dict[str, Any] | None:
+    rows = analysis_rows(items, classification=classification)
+    if not rows:
+        st.caption("本分类暂无记录。")
+        return None
+    table = pd.DataFrame(rows).drop(columns=["ID"])
+    selection = st.dataframe(
+        table,
+        hide_index=True,
+        use_container_width=True,
+        on_select="rerun",
+        selection_mode="single-row",
+        key=key,
+        column_config={
+            "Polymarket 市场": st.column_config.LinkColumn(display_text="打开"),
+            "SX Bet 市场": st.column_config.LinkColumn(display_text="打开"),
+        },
+    )
+    selected_rows = list(selection.selection.rows)
+    if not selected_rows:
+        return None
+    selected_id = rows[selected_rows[0]]["ID"]
+    return next(
+        (item for item in items if str(item["opportunity_id"]) == selected_id),
+        None,
+    )
+
+
+def _render_analysis_result(api: OpportunityApi, capital: Decimal) -> None:
+    error = st.session_state.get(_STATE_ERROR)
+    exclusions = list(st.session_state.get(_STATE_EXCLUSIONS) or [])
+    if error:
+        st.error(str(error))
+        if exclusions:
+            st.caption("排除统计：" + _exclusion_text(exclusions))
         return
+
+    payload = st.session_state.get(_STATE_PAYLOAD)
+    if not isinstance(payload, dict):
+        st.caption("设置总资金后点击“开始分析”。页面不会自动采集或定时刷新。")
+        return
+
+    profitable = list(payload.get("profitable") or [])
+    non_profitable = list(payload.get("non_profitable") or [])
+    errors = [str(item) for item in payload.get("errors") or []]
+    exclusions = list(payload.get("excluded_summary") or [])
     if errors:
         st.warning("部分市场已排除：" + "；".join(errors))
-
-    try:
-        payload = api.opportunities(capital)
-    except httpx.HTTPError as error:
-        st.error(f"读取当前机会失败：{error}")
-        return
-    opportunities = list(payload.get("opportunities") or [])
-    comparisons = list(payload.get("comparisons") or [])
-    highest_roi = max(
-        (Decimal(str(item["roi_percent"])) for item in opportunities),
-        default=Decimal("0"),
-    )
-    metrics = st.columns((1, 1.2, 1, 1.4))
-    metrics[0].metric("当前机会", str(len(opportunities)))
-    metrics[1].metric("最高最差净收益率", f"{highest_roi:.2f}%")
-    metrics[2].metric("总资金", f"{capital:.2f} USDC")
-    refreshed = health.get("last_refresh_at") or payload.get("generated_at")
-    refreshed_text = (
-        _datetime(str(refreshed)).astimezone(SHANGHAI).strftime("%H:%M:%S")
-        if refreshed
-        else "尚未完成"
-    )
-    metrics[3].metric("采集服务", f"{health.get('status', 'unknown')} · {refreshed_text}")
-    rejection_count = int(health.get("rejection_count") or 0)
-    if rejection_count:
-        reasons = "；".join(str(item) for item in health.get("rejection_reasons") or [])
-        st.caption(f"匹配流程已排除 {rejection_count} 个候选。{reasons}")
-
-    if not opportunities:
-        st.info("当前没有满足严格规则的正收益机会。系统会继续每 60 秒刷新订单簿。")
-
-    if opportunities:
-        rows = opportunity_rows(opportunities)
-        table = pd.DataFrame(rows).drop(columns=["ID"])
-        selection = st.dataframe(
-            table,
-            hide_index=True,
-            use_container_width=True,
-            on_select="rerun",
-            selection_mode="single-row",
-            key="cross_market_opportunities",
-        )
-        selected_rows = list(selection.selection.rows)
-        st.caption("按开赛时间升序排列；点击一行查看逐档成交、费用和手动配比。")
-        if selected_rows:
-            selected_id = rows[selected_rows[0]]["ID"]
-            selected = next(
-                item for item in opportunities if str(item["opportunity_id"]) == selected_id
-            )
-            _render_detail(api, selected, capital)
-
-    with st.expander(
-        f"未形成严格套利 / 非盈利比赛（{len(comparisons)}）",
-        expanded=False,
+    if exclusions:
+        st.caption("排除统计：" + _exclusion_text(exclusions))
+    if any(
+        not bool(dict(item.get("evidence") or {}).get("settlement_compatible", True))
+        for item in (*profitable, *non_profitable)
     ):
-        st.caption(
-            "仅比较正常结算，并要求两腿可完整投入当前总资金；取消、延期或作废时，"
-            "两平台现金流可能不同，因此这里的结果不属于严格可执行套利。"
-        )
-        if not comparisons:
-            st.info("当前没有满足完整深度与新鲜度要求的可比盘口。")
-        else:
-            rows = comparison_rows(comparisons)
-            table = pd.DataFrame(rows).drop(columns=["ID"])
-            selection = st.dataframe(
-                table,
-                hide_index=True,
-                use_container_width=True,
-                on_select="rerun",
-                selection_mode="single-row",
-                key="cross_market_comparisons",
-            )
-            selected_rows = list(selection.selection.rows)
-            st.caption("按正常结算最优收益从高到低排列；负数表示按当前深度完成对冲仍亏损。")
-            if selected_rows:
-                selected_id = rows[selected_rows[0]]["ID"]
-                selected = next(
-                    item for item in comparisons if str(item["opportunity_id"]) == selected_id
-                )
-                _render_detail(api, selected, capital)
+        st.warning("部分方向存在结算规则不同风险；分类仅依据正常结算利润。")
+
+    completed_value = payload.get("completed_at")
+    completed = _datetime(str(completed_value)).astimezone(SHANGHAI) if completed_value else None
+    metrics = st.columns((1, 1, 1.25, 1.5))
+    metrics[0].metric("盈利方向", str(len(profitable)))
+    metrics[1].metric("非盈利方向", str(len(non_profitable)))
+    metrics[2].metric("本轮总资金", f"{capital:.2f} USDC")
+    metrics[3].metric(
+        "分析完成",
+        completed.strftime("%Y-%m-%d %H:%M:%S") if completed else "未知",
+    )
+
+    if not profitable and not non_profitable:
+        st.info("本轮没有可展示方向；请查看排除统计或稍后重新分析。")
+
+    st.subheader(f"盈利盘口（{len(profitable)}）")
+    profitable_selected = _render_analysis_table(
+        profitable,
+        classification="盈利",
+        key="cross_market_profitable",
+    )
+    st.caption("按最差净利润从高到低排列。")
+
+    st.subheader(f"非盈利盘口（{len(non_profitable)}）")
+    non_profitable_selected = _render_analysis_table(
+        non_profitable,
+        classification="非盈利",
+        key="cross_market_non_profitable",
+    )
+    st.caption("按最差净利润从高到低排列，亏损最少的方向在前。")
+
+    completed_utc = _datetime(str(completed_value)) if completed_value else datetime.now(UTC)
+    snapshot_capital = Decimal(str(payload.get("capital_usdc") or capital))
+    st.download_button(
+        "下载全部 CSV",
+        data=analysis_csv_bytes(profitable, non_profitable),
+        file_name=analysis_csv_filename(completed_utc, snapshot_capital),
+        mime="text/csv",
+        use_container_width=True,
+    )
+
+    selected = profitable_selected or non_profitable_selected
+    if selected is not None:
+        _render_detail(api, selected, capital)
 
 
 def render_cross_market_page(api: OpportunityApi) -> None:
+    _initialize_analysis_state()
     st.markdown(CROSS_MARKET_STYLES, unsafe_allow_html=True)
     st.markdown(
-        '<div class="arb-kicker">Read-only cross-market monitor</div>', unsafe_allow_html=True
+        '<div class="arb-kicker">One-shot cross-market analysis</div>', unsafe_allow_html=True
     )
-    st.markdown('<h1 class="arb-title">未来 24 小时足球对冲机会</h1>', unsafe_allow_html=True)
+    st.markdown('<h1 class="arb-title">未来 24 小时足球全盘口分析</h1>', unsafe_allow_html=True)
     st.markdown(
         '<p class="arb-copy">比较 Polymarket 与 SX Bet 的官方订单簿，按完整深度和动态费用计算 '
-        "Yes / No 最佳资金配比。严格机会单独展示；其他可比盘口收在下方诊断列表中。</p>",
+        "两个跨平台购买方向。只有点击开始分析才读取官方 API；盈利与非盈利结果来自同一轮快照。</p>",
         unsafe_allow_html=True,
     )
     capital = Decimal(
@@ -482,7 +581,34 @@ def render_cross_market_page(api: OpportunityApi) -> None:
                 value=100.0,
                 step=10.0,
                 help="总资金会在两个平台之间自动分配；不包含充值、提现和资金调拨成本。",
+                disabled=bool(st.session_state[_STATE_ACTIVE]),
             )
         )
     )
-    _render_live_snapshot(api, capital)
+    capital_key = f"{capital:.2f}"
+    stored_capital = st.session_state.get(_STATE_CAPITAL)
+    if stored_capital is not None and stored_capital != capital_key:
+        _clear_analysis_result()
+        st.session_state[_STATE_CAPITAL] = None
+
+    clicked = st.button(
+        "开始分析",
+        type="primary",
+        use_container_width=True,
+        disabled=bool(st.session_state[_STATE_ACTIVE]),
+    )
+    if clicked:
+        _clear_analysis_result(capital=capital)
+        try:
+            started = api.start_analysis(capital)
+        except httpx.HTTPError as error:
+            st.session_state[_STATE_ACTIVE] = False
+            st.session_state[_STATE_ERROR] = f"启动分析失败：{error}"
+        else:
+            st.session_state[_STATE_ACTIVE] = started.get("status") == "running"
+        st.rerun()
+
+    if st.session_state[_STATE_ACTIVE]:
+        _render_running_analysis(api, capital)
+        return
+    _render_analysis_result(api, capital)
