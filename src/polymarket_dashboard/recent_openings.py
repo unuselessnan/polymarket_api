@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
 SPORT_TAGS = (("soccer", "足球"), ("esports", "电竞"))
-DEFAULT_WINDOW = timedelta(hours=3)
+DEFAULT_WINDOW = timedelta(hours=12)
 
 
 class RecentOpeningGammaClient(Protocol):
@@ -219,6 +219,7 @@ def discover_recent_openings(
 
     matches.sort(key=lambda item: item.event_id)
     matches.sort(key=lambda item: item.opened_at, reverse=True)
+    matches.sort(key=lambda item: item.liquidity, reverse=True)
     return RecentOpeningResult(
         observed_at=observed_at,
         cutoff=cutoff,

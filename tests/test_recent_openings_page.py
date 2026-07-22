@@ -13,14 +13,14 @@ from polymarket_dashboard.recent_openings import RecentOpening, RecentOpeningRes
 NOW = datetime(2026, 7, 22, 10, 0, 59, tzinfo=UTC)
 RESULT = RecentOpeningResult(
     observed_at=NOW,
-    cutoff=NOW - timedelta(hours=3),
+    cutoff=NOW - timedelta(hours=12),
     matches=(
         RecentOpening(
             event_id="esports-root", title="Twisted Minds vs ALTERNATE aTTaX",
             slug="val-tmo-aar-2026-07-22", sports=("电竞",),
             competition="VCT Game Changers", opened_at=NOW - timedelta(minutes=5),
             kickoff=NOW + timedelta(hours=8), recent_market_count=11,
-            market_types=("moneyline", "totals"), liquidity=637.8513,
+            market_types=("moneyline", "totals"), liquidity=1637.8513,
         ),
         RecentOpening(
             event_id="football-root", title="Cartaginés vs Inter San Carlos",
@@ -93,7 +93,16 @@ def test_recent_openings_page_caption_preserves_exact_seconds():
 
     assert not app.exception
     assert "2026-07-22 18:00:59" in app.caption[0].value
-    assert "2026-07-22 15:00:59" in app.caption[0].value
+    assert "2026-07-22 06:00:59" in app.caption[0].value
+
+
+def test_recent_openings_page_describes_twelve_hour_liquidity_view():
+    app = AppTest.from_string(SUCCESS_SCRIPT, default_timeout=10).run()
+
+    assert not app.exception
+    rendered_copy = "\n".join(item.value for item in app.markdown)
+    assert "12:00:00" in rendered_copy
+    assert "流动性优先" in rendered_copy
 
 
 def test_recent_openings_page_has_clear_empty_state():
@@ -101,7 +110,7 @@ def test_recent_openings_page_has_clear_empty_state():
     app = AppTest.from_string(script, default_timeout=10).run()
 
     assert not app.exception
-    assert any("最近 3 小时" in item.value for item in app.info)
+    assert any("最近 12 小时" in item.value for item in app.info)
     assert not app.dataframe
 
 

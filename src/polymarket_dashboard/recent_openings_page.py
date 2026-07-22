@@ -170,7 +170,7 @@ def _render_live_openings(
         match for match in result.matches if selected.intersection(match.sports)
     )
     if not matches:
-        st.info("最近 3 小时内没有符合条件且仍可交易的新开比赛。")
+        st.info("最近 12 小时内没有符合条件且仍可交易的新开比赛。")
         return
 
     st.dataframe(
@@ -200,13 +200,13 @@ def render_recent_openings_page(
             <div class="recent-kicker">Official market discovery</div>
             <h1 class="recent-title">刚刚开盘的比赛，集中在一张表里。</h1>
             <p class="recent-copy">扫描 Polymarket 官方足球与电竞盘口，以实际开始
-            接受订单的时间为准，合并同场附加盘，并只保留最近三小时内首次开盘且
+            接受订单的时间为准，合并同场附加盘，并只保留最近十二小时内首次开盘且
             当前仍可交易的比赛。</p>
           </div>
           <aside class="recent-window">
             <div class="recent-window-label">Rolling window</div>
-            <div class="recent-window-value">03:00:00</div>
-            <div class="recent-window-copy">一场比赛一行 · 上海时间 · 最新开盘优先</div>
+            <div class="recent-window-value">12:00:00</div>
+            <div class="recent-window-copy">一场比赛一行 · 上海时间 · 流动性优先</div>
           </aside>
         </section>
         <div class="recent-rule"></div>
