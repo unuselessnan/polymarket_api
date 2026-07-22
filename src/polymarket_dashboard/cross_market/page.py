@@ -107,6 +107,40 @@ def opportunity_rows(opportunities: list[dict[str, Any]]) -> list[dict[str, str]
     return rows
 
 
+def comparison_rows(comparisons: list[dict[str, Any]]) -> list[dict[str, str]]:
+    rows: list[dict[str, str]] = []
+    ordered = sorted(
+        comparisons,
+        key=lambda value: (
+            -Decimal(str(value["worst_profit"])),
+            str(value["kickoff"]),
+            str(value["opportunity_id"]),
+        ),
+    )
+    for item in ordered:
+        kickoff = _datetime(str(item["kickoff"])).astimezone(SHANGHAI)
+        yes_stake = Decimal(str(item["yes_leg"]["stake"]))
+        no_stake = Decimal(str(item["no_leg"]["stake"]))
+        evidence = dict(item.get("evidence") or {})
+        risk = "一致"
+        if not evidence.get("settlement_compatible", True):
+            risk = "作废规则不同"
+        rows.append(
+            {
+                "ID": str(item["opportunity_id"]),
+                "开赛时间": kickoff.strftime("%Y-%m-%d %H:%M"),
+                "比赛 / 盘口": f"{item['match_title']} · {item['market_label']}",
+                "最佳购买方向": str(item["direction"]),
+                "最优投入": f"{yes_stake:.2f} / {no_stake:.2f}",
+                "费用": f"{Decimal(str(item['total_fees'])):.5f}",
+                "正常结算最优收益": f"{Decimal(str(item['worst_profit'])):.2f} USDC",
+                "正常结算收益率": f"{Decimal(str(item['roi_percent'])):.2f}%",
+                "结算风险": risk,
+            }
+        )
+    return rows
+
+
 def _fill_rows(fills: list[dict[str, Any]]) -> list[dict[str, str]]:
     return [
         {
@@ -159,6 +193,15 @@ def _render_detail(api: OpportunityApi, item: dict[str, Any], capital: Decimal) 
     yes_fee = Decimal(str(yes_leg["fee"]))
     no_fee = Decimal(str(no_leg["fee"]))
     evidence = detail["evidence"]
+    settlement_compatible = bool(evidence.get("settlement_compatible", True))
+    if not settlement_compatible:
+        st.warning(
+            evidence.get("settlement_warning")
+            or "异常结算风险：Polymarket 与 SX Bet 的取消/作废现金流不同。"
+        )
+    match_level = "严格匹配" if settlement_compatible else "正常结算匹配"
+    polymarket_void_policy = evidence.get("polymarket_void_policy", evidence["void_policy"])
+    sx_void_policy = evidence.get("sx_void_policy", evidence["void_policy"])
     st.markdown(
         f"""
         <div class="arb-evidence">
@@ -166,9 +209,10 @@ def _render_detail(api: OpportunityApi, item: dict[str, Any], capital: Decimal) 
         · {yes_leg["levels_used"]} 档 · 费用 {yes_fee:.5f} USDC<br>
         第二腿：{no_leg["platform"]} · {no_leg["outcome"]} · 均价 {no_average:.5f}
         · {no_leg["levels_used"]} 档 · 费用 {no_fee:.5f} USDC<br>
-        严格匹配：开赛差 {evidence["kickoff_delta_seconds"]} 秒，
+        {match_level}：开赛差 {evidence["kickoff_delta_seconds"]} 秒，
         主队/客队相似度 {evidence["home_similarity"]} / {evidence["away_similarity"]}，
-        结算范围 {evidence["settlement_scope"]}，取消规则 {evidence["void_policy"]}。<br>
+        结算范围 {evidence["settlement_scope"]}，Polymarket 取消规则
+        {polymarket_void_policy}，SX Bet 取消规则 {sx_void_policy}。<br>
         表面最优价差 {Decimal(str(detail["raw_price_gap_percent"])):.2f}%（仅供诊断，不作筛选）。
         </div>
         """,
@@ -214,6 +258,7 @@ def _render_live_snapshot(api: OpportunityApi, capital: Decimal) -> None:
         st.error(f"读取当前机会失败：{error}")
         return
     opportunities = list(payload.get("opportunities") or [])
+    comparisons = list(payload.get("comparisons") or [])
     highest_roi = max(
         (Decimal(str(item["roi_percent"])) for item in opportunities),
         default=Decimal("0"),
@@ -232,30 +277,60 @@ def _render_live_snapshot(api: OpportunityApi, capital: Decimal) -> None:
     rejection_count = int(health.get("rejection_count") or 0)
     if rejection_count:
         reasons = "；".join(str(item) for item in health.get("rejection_reasons") or [])
-        st.caption(f"严格匹配已排除 {rejection_count} 个候选。{reasons}")
+        st.caption(f"匹配流程已排除 {rejection_count} 个候选。{reasons}")
 
     if not opportunities:
         st.info("当前没有满足严格规则的正收益机会。系统会继续每 60 秒刷新订单簿。")
-        return
 
-    rows = opportunity_rows(opportunities)
-    table = pd.DataFrame(rows).drop(columns=["ID"])
-    selection = st.dataframe(
-        table,
-        hide_index=True,
-        use_container_width=True,
-        on_select="rerun",
-        selection_mode="single-row",
-        key="cross_market_opportunities",
-    )
-    selected_rows = list(selection.selection.rows)
-    st.caption("按开赛时间升序排列；点击一行查看逐档成交、费用和手动配比。")
-    if selected_rows:
-        selected_id = rows[selected_rows[0]]["ID"]
-        selected = next(
-            item for item in opportunities if str(item["opportunity_id"]) == selected_id
+    if opportunities:
+        rows = opportunity_rows(opportunities)
+        table = pd.DataFrame(rows).drop(columns=["ID"])
+        selection = st.dataframe(
+            table,
+            hide_index=True,
+            use_container_width=True,
+            on_select="rerun",
+            selection_mode="single-row",
+            key="cross_market_opportunities",
         )
-        _render_detail(api, selected, capital)
+        selected_rows = list(selection.selection.rows)
+        st.caption("按开赛时间升序排列；点击一行查看逐档成交、费用和手动配比。")
+        if selected_rows:
+            selected_id = rows[selected_rows[0]]["ID"]
+            selected = next(
+                item for item in opportunities if str(item["opportunity_id"]) == selected_id
+            )
+            _render_detail(api, selected, capital)
+
+    with st.expander(
+        f"未形成严格套利 / 非盈利比赛（{len(comparisons)}）",
+        expanded=False,
+    ):
+        st.caption(
+            "仅比较正常结算，并要求两腿可完整投入当前总资金；取消、延期或作废时，"
+            "两平台现金流可能不同，因此这里的结果不属于严格可执行套利。"
+        )
+        if not comparisons:
+            st.info("当前没有满足完整深度与新鲜度要求的可比盘口。")
+        else:
+            rows = comparison_rows(comparisons)
+            table = pd.DataFrame(rows).drop(columns=["ID"])
+            selection = st.dataframe(
+                table,
+                hide_index=True,
+                use_container_width=True,
+                on_select="rerun",
+                selection_mode="single-row",
+                key="cross_market_comparisons",
+            )
+            selected_rows = list(selection.selection.rows)
+            st.caption("按正常结算最优收益从高到低排列；负数表示按当前深度完成对冲仍亏损。")
+            if selected_rows:
+                selected_id = rows[selected_rows[0]]["ID"]
+                selected = next(
+                    item for item in comparisons if str(item["opportunity_id"]) == selected_id
+                )
+                _render_detail(api, selected, capital)
 
 
 def render_cross_market_page(api: OpportunityApi) -> None:
@@ -266,7 +341,7 @@ def render_cross_market_page(api: OpportunityApi) -> None:
     st.markdown('<h1 class="arb-title">未来 24 小时足球对冲机会</h1>', unsafe_allow_html=True)
     st.markdown(
         '<p class="arb-copy">比较 Polymarket 与 SX Bet 的官方订单簿，按完整深度和动态费用计算 '
-        "Yes / No 最佳资金配比。仅展示两种正常结算结果均盈利的未开赛机会。</p>",
+        "Yes / No 最佳资金配比。严格机会单独展示；其他可比盘口收在下方诊断列表中。</p>",
         unsafe_allow_html=True,
     )
     capital = Decimal(

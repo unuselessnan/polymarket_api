@@ -10,7 +10,11 @@ from streamlit.testing.v1 import AppTest
 
 from polymarket_dashboard.app import PAGE_OPTIONS
 from polymarket_dashboard.cross_market.launcher import build_commands
-from polymarket_dashboard.cross_market.page import CrossMarketApiClient, opportunity_rows
+from polymarket_dashboard.cross_market.page import (
+    CrossMarketApiClient,
+    comparison_rows,
+    opportunity_rows,
+)
 
 NOW = datetime(2026, 7, 22, 10, 0, tzinfo=UTC)
 
@@ -31,6 +35,10 @@ def opportunity(opportunity_id="one", kickoff="2026-07-22T12:00:00+00:00"):
         "total_fees": "0.42",
         "raw_price_gap_percent": "4.00",
         "observed_at": "2026-07-22T10:00:00+00:00",
+        "evidence": {
+            "settlement_compatible": True,
+            "settlement_warning": "",
+        },
     }
 
 
@@ -75,6 +83,26 @@ def test_table_rows_are_sorted_by_kickoff_and_use_shanghai_time():
     assert rows[0]["最优投入"] == "44.44 / 55.56"
 
 
+def test_comparison_rows_show_negative_profit_and_settlement_risk():
+    lower = opportunity("lower")
+    lower["worst_profit"] = "-8.24"
+    lower["roi_percent"] = "-8.24"
+    lower["evidence"] = {
+        "settlement_compatible": False,
+        "settlement_warning": "异常结算风险：两平台作废规则不同",
+    }
+    higher = opportunity("higher")
+    higher["worst_profit"] = "-2.10"
+    higher["roi_percent"] = "-2.10"
+
+    rows = comparison_rows([lower, higher])
+
+    assert [row["ID"] for row in rows] == ["higher", "lower"]
+    assert rows[0]["正常结算最优收益"] == "-2.10 USDC"
+    assert rows[0]["正常结算收益率"] == "-2.10%"
+    assert rows[1]["结算风险"] == "作废规则不同"
+
+
 EMPTY_SCRIPT = r"""
 from polymarket_dashboard.cross_market.page import render_cross_market_page
 
@@ -86,6 +114,7 @@ class Api:
             "capital_usdc": "100.00",
             "generated_at": "2026-07-22T10:00:00+00:00",
             "opportunities": [],
+            "comparisons": [],
         }
 
 render_cross_market_page(Api())
@@ -99,6 +128,23 @@ def test_page_has_100_usdc_default_and_clear_empty_state():
     assert app.number_input[0].label == "总资金（USDC）"
     assert app.number_input[0].value == 100.0
     assert "当前没有满足严格规则的正收益机会" in app.info[0].value
+
+
+def test_page_keeps_non_profitable_comparisons_in_a_collapsed_section():
+    comparison = opportunity("negative")
+    comparison["worst_profit"] = "-2.10"
+    comparison["roi_percent"] = "-2.10"
+    script = EMPTY_SCRIPT.replace(
+        '"comparisons": [],',
+        f'"comparisons": [{comparison!r}],',
+    )
+
+    app = AppTest.from_string(script).run()
+
+    assert not app.exception
+    assert app.expander[0].label == "未形成严格套利 / 非盈利比赛（1）"
+    assert app.expander[0].proto.expanded is False
+    assert "仅比较正常结算" in app.expander[0].caption[0].value
 
 
 def test_page_surfaces_backend_failure_instead_of_showing_stale_rows():

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Callable
 from difflib import SequenceMatcher
 
 from .models import (
@@ -113,14 +114,27 @@ def _market_key(market: CanonicalMarket) -> tuple[object, ...]:
     )
 
 
-def match_markets(
+def _normal_settlement_market_key(market: CanonicalMarket) -> tuple[object, ...]:
+    return (
+        market.kind,
+        market.proposition,
+        market.line,
+        market.settlement_scope,
+    )
+
+
+def _match_markets_by_key(
     polymarket_markets: list[CanonicalMarket],
     sx_markets: list[CanonicalMarket],
+    *,
+    key: Callable[[CanonicalMarket], tuple[object, ...]],
+    missing_reason: str,
+    ambiguous_reason: str,
 ) -> MarketMatchResult:
     matches: list[MarketMatch] = []
     rejections: list[MatchRejection] = []
     candidates_by_market = {
-        poly.market_id: [sx for sx in sx_markets if _market_key(sx) == _market_key(poly)]
+        poly.market_id: [sx for sx in sx_markets if key(sx) == key(poly)]
         for poly in polymarket_markets
     }
     reverse_candidate_count: dict[str, int] = {}
@@ -135,11 +149,7 @@ def match_markets(
             rejections.append(
                 MatchRejection(
                     source_id=poly.market_id,
-                    reason=(
-                        "ambiguous_market_match"
-                        if len(candidates) > 1
-                        else "no_strict_market_match"
-                    ),
+                    reason=ambiguous_reason if len(candidates) > 1 else missing_reason,
                     details=f"candidate_count={len(candidates)}",
                 )
             )
@@ -149,10 +159,51 @@ def match_markets(
             rejections.append(
                 MatchRejection(
                     source_id=poly.market_id,
-                    reason="ambiguous_market_match",
+                    reason=ambiguous_reason,
                     details=f"reverse_candidate_count={reverse_candidate_count[sx.market_id]}",
                 )
             )
             continue
-        matches.append(MarketMatch(polymarket=poly, sx=sx))
+        settlement_compatible = poly.void_policy == sx.void_policy
+        warning = ""
+        if not settlement_compatible:
+            warning = (
+                "异常结算风险：Polymarket 取消/作废规则为 "
+                f"{poly.void_policy}；SX Bet 为 {sx.void_policy}"
+            )
+        matches.append(
+            MarketMatch(
+                polymarket=poly,
+                sx=sx,
+                settlement_compatible=settlement_compatible,
+                settlement_warning=warning,
+            )
+        )
     return MarketMatchResult(matches=tuple(matches), rejections=tuple(rejections))
+
+
+def match_markets(
+    polymarket_markets: list[CanonicalMarket],
+    sx_markets: list[CanonicalMarket],
+) -> MarketMatchResult:
+    return _match_markets_by_key(
+        polymarket_markets,
+        sx_markets,
+        key=_market_key,
+        missing_reason="no_strict_market_match",
+        ambiguous_reason="ambiguous_market_match",
+    )
+
+
+def match_markets_for_normal_settlement(
+    polymarket_markets: list[CanonicalMarket],
+    sx_markets: list[CanonicalMarket],
+) -> MarketMatchResult:
+    """Match normal-result semantics while keeping void-policy risk explicit."""
+    return _match_markets_by_key(
+        polymarket_markets,
+        sx_markets,
+        key=_normal_settlement_market_key,
+        missing_reason="no_normal_settlement_match",
+        ambiguous_reason="ambiguous_normal_settlement_match",
+    )

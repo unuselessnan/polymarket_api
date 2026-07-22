@@ -22,6 +22,8 @@ An event match requires all of the following:
 
 A market match additionally requires full-match scope, the same market kind and proposition, an exact decimal line for totals/spreads, complementary official outcomes, and the same void/cancellation cashflow. Treat a Polymarket 50/50 split as `split_0.5` and an SX Bet return of the original wager as `stake_refund`; these are not equivalent and must not match. Reject ambiguous or mismatched candidates and retain their diagnostic count.
 
+For the website's non-actionable comparison list only, a second unique match may ignore the void-policy field while keeping every normal-result requirement above. Mark the two policies and an exceptional-settlement warning explicitly. Never promote such a row into the strict opportunity list, even when its normal-settlement return is positive.
+
 ## Order-book execution
 
 Walk every consumed level and allow a partial fill only on the final level. Reject an allocation if either requested stake cannot be filled completely.
@@ -49,4 +51,4 @@ objective  = max_x min(yes_profit, no_profit)
 roi        = min(yes_profit, no_profit) / B × 100
 ```
 
-Evaluate both cross-platform directions and return only rows where `min(yes_profit, no_profit) > 0`. The raw top-price gap is informational, not a filter. Actual execution and exceptional settlement remain operational risks, so describe the metric as normal-settlement worst-case net return rather than guaranteed profit.
+Evaluate both cross-platform directions. The actionable list returns only strict rows where `min(yes_profit, no_profit) > 0`. The diagnostic comparison list keeps the best fully fillable direction per remaining market, including negative values, and sorts it by best worst-profit first. The raw top-price gap is informational, not a filter. Actual execution and exceptional settlement remain operational risks, so describe the metric as normal-settlement worst-case net return rather than guaranteed profit.

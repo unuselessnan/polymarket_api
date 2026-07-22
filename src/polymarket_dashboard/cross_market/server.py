@@ -70,12 +70,14 @@ def create_app(
     ) -> JSONResponse:
         current = clock()
         rows = monitor.opportunities(capital_usdc=capital_usdc, now=current)
+        comparisons = monitor.comparisons(capital_usdc=capital_usdc, now=current)
         return JSONResponse(
             _serialize(
                 {
                     "capital_usdc": capital_usdc.quantize(Decimal("0.01")),
                     "generated_at": current,
                     "opportunities": rows,
+                    "comparisons": comparisons,
                 }
             )
         )

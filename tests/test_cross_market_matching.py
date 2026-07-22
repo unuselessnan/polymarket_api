@@ -4,6 +4,7 @@ from decimal import Decimal
 from polymarket_dashboard.cross_market.matching import (
     match_events,
     match_markets,
+    match_markets_for_normal_settlement,
     normalize_team_name,
 )
 from polymarket_dashboard.cross_market.models import CanonicalEvent, CanonicalMarket, MarketKind
@@ -140,6 +141,35 @@ def test_market_match_rejects_moneyline_when_cancellation_cashflows_differ():
 
     assert result.matches == ()
     assert result.rejections[0].reason == "no_strict_market_match"
+
+
+def test_normal_settlement_match_allows_only_void_policy_to_differ():
+    poly = market("polymarket", "poly", void_policy="split_0.5")
+    sx = market("sx", "sx", void_policy="stake_refund")
+    wrong_line = market("sx", "wrong-line", line="3.5", void_policy="stake_refund")
+
+    matched = match_markets_for_normal_settlement([poly], [sx])
+    rejected = match_markets_for_normal_settlement([poly], [wrong_line])
+
+    assert [(item.polymarket.market_id, item.sx.market_id) for item in matched.matches] == [
+        ("poly", "sx")
+    ]
+    assert matched.matches[0].settlement_compatible is False
+    assert "split_0.5" in matched.matches[0].settlement_warning
+    assert "stake_refund" in matched.matches[0].settlement_warning
+    assert rejected.matches == ()
+    assert rejected.rejections[0].reason == "no_normal_settlement_match"
+
+
+def test_normal_settlement_match_still_requires_a_unique_candidate():
+    poly = market("polymarket", "poly", void_policy="split_0.5")
+    sx_one = market("sx", "sx-one", void_policy="stake_refund")
+    sx_two = market("sx", "sx-two", void_policy="another_refund_rule")
+
+    result = match_markets_for_normal_settlement([poly], [sx_one, sx_two])
+
+    assert result.matches == ()
+    assert result.rejections[0].reason == "ambiguous_normal_settlement_match"
 
 
 def test_market_match_is_one_to_one_in_both_directions():

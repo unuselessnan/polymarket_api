@@ -94,6 +94,10 @@ class MatchEvidence:
     away_similarity: Decimal
     settlement_scope: str
     void_policy: str
+    polymarket_void_policy: str
+    sx_void_policy: str
+    settlement_compatible: bool
+    settlement_warning: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -260,6 +264,7 @@ class CrossMarketMonitor:
         raw_gap = ((Decimal("1") - best_sum) * 100).quantize(Decimal("0.01"))
         event = item.event_match
         market = item.market_match.polymarket
+        sx_market = item.market_match.sx
         direction = f"{yes_book.platform} {yes_book.outcome} + {no_book.platform} {no_book.outcome}"
         return Opportunity(
             opportunity_id=_opportunity_id(item, direction_key),
@@ -293,6 +298,10 @@ class CrossMarketMonitor:
                 away_similarity=Decimal(str(event.away_similarity)),
                 settlement_scope=market.settlement_scope,
                 void_policy=market.void_policy,
+                polymarket_void_policy=market.void_policy,
+                sx_void_policy=sx_market.void_policy,
+                settlement_compatible=item.market_match.settlement_compatible,
+                settlement_warning=item.market_match.settlement_warning,
             ),
         )
 
@@ -307,6 +316,8 @@ class CrossMarketMonitor:
             items = self._items
         opportunities: list[Opportunity] = []
         for item in items:
+            if not item.market_match.settlement_compatible:
+                continue
             kickoff = item.event_match.polymarket.kickoff
             if not current < kickoff <= current + self.window or not self._is_fresh(
                 item, now=current
@@ -330,6 +341,55 @@ class CrossMarketMonitor:
                     )
                 )
         return sorted(opportunities, key=lambda item: (item.kickoff, item.opportunity_id))
+
+    def comparisons(
+        self,
+        *,
+        capital_usdc: Decimal,
+        now: datetime | None = None,
+    ) -> list[Opportunity]:
+        """Return the best fully fillable direction for each non-actionable market."""
+        current = (now or datetime.now(UTC)).astimezone(UTC)
+        with self._lock:
+            items = self._items
+        comparisons: list[Opportunity] = []
+        for item in items:
+            kickoff = item.event_match.polymarket.kickoff
+            if not current < kickoff <= current + self.window or not self._is_fresh(
+                item, now=current
+            ):
+                continue
+            candidates: list[Opportunity] = []
+            for direction_key, yes_book, no_book in self._directions(item):
+                allocation = optimize_binary_hedge(
+                    yes_book=yes_book,
+                    no_book=no_book,
+                    total_capital=capital_usdc,
+                )
+                if allocation is None:
+                    continue
+                candidates.append(
+                    self._build_opportunity(
+                        item,
+                        direction_key,
+                        yes_book,
+                        no_book,
+                        allocation,
+                    )
+                )
+            if not candidates:
+                continue
+            if item.market_match.settlement_compatible and any(
+                candidate.worst_profit > 0 for candidate in candidates
+            ):
+                continue
+            comparisons.append(
+                max(candidates, key=lambda candidate: (candidate.worst_profit, candidate.direction))
+            )
+        return sorted(
+            comparisons,
+            key=lambda item: (-item.worst_profit, item.kickoff, item.opportunity_id),
+        )
 
     def detail(
         self,

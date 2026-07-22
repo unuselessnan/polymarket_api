@@ -31,5 +31,6 @@ Add `--json` for machine-readable stdout. Add `--watch --interval 60` to refresh
 - `roi_percent` is `worst_profit / total_capital × 100`.
 - `raw_price_gap_percent` is diagnostic only and is not the display filter.
 - Empty output means no opportunity passed every rule; it does not prove that no apparent top-of-book price gap exists.
+- The website/API `comparisons` list is diagnostic: it keeps the best fully fillable direction per market even when the return is negative. A void-policy mismatch may appear there with an explicit exceptional-settlement warning, but can never become actionable.
 
 When changing project code, run the focused cross-market tests and the project lint checks before reporting success.

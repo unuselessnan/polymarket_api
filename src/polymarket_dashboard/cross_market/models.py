@@ -134,6 +134,8 @@ class EventMatch:
 class MarketMatch:
     polymarket: CanonicalMarket
     sx: CanonicalMarket
+    settlement_compatible: bool = True
+    settlement_warning: str = ""
 
 
 @dataclass(frozen=True, slots=True)

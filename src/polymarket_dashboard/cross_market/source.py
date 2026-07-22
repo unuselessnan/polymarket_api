@@ -11,7 +11,11 @@ from typing import Any
 from ..api import ClobClient, GammaClient
 from .clients import SxBetClient, sx_orders_to_books
 from .discovery import parse_polymarket_catalog, parse_sx_catalog
-from .matching import match_events, match_markets
+from .matching import (
+    match_events,
+    match_markets,
+    match_markets_for_normal_settlement,
+)
 from .models import BookSide, CanonicalMarket, OrderBookLevel
 from .monitor import (
     BookSnapshot,
@@ -113,14 +117,33 @@ class OfficialCrossMarketSource:
             *event_result.rejections,
         ]
         for event_match in event_result.matches:
+            polymarket_markets = poly_by_event.get(event_match.polymarket.event_id, [])
+            sx_markets = sx_by_event.get(event_match.sx.event_id, [])
             market_result = match_markets(
-                poly_by_event.get(event_match.polymarket.event_id, []),
-                sx_by_event.get(event_match.sx.event_id, []),
+                polymarket_markets,
+                sx_markets,
             )
             rejections.extend(market_result.rejections)
             items.extend(
                 DiscoveredMarket(event_match=event_match, market_match=market_match)
                 for market_match in market_result.matches
+            )
+            matched_poly_ids = {
+                match.polymarket.market_id for match in market_result.matches
+            }
+            matched_sx_ids = {match.sx.market_id for match in market_result.matches}
+            normal_result = match_markets_for_normal_settlement(
+                [
+                    market
+                    for market in polymarket_markets
+                    if market.market_id not in matched_poly_ids
+                ],
+                [market for market in sx_markets if market.market_id not in matched_sx_ids],
+            )
+            rejections.extend(normal_result.rejections)
+            items.extend(
+                DiscoveredMarket(event_match=event_match, market_match=market_match)
+                for market_match in normal_result.matches
             )
         return DiscoverySnapshot(
             items=tuple(items),
